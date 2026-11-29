@@ -1,0 +1,1002 @@
+import io
+import os
+import re
+import shutil
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Iterable, List, Optional, Tuple
+
+import client_utils
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from file_utils import delete_file, ensure_dir_exists, get_cache_dir
+from log_utils import get_logger
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Input, Switch
+
+__id__ = "sticker_conv"
+__name__ = "Sticker Converter"
+__description__ = "Конвертирует любое фото/видео/GIF/стикер в стикеры .webm/.webp.\n\nОтветьте на медиа или стикер сообщением .webp/.webm"
+__author__ = "@stalnox"
+__version__ = "1.3.0"
+__icon__ = "DMJDuckX2/35"
+__app_version__ = ">=13.1.1"
+__sdk_version__ = ">=1.4.5.0"
+__category__ = ["media", "tools"]
+
+
+class _LazyLogger:
+    def __getattr__(self, name):
+        return getattr(get_logger(), name)
+
+
+logger = _LazyLogger()
+
+
+TRIGGER_RE = re.compile(r"^\s*(\.webp|\.webm)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+MAX_SIDE = 512
+WEBP_MAX_BYTES = 500 * 1000
+WEBM_MAX_BYTES = 256 * 1024
+WEBM_BUDGET_BYTES = 225 * 1024
+WEBM_MAX_SEC = 3.0
+WEBM_FPS = 30
+VP9_MIME = "video/x-vnd.on2.vp9"
+DEFAULT_EMOJI = "🙂"
+
+COLOR_I420 = 19
+COLOR_NV12 = 21
+BITRATE_MODE_CBR = 2
+MUXER_OUTPUT_WEBM = 1
+
+MEDIA_CLASSES = ("TL_messageMediaPhoto", "TL_messageMediaDocument")
+VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".3gp", ".avi")
+DOWNLOAD_TIMEOUT_SEC = 20
+
+_Y_LUT = [16 + v * 219 // 255 for v in range(256)]
+_C_LUT = [16 + v * 224 // 255 for v in range(256)]
+
+
+def _resample(name: str):
+    from PIL import Image
+    return getattr(getattr(Image, "Resampling", Image), name)
+
+
+def _target_size(w: int, h: int) -> Tuple[int, int]:
+    if w <= 0 or h <= 0:
+        return MAX_SIDE, MAX_SIDE
+    scale = MAX_SIDE / float(max(w, h))
+    tw = max(2, int(round(w * scale)))
+    th = max(2, int(round(h * scale)))
+    if w >= h:
+        tw = MAX_SIDE
+    else:
+        th = MAX_SIDE
+    tw = min(MAX_SIDE, (tw + 1) // 2 * 2)
+    th = min(MAX_SIDE, (th + 1) // 2 * 2)
+    return tw, th
+
+
+def _to_i420(im, w: int, h: int) -> bytes:
+    rgb = im.convert("RGB")
+    y, cb, cr = rgb.convert("YCbCr").split()
+    y = y.point(_Y_LUT)
+    cb = cb.resize((w // 2, h // 2), _resample("BOX")).point(_C_LUT)
+    cr = cr.resize((w // 2, h // 2), _resample("BOX")).point(_C_LUT)
+    return y.tobytes() + cb.tobytes() + cr.tobytes()
+
+
+def _i420_to_nv12(frame: bytes, w: int, h: int) -> bytes:
+    ysize = w * h
+    n = (w // 2) * (h // 2)
+    uv = bytearray(2 * n)
+    uv[0::2] = frame[ysize:ysize + n]
+    uv[1::2] = frame[ysize + n:ysize + 2 * n]
+    return frame[:ysize] + bytes(uv)
+
+
+def _bitmap_to_image(bmp, size: Tuple[int, int]):
+    from android.graphics import Bitmap
+    from java.io import ByteArrayOutputStream
+    from java.nio import ByteBuffer
+    from PIL import Image
+
+    im = None
+    try:
+        bw, bh = bmp.getWidth(), bmp.getHeight()
+        buf = ByteBuffer.allocate(bw * bh * 4)
+        bmp.copyPixelsToBuffer(buf)
+        im = Image.frombytes("RGBA", (bw, bh), bytes(buf.array()))
+    except Exception as e:
+        logger.debug("raw bitmap copy failed, using PNG: %s", e)
+        bos = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, bos)
+        im = Image.open(io.BytesIO(bytes(bos.toByteArray()))).convert("RGBA")
+    if im.size != size:
+        im = im.resize(size, _resample("LANCZOS"))
+    return im
+
+
+def _buf_bytes(buf) -> bytes:
+    from java import jarray, jbyte
+
+    buf.rewind()
+    arr = jarray(jbyte)(buf.remaining())
+    buf.get(arr)
+    return bytes(arr)
+
+
+def _gray(data: bytes, row_stride: int):
+    from PIL import Image
+
+    rows = -(-len(data) // row_stride)
+    data = data.ljust(rows * row_stride, b"\x00")
+    return Image.frombuffer("L", (row_stride, rows), data, "raw", "L", 0, 1)
+
+
+def _image_to_i420(img, rotation: int, w: int, h: int) -> bytes:
+    from PIL import Image
+
+    crop = img.getCropRect()
+    cl, ct, cw, ch = crop.left, crop.top, crop.width(), crop.height()
+    planes = img.getPlanes()
+    p0, p1, p2 = planes[0], planes[1], planes[2]
+
+    y = _gray(_buf_bytes(p0.getBuffer()), p0.getRowStride()).crop((cl, ct, cl + cw, ct + ch))
+    box = (cl // 2, ct // 2, cl // 2 + (cw + 1) // 2, ct // 2 + (ch + 1) // 2)
+
+    if p1.getPixelStride() == 2:
+        data = _buf_bytes(p1.getBuffer())
+        rs = p1.getRowStride()
+        rows = -(-len(data) // rs)
+        data = data.ljust(rows * rs, b"\x00")
+        u = Image.frombuffer("L", (rs // 2, rows), data[0::2], "raw", "L", 0, 1).crop(box)
+        v = Image.frombuffer("L", (rs // 2, rows), data[1::2], "raw", "L", 0, 1).crop(box)
+    else:
+        u = _gray(_buf_bytes(p1.getBuffer()), p1.getRowStride()).crop(box)
+        v = _gray(_buf_bytes(p2.getBuffer()), p2.getRowStride()).crop(box)
+
+    transpose = getattr(Image, "Transpose", Image)
+    method = {90: transpose.ROTATE_270, 180: transpose.ROTATE_180, 270: transpose.ROTATE_90}.get(rotation)
+    if method is not None:
+        y, u, v = y.transpose(method), u.transpose(method), v.transpose(method)
+
+    bicubic = _resample("BICUBIC")
+    y = y.resize((w, h), bicubic, reducing_gap=2.0)
+    u = u.resize((w // 2, h // 2), bicubic, reducing_gap=2.0)
+    v = v.resize((w // 2, h // 2), bicubic, reducing_gap=2.0)
+    return y.tobytes() + u.tobytes() + v.tobytes()
+
+
+class _FramesMixin:
+    def yuv_frames(self, times: List[float], w: int, h: int) -> Iterable[bytes]:
+        for t in times:
+            yield _to_i420(self.frame_at(t, (w, h)), w, h)
+
+
+class _ImageSource(_FramesMixin):
+    def __init__(self, path: str):
+        from PIL import Image, ImageOps
+
+        img = Image.open(path)
+        self.n = getattr(img, "n_frames", 1)
+        self.delays = []
+        if self.n > 1:
+            for i in range(self.n):
+                img.seek(i)
+                self.delays.append(max(20, int(img.info.get("duration", 100) or 100)))
+            img.seek(0)
+            self.duration = sum(self.delays) / 1000.0
+        else:
+            img.load()
+            try:
+                img = ImageOps.exif_transpose(img)
+            except Exception as e:
+                logger.debug("exif_transpose failed: %s", e)
+            self.duration = 0.0
+        self.img = img
+        self.width, self.height = img.size
+
+    def frame_at(self, t: float, size: Tuple[int, int]):
+        idx = 0
+        if self.n > 1:
+            acc = 0.0
+            for i, d in enumerate(self.delays):
+                acc += d / 1000.0
+                if t < acc:
+                    idx = i
+                    break
+            else:
+                idx = self.n - 1
+            self.img.seek(idx)
+        return self.img.convert("RGBA").resize(size, _resample("LANCZOS"))
+
+    def close(self):
+        try:
+            self.img.close()
+        except Exception as e:
+            logger.debug("image close failed: %s", e)
+
+
+class _BitmapSource(_FramesMixin):
+    def __init__(self, path: str):
+        from android.graphics import BitmapFactory
+
+        bmp = BitmapFactory.decodeFile(path)
+        if bmp is None:
+            raise ValueError("Не картинка")
+        self.bmp = bmp
+        self.width, self.height = bmp.getWidth(), bmp.getHeight()
+        self.duration = 0.0
+
+    def frame_at(self, t: float, size: Tuple[int, int]):
+        return _bitmap_to_image(self.bmp, size)
+
+    def close(self):
+        try:
+            self.bmp.recycle()
+        except Exception as e:
+            logger.debug("bitmap recycle failed: %s", e)
+
+
+class _VideoSource:
+    def __init__(self, path: str):
+        from android.media import MediaMetadataRetriever
+
+        self.path = path
+        self.mmr = MediaMetadataRetriever()
+        self.mmr.setDataSource(path)
+
+        def meta(key):
+            v = self.mmr.extractMetadata(key)
+            return int(v) if v else 0
+
+        w, h = meta(18), meta(19)
+        rot, dur = meta(24), meta(9)
+        self.rotation = rot
+        if rot in (90, 270):
+            w, h = h, w
+        if not w or not h:
+            raise ValueError("Не удалось прочитать размеры видео")
+        self.width, self.height = w, h
+        self.duration = dur / 1000.0
+
+    def frame_at(self, t: float, size: Tuple[int, int]):
+        from android.media import MediaMetadataRetriever as M
+        from android.os import Build
+
+        us = int(max(0.0, t) * 1000000)
+        bmp = None
+        if Build.VERSION.SDK_INT >= 27:
+            bmp = self.mmr.getScaledFrameAtTime(us, M.OPTION_CLOSEST, size[0], size[1])
+        if bmp is None:
+            bmp = self.mmr.getFrameAtTime(us, M.OPTION_CLOSEST)
+        if bmp is None:
+            bmp = self.mmr.getFrameAtTime(us, M.OPTION_CLOSEST_SYNC)
+        if bmp is None:
+            raise ValueError("Не удалось получить кадр видео")
+        return _bitmap_to_image(bmp, size)
+
+    def yuv_frames(self, times: List[float], w: int, h: int) -> Iterable[bytes]:
+        done = 0
+        try:
+            for data in self._decode_yuv(times, w, h):
+                yield data
+                done += 1
+            return
+        except Exception:
+            logger.exception("fast decoder failed after %d frames, falling back to retriever", done)
+        for t in times[done:]:
+            yield _to_i420(self.frame_at(t, (w, h)), w, h)
+
+    def _decode_yuv(self, times: List[float], w: int, h: int) -> Iterable[bytes]:
+        from android.media import MediaCodec, MediaExtractor
+
+        ex = MediaExtractor()
+        dec = None
+        try:
+            ex.setDataSource(self.path)
+            fmt = None
+            mime = None
+            for i in range(ex.getTrackCount()):
+                f = ex.getTrackFormat(i)
+                m = f.getString("mime")
+                if m and str(m).startswith("video/"):
+                    ex.selectTrack(i)
+                    fmt = f
+                    mime = str(m)
+                    break
+            if fmt is None:
+                raise ValueError("нет видеодорожки")
+
+            dec = MediaCodec.createDecoderByType(mime)
+            dec.configure(fmt, None, None, 0)
+            dec.start()
+
+            info = MediaCodec.BufferInfo()
+            n = len(times)
+            idx = 0
+            eos_in = False
+            last = None
+            deadline = time.time() + 60
+
+            while idx < n:
+                if time.time() > deadline:
+                    raise RuntimeError("декодер завис")
+                if not eos_in:
+                    ii = dec.dequeueInputBuffer(5000)
+                    if ii >= 0:
+                        ib = dec.getInputBuffer(ii)
+                        size = ex.readSampleData(ib, 0)
+                        if size < 0:
+                            dec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eos_in = True
+                        else:
+                            dec.queueInputBuffer(ii, 0, size, ex.getSampleTime(), 0)
+                            ex.advance()
+
+                oi = dec.dequeueOutputBuffer(info, 5000)
+                if oi < 0:
+                    continue
+
+                pts = info.presentationTimeUs / 1000000.0
+                is_eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                data = None
+                if info.size > 0 and pts + 0.001 >= times[idx]:
+                    img = dec.getOutputImage(oi)
+                    if img is None:
+                        raise ValueError("декодер не отдал Image")
+                    try:
+                        data = _image_to_i420(img, self.rotation, w, h)
+                    finally:
+                        img.close()
+                    last = data
+                dec.releaseOutputBuffer(oi, False)
+
+                if data is not None:
+                    while idx < n and pts + 0.001 >= times[idx]:
+                        yield data
+                        idx += 1
+                if is_eos:
+                    break
+
+            if idx < n and last is None:
+                raise ValueError("декодер не отдал кадров")
+            while idx < n:
+                yield last
+                idx += 1
+        finally:
+            try:
+                if dec is not None:
+                    dec.stop()
+            except Exception as e:
+                logger.debug("decoder stop failed: %s", e)
+            try:
+                if dec is not None:
+                    dec.release()
+            except Exception as e:
+                logger.debug("decoder release failed: %s", e)
+            try:
+                ex.release()
+            except Exception as e:
+                logger.debug("extractor release failed: %s", e)
+
+    def close(self):
+        try:
+            self.mmr.release()
+        except Exception as e:
+            logger.debug("retriever release failed: %s", e)
+
+
+def _open_source(path: str):
+    try:
+        return _ImageSource(path)
+    except Exception as e:
+        logger.debug("Pillow cannot open file: %s", e)
+    try:
+        return _BitmapSource(path)
+    except Exception as e:
+        logger.debug("BitmapFactory cannot open file: %s", e)
+    return _VideoSource(path)
+
+
+def _encode_webp_android(im, quality: int) -> bytes:
+    from android.graphics import Bitmap, BitmapFactory
+    from android.os import Build
+    from java.io import ByteArrayOutputStream
+
+    png = io.BytesIO()
+    im.save(png, "PNG", compress_level=1)
+    raw = png.getvalue()
+    bmp = BitmapFactory.decodeByteArray(raw, 0, len(raw))
+    if bmp is None:
+        raise ValueError("Android не смог прочитать кадр")
+    fmt = (Bitmap.CompressFormat.WEBP_LOSSY if Build.VERSION.SDK_INT >= 30
+           else Bitmap.CompressFormat.WEBP)
+    bos = ByteArrayOutputStream()
+    ok = bmp.compress(fmt, quality, bos)
+    bmp.recycle()
+    if not ok:
+        raise ValueError("Android не смог закодировать WEBP")
+    return bytes(bos.toByteArray())
+
+
+def _encode_webp(im, quality: int) -> bytes:
+    try:
+        buf = io.BytesIO()
+        im.save(buf, "WEBP", quality=quality, method=4)
+        return buf.getvalue()
+    except Exception as e:
+        logger.debug("Pillow WEBP unavailable, using Android encoder: %s", e)
+    return _encode_webp_android(im, quality)
+
+
+def _make_webp(src, out_path: str) -> Tuple[int, int]:
+    size = _target_size(src.width, src.height)
+    t = src.duration / 2.0 if src.duration > 0 else 0.0
+    im = src.frame_at(t, size)
+
+    if im.getchannel("A").getextrema()[0] >= 255:
+        im = im.convert("RGB")
+
+    for quality in (92, 82, 72, 62, 50, 38, 28):
+        data = _encode_webp(im, quality)
+        if len(data) <= WEBP_MAX_BYTES:
+            with open(out_path, "wb") as f:
+                f.write(data)
+            return size
+    raise ValueError("Не удалось уложить WEBP в 512 КБ")
+
+
+class _FrameCache:
+    def __init__(self, source: Iterable[bytes]):
+        self._it = iter(source)
+        self._items: List[bytes] = []
+        self._done = False
+
+    def __iter__(self):
+        i = 0
+        while True:
+            if i < len(self._items):
+                yield self._items[i]
+                i += 1
+                continue
+            if self._done:
+                return
+            try:
+                self._items.append(next(self._it))
+            except StopIteration:
+                self._done = True
+                return
+
+
+def _encode_vp9(frames: Iterable[bytes], w: int, h: int, fps: int, bitrate: int, out_path: str):
+    from android.media import MediaCodec, MediaFormat, MediaMuxer
+
+    last_err = None
+    attempts = ((COLOR_I420, True), (COLOR_I420, False), (COLOR_NV12, True), (COLOR_NV12, False))
+    for color, cbr in attempts:
+        enc = None
+        muxer = None
+        state = {"track": -1, "started": False}
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+
+            fmt = MediaFormat.createVideoFormat(VP9_MIME, w, h)
+            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, color)
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, int(bitrate))
+            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if cbr:
+                fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, BITRATE_MODE_CBR)
+
+            enc = MediaCodec.createEncoderByType(VP9_MIME)
+            enc.configure(fmt, None, None, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            enc.start()
+            muxer = MediaMuxer(out_path, MUXER_OUTPUT_WEBM)
+
+            info = MediaCodec.BufferInfo()
+
+            def drain(eos: bool) -> bool:
+                deadline = time.time() + 15
+                while True:
+                    oi = enc.dequeueOutputBuffer(info, 10000 if eos else 0)
+                    if oi == MediaCodec.INFO_TRY_AGAIN_LATER:
+                        if not eos:
+                            return False
+                        if time.time() > deadline:
+                            raise RuntimeError("энкодер: не дождались EOS")
+                        continue
+                    if oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
+                        state["track"] = muxer.addTrack(enc.getOutputFormat())
+                        muxer.start()
+                        state["started"] = True
+                        continue
+                    if oi >= 0:
+                        buf = enc.getOutputBuffer(oi)
+                        is_config = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        if info.size > 0 and not is_config and state["started"]:
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            muxer.writeSampleData(state["track"], buf, info)
+                        enc.releaseOutputBuffer(oi, False)
+                        if (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0:
+                            return True
+
+            def next_input() -> int:
+                deadline = time.time() + 10
+                while True:
+                    idx = enc.dequeueInputBuffer(10000)
+                    if idx >= 0:
+                        return idx
+                    if time.time() > deadline:
+                        raise RuntimeError("энкодер не принимает кадры")
+                    drain(False)
+
+            pts = 0
+            count = 0
+            for i, frame in enumerate(frames):
+                idx = next_input()
+                data = frame if color == COLOR_I420 else _i420_to_nv12(frame, w, h)
+                ib = enc.getInputBuffer(idx)
+                ib.clear()
+                ib.put(data)
+                pts = int(i * 1000000 / fps)
+                enc.queueInputBuffer(idx, 0, len(data), pts, 0)
+                drain(False)
+                count += 1
+
+            if count == 0:
+                raise ValueError("нет кадров для кодирования")
+
+            idx = next_input()
+            enc.queueInputBuffer(idx, 0, 0, pts + int(1000000 / fps),
+                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            drain(True)
+            return
+        except Exception as e:
+            last_err = e
+            logger.warning("VP9 encode failed (color=%s, cbr=%s): %s", color, cbr, e)
+        finally:
+            try:
+                if enc is not None:
+                    enc.stop()
+            except Exception as e:
+                logger.debug("encoder stop failed: %s", e)
+            try:
+                if enc is not None:
+                    enc.release()
+            except Exception as e:
+                logger.debug("encoder release failed: %s", e)
+            try:
+                if muxer is not None:
+                    if state["started"]:
+                        muxer.stop()
+                    muxer.release()
+            except Exception as e:
+                logger.debug("muxer release failed: %s", e)
+    raise RuntimeError(f"VP9-энкодер недоступен или упал: {last_err}")
+
+
+def _webm_is_valid(path: str) -> bool:
+    from android.media import MediaExtractor
+
+    try:
+        if os.path.getsize(path) > WEBM_MAX_BYTES:
+            return False
+
+        ex = MediaExtractor()
+        try:
+            ex.setDataSource(path)
+            if ex.getTrackCount() != 1:
+                return False
+            fmt = ex.getTrackFormat(0)
+            if str(fmt.getString("mime")) != VP9_MIME:
+                return False
+            if fmt.containsKey("frame-rate") and fmt.getInteger("frame-rate") > WEBM_FPS:
+                return False
+        finally:
+            ex.release()
+
+        v = _VideoSource(path)
+        try:
+            w, h = v.width, v.height
+            return (max(w, h) == MAX_SIDE and min(w, h) <= MAX_SIDE
+                    and 0 < v.duration <= WEBM_MAX_SEC)
+        finally:
+            v.close()
+    except Exception as e:
+        logger.debug("webm validation failed: %s", e)
+        return False
+
+
+def _make_webm(src, out_path: str, speed_up: bool) -> Tuple[int, int, float]:
+    w, h = _target_size(src.width, src.height)
+    fps = WEBM_FPS
+    src_dur = src.duration
+
+    if src_dur <= 0.0:
+        out_dur = 1.0
+        n = fps
+        one = _to_i420(src.frame_at(0.0, (w, h)), w, h)
+        frames = _FrameCache([one] * n)
+    else:
+        out_dur = min(src_dur, WEBM_MAX_SEC)
+        n = max(1, int(round(out_dur * fps)))
+        stretch = speed_up and src_dur > WEBM_MAX_SEC
+        if stretch:
+            times = [(i / float(n)) * src_dur for i in range(n)]
+        else:
+            times = [i / float(fps) for i in range(n)]
+        frames = _FrameCache(src.yuv_frames(times, w, h))
+
+    bitrate = int(min(2000000, max(80000, WEBM_BUDGET_BYTES * 8 / out_dur * 0.9)))
+    for _ in range(3):
+        _encode_vp9(frames, w, h, fps, bitrate, out_path)
+        size_bytes = os.path.getsize(out_path)
+        if size_bytes <= WEBM_MAX_BYTES:
+            return w, h, out_dur
+        bitrate = int(bitrate * max(0.4, 0.88 * WEBM_MAX_BYTES / float(size_bytes)))
+    raise ValueError("Не удалось уложить WEBM в 256 КБ")
+
+
+def _build_sticker_document(kind: str, path: str, w: int, h: int, duration: float, emoji: str):
+    from java import jarray, jbyte
+    from org.telegram.tgnet import TLRPC
+
+    doc = TLRPC.TL_document()
+    doc.id = 0
+    doc.date = int(time.time())
+    doc.mime_type = "image/webp" if kind == "webp" else "video/webm"
+    doc.size = os.path.getsize(path)
+    doc.dc_id = 0
+    doc.file_reference = jarray(jbyte)([])
+
+    thumb = TLRPC.TL_photoSizeEmpty()
+    thumb.type = "s"
+    doc.thumbs.add(thumb)
+
+    fname = TLRPC.TL_documentAttributeFilename()
+    fname.file_name = "sticker." + kind
+    doc.attributes.add(fname)
+
+    sticker = TLRPC.TL_documentAttributeSticker()
+    sticker.alt = emoji
+    sticker.stickerset = TLRPC.TL_inputStickerSetEmpty()
+    doc.attributes.add(sticker)
+
+    if kind == "webp":
+        size_attr = TLRPC.TL_documentAttributeImageSize()
+        size_attr.w = w
+        size_attr.h = h
+        doc.attributes.add(size_attr)
+    else:
+        video = TLRPC.TL_documentAttributeVideo()
+        try:
+            video.duration = float(duration)
+        except Exception as e:
+            logger.debug("duration is not double, using int: %s", e)
+            video.duration = int(round(duration))
+        video.w = w
+        video.h = h
+        doc.attributes.add(video)
+    return doc
+
+
+class StickerConverterPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._download_executor = ThreadPoolExecutor(max_workers=4)
+        self.add_on_send_message_hook()
+        self._cleanup_cache()
+        self.logger.info("Sticker Converter loaded")
+
+    def on_plugin_unload(self):
+        for ex in (getattr(self, "_executor", None), getattr(self, "_download_executor", None)):
+            try:
+                if ex is not None:
+                    ex.shutdown(wait=False)
+            except Exception as e:
+                self.logger.debug("executor shutdown failed: %s", e)
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="Режимы"),
+            Switch(
+                key="reply_mode",
+                text="Стикер из медиа, на которое отвечаю",
+                default=True,
+                subtext="Ответь на медиа или стикер сообщением .webp / .webm",
+            ),
+            Header(text="Стикер"),
+            Input(
+                key="emoji",
+                text="Эмодзи стикера",
+                default=DEFAULT_EMOJI,
+                subtext="Привязывается к отправляемому стикеру",
+            ),
+            Header(text="Видеостикеры (.webm)"),
+            Switch(
+                key="speed_up",
+                text="Ускорять длинные видео до 3 сек",
+                default=False,
+                subtext="Иначе видео обрезается до 3 секунд",
+            ),
+        ]
+
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        try:
+            trigger = self._trigger(params)
+            if not trigger:
+                return HookResult()
+            kind, rest = trigger
+
+            src_path = self._find_source(account, params)
+            reply_msg = None
+            if not src_path:
+                if self.get_setting("reply_mode", True):
+                    reply_msg = self._reply_media_message(params)
+                if reply_msg is None:
+                    self.logger.info("trigger matched, but source file not found")
+                    self.logger.dump(params, "params")
+                    if getattr(params, "document", None) is not None or getattr(params, "photo", None) is not None:
+                        self._toast("error", "Не нашёл файл медиа, смотри лог plugin.sticker_conv")
+                    return HookResult()
+
+            ctx = {
+                "peer": getattr(params, "peer", None),
+                "reply": getattr(params, "replyToMsg", None),
+                "reply_top": getattr(params, "replyToTopMsg", None),
+                "notify": getattr(params, "notify", True),
+                "schedule": getattr(params, "scheduleDate", 0),
+                "rest": rest,
+                "was_photo": getattr(params, "photo", None) is not None,
+            }
+            if src_path:
+                self._executor.submit(self._convert, account, kind, src_path, ctx, False)
+            else:
+                self._download_executor.submit(self._resolve_then_convert, account, kind, reply_msg, ctx)
+            return HookResult(strategy=HookStrategy.CANCEL)
+        except Exception:
+            self.logger.exception("on_send_message_hook failed")
+            return HookResult()
+
+    @staticmethod
+    def _trigger(params: Any) -> Optional[Tuple[str, str]]:
+        for name in ("caption", "message"):
+            v = getattr(params, name, None)
+            if isinstance(v, str):
+                m = TRIGGER_RE.match(v)
+                if m:
+                    return m.group(1).lower().lstrip("."), (m.group(2) or "").strip()
+        return None
+
+    def _find_source(self, account: int, params: Any) -> Optional[str]:
+        path = getattr(params, "path", None)
+        if path and os.path.isfile(str(path)):
+            return str(path)
+
+        try:
+            from org.telegram.messenger import FileLoader
+            loader = FileLoader.getInstance(account)
+
+            doc = getattr(params, "document", None)
+            if doc is not None:
+                f = loader.getPathToAttach(doc, True)
+                if f is not None and f.exists():
+                    return str(f.getAbsolutePath())
+
+            photo = getattr(params, "photo", None)
+            if photo is not None:
+                ps = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, 2000)
+                if ps is not None:
+                    f = loader.getPathToAttach(ps, True)
+                    if f is not None and f.exists():
+                        return str(f.getAbsolutePath())
+        except Exception:
+            self.logger.exception("_find_source failed")
+        return None
+
+    def _reply_media_message(self, params: Any) -> Any:
+        reply = getattr(params, "replyToMsg", None)
+        if reply is None:
+            return None
+        try:
+            media = getattr(reply.messageOwner, "media", None)
+            if media is not None and str(media.getClass().getSimpleName()) in MEDIA_CLASSES:
+                return reply
+        except Exception:
+            self.logger.exception("_reply_media_message failed")
+        return None
+
+    def _resolve_reply_path(self, account: int, msg: Any) -> str:
+        from org.telegram.messenger import FileLoader
+
+        owner = msg.messageOwner
+        attach = getattr(owner, "attachPath", None)
+        if attach and os.path.isfile(str(attach)):
+            return str(attach)
+
+        loader = FileLoader.getInstance(account)
+        doc = None
+        try:
+            doc = msg.getDocument()
+        except Exception as e:
+            self.logger.debug("getDocument failed: %s", e)
+        if doc is not None and str(getattr(doc, "mime_type", "")) == "application/x-tgsticker":
+            raise ValueError("анимированные стикеры (.tgs) не поддерживаются")
+
+        def probe() -> Optional[str]:
+            candidates = []
+            try:
+                candidates.append(loader.getPathToMessage(owner))
+            except Exception as e:
+                self.logger.debug("getPathToMessage failed: %s", e)
+            if doc is not None:
+                for force in (True, False):
+                    try:
+                        candidates.append(loader.getPathToAttach(doc, force))
+                    except Exception as e:
+                        self.logger.debug("getPathToAttach(%s) failed: %s", force, e)
+            for f in candidates:
+                if f is not None and f.exists() and f.length() > 0:
+                    return str(f.getAbsolutePath())
+            return None
+
+        path = probe()
+        if path:
+            return path
+
+        if doc is not None:
+            self._toast("info", "Загружаю медиа…")
+            try:
+                loader.loadFile(doc, msg, 1, 0)
+            except Exception:
+                self.logger.exception("loadFile failed")
+            deadline = time.time() + DOWNLOAD_TIMEOUT_SEC
+            while time.time() < deadline:
+                time.sleep(0.5)
+                path = probe()
+                if path:
+                    return path
+        raise ValueError("медиа не загружено, открой его и повтори")
+
+    def _resolve_then_convert(self, account: int, kind: str, reply_msg: Any, ctx: dict):
+        try:
+            src_path = self._resolve_reply_path(account, reply_msg)
+        except Exception as e:
+            self.logger.exception("resolve reply media failed")
+            self._toast("error", f"Не получилось ({type(e).__name__}): {e}")
+            return
+        self._executor.submit(self._convert, account, kind, src_path, ctx, True)
+
+    def _convert(self, account: int, kind: str, src_path: str, ctx: dict, from_reply: bool):
+        src = None
+        sticker_sent = False
+        started = time.time()
+        out_path = None
+        try:
+            self._toast("info", "Делаю стикер…")
+            self.logger.info("source: %s, kind: %s", src_path, kind)
+
+            out_path = os.path.join(self._cache_dir(), f"sticker_{uuid.uuid4().hex}.{kind}")
+
+            if kind == "webm" and src_path.lower().endswith(".webm") and _webm_is_valid(src_path):
+                v = _VideoSource(src_path)
+                try:
+                    w, h, dur = v.width, v.height, v.duration
+                finally:
+                    v.close()
+                shutil.copyfile(src_path, out_path)
+            else:
+                src = _open_source(src_path)
+                if kind == "webp":
+                    w, h = _make_webp(src, out_path)
+                    dur = 0.0
+                else:
+                    w, h, dur = _make_webm(src, out_path, bool(self.get_setting("speed_up", False)))
+
+            self.logger.info(
+                "converted in %.1fs: %dx%d, %d bytes",
+                time.time() - started, w, h, os.path.getsize(out_path),
+            )
+
+            emoji = str(self.get_setting("emoji", DEFAULT_EMOJI) or DEFAULT_EMOJI).strip() or DEFAULT_EMOJI
+            doc = _build_sticker_document(kind, out_path, w, h, dur, emoji)
+            self._send_dict(account, {
+                "peer": ctx["peer"], "document": doc, "path": out_path,
+                "replyToMsg": ctx.get("reply"), "replyToTopMsg": ctx.get("reply_top"),
+                "scheduleDate": ctx.get("schedule"), "notify": bool(ctx.get("notify", True)),
+            })
+            sticker_sent = True
+
+            if ctx.get("rest"):
+                self._send_dict(account, {
+                    "peer": ctx["peer"], "message": ctx["rest"],
+                    "replyToMsg": ctx.get("reply"), "replyToTopMsg": ctx.get("reply_top"),
+                    "scheduleDate": ctx.get("schedule"), "notify": bool(ctx.get("notify", True)),
+                })
+        except Exception as e:
+            self.logger.exception("Sticker conversion failed")
+            if not sticker_sent and not from_reply:
+                self._toast("error", f"Не получилось ({type(e).__name__}): {e}. Отправляю оригинал")
+                self._restore_original(account, src_path, ctx)
+            else:
+                self._toast("error", f"Не получилось ({type(e).__name__}): {e}")
+            if out_path and not sticker_sent:
+                delete_file(out_path)
+        finally:
+            if src is not None:
+                src.close()
+
+    def _send_dict(self, account: int, data: dict):
+        full = {k: v for k, v in data.items() if v is not None and v != 0 and v != ""}
+        full["notify"] = bool(data.get("notify", True))
+        client = self.client(account)
+        try:
+            client.send_message(full)
+        except Exception:
+            self.logger.exception("send_message failed, retrying without topic and notify")
+            reduced = {k: v for k, v in full.items() if k not in ("replyToTopMsg", "notify")}
+            client.send_message(reduced)
+
+    def _restore_original(self, account: int, src_path: str, ctx: dict):
+        try:
+            client = self.client(account)
+            ext = os.path.splitext(src_path)[1].lower()
+            if ctx.get("was_photo"):
+                name = "send_photo"
+            elif ext in VIDEO_EXTS:
+                name = "send_video"
+            else:
+                name = "send_document"
+            fn = getattr(client, name, None) or getattr(client_utils, name)
+
+            kwargs = {"notify": bool(ctx.get("notify", True))}
+            if ctx.get("rest"):
+                kwargs["caption"] = ctx["rest"]
+            if ctx.get("reply") is not None:
+                kwargs["replyToMsg"] = ctx["reply"]
+            if ctx.get("reply_top") is not None:
+                kwargs["replyToTopMsg"] = ctx["reply_top"]
+            if ctx.get("schedule"):
+                kwargs["scheduleDate"] = ctx["schedule"]
+
+            try:
+                fn(ctx["peer"], src_path, **kwargs)
+            except Exception:
+                self.logger.exception("restore with full params failed, retrying without topic and notify")
+                kwargs.pop("replyToTopMsg", None)
+                kwargs.pop("notify", None)
+                fn(ctx["peer"], src_path, **kwargs)
+        except Exception:
+            self.logger.exception("restore original failed")
+            self._toast("error", "Не удалось вернуть оригинал")
+
+    @staticmethod
+    def _cache_dir() -> str:
+        d = os.path.join(get_cache_dir(), "sticker_conv")
+        ensure_dir_exists(d)
+        return d
+
+    def _cleanup_cache(self):
+        try:
+            d = self._cache_dir()
+            now = time.time()
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if os.path.isfile(p) and now - os.path.getmtime(p) > 86400:
+                    delete_file(p)
+        except Exception:
+            self.logger.exception("cache cleanup failed")
+
+    @staticmethod
+    def _toast(kind: str, text: str):
+        try:
+            if kind == "error":
+                BulletinHelper.show_error(text)
+            else:
+                BulletinHelper.show_info(text)
+        except Exception as e:
+            logger.warning("bulletin failed (%s): %s", e, text)
