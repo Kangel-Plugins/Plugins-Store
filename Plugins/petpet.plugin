@@ -7,18 +7,24 @@ import struct
 import time
 import zlib
 from base64 import b64decode
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+from contextvars import copy_context
+from functools import lru_cache
+from threading import Event, Lock, Thread
+from traceback import extract_tb
 from typing import Any, List
+from uuid import uuid4
 
-import requests
 from PIL import Image
 
 from java import jarray, jint, jlong
 from java.io import FileOutputStream
 from java.lang import Long
-from java.util.concurrent import CountDownLatch, TimeUnit
 
 from android.graphics import Bitmap, BitmapFactory, Canvas
 from android.media import MediaMetadataRetriever
+from android.os import Build
+from android_utils import run_on_ui_thread
 from base_plugin import (
     BasePlugin,
     HookResult,
@@ -27,17 +33,14 @@ from base_plugin import (
     MenuItemType,
 )
 from client_utils import (
-    GLOBAL_QUEUE,
     get_client,
+    get_connections_manager,
     get_file_loader,
-    get_last_fragment,
     get_messages_controller,
-    run_on_queue,
     send_request,
 )
 from file_utils import ensure_dir_exists, get_cache_dir
 from org.telegram.messenger import (
-    AndroidUtilities,
     ChatObject,
     DialogObject,
     FileLoader,
@@ -53,20 +56,23 @@ from ui.settings import Header, Selector, Switch, Text
 
 __id__ = "petpet"
 __name__ = "petpet"
-__description__ = "Creates a petpet gif from avatars, photos, stickers, or image URLs"
+__description__ = "Создает гифку где рука гладит аватарку, фото или стикер и отправляет ее в текущий чат"
 __author__ = "@limeplug"
-__version__ = "1.0.6"
+__version__ = "1.0.9"
 __icon__ = "masquernya/14"
-__app_version__ = ">=12.5.1"
-__sdk_version__ = ">=1.4.4.3"
+__app_version__ = ">=13.1.1"
+__category__ = ["fun", "media"]
+__sdk_version__ = ">=1.4.5.3"
 
 COMMANDS = (".petpet", ".петпет")
 FRAMES = 10
 DELAY_VALUES = (20, 30, 40, 50, 70, 100)
 RESOLUTION_VALUES = (64, 128, 256, 512)
-DOWNLOAD_TIMEOUT_SEC = 20
-RESOLVE_TIMEOUT_SEC = 12
+MEDIA_TIMEOUT_SEC = 18
+ATTACH_TIMEOUT_SEC = 9
+RESOLVE_TIMEOUT_SEC = 10
 MAX_URL_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_PIXELS = 24_000_000
 RUSSIAN_FALLBACK_LANGUAGES = frozenset("ru be kk ky uz tg tt ba".split())
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 URL_RE = re.compile(r"^https?://", re.I)
@@ -339,6 +345,7 @@ PLUGIN_STRINGS = {
         "error_no_image": "Нет картинки: ответьте на фото, укажите @user или URL",
         "error_no_chat": "Откройте чат и попробуйте снова",
         "error_secret": "Petpet недоступен в секретных чатах",
+        "error_protected_media": "Petpet недоступен для защищённых и исчезающих медиа",
         "error_cant_send": "Сюда нельзя отправлять сообщения",
         "error_busy": "Уже делается другая гифка, подождите",
         "error_user": "Не удалось найти пользователя",
@@ -374,6 +381,7 @@ PLUGIN_STRINGS = {
         "error_no_image": "No image: reply to a photo, pass @user, or a URL",
         "error_no_chat": "Open a chat and try again",
         "error_secret": "Petpet is not available in secret chats",
+        "error_protected_media": "Petpet is not available for protected or disappearing media",
         "error_cant_send": "You can't send messages in this chat",
         "error_busy": "Another petpet is already running",
         "error_user": "Could not find that user",
@@ -529,6 +537,12 @@ def load_hand_frames():
     return frames
 
 
+@lru_cache(maxsize=2)
+def resized_hand_frames(resolution):
+    resample = resample_filter()
+    return tuple(frame.resize((resolution, resolution), resample) for frame in load_hand_frames())
+
+
 def squish_box(index, resolution):
     bounce = index if index < FRAMES / 2.0 else FRAMES - index
     width = 0.8 + bounce * 0.02
@@ -568,77 +582,109 @@ def shared_palette(avatar, hands, resolution):
 _ALPHA_MASK_LUT = bytes([255] * 8 + [0] * 248)
 
 
-def apply_transparency(paletted, rgba):
-    mask = rgba.getchannel("A").point(_ALPHA_MASK_LUT)
+def apply_transparency(paletted, alpha):
+    mask = alpha.point(_ALPHA_MASK_LUT)
     paletted.paste(Image.new("P", paletted.size, 255), mask=mask)
     paletted.info["transparency"] = 255
     return paletted
 
 
-def render_petpet(avatar_image, resolution, delay):
+def render_petpet(avatar_image, resolution, delay, stop=None):
     cleanup_old_files()
-    source_hands = load_hand_frames()
-    resample = resample_filter()
-    avatar = avatar_image.convert("RGBA")
+    avatar = avatar_image.copy() if avatar_image.mode == "RGBA" else avatar_image.convert("RGBA")
     limit = max(resolution * 2, 160)
-    if max(avatar.size) > limit:
-        avatar.thumbnail((limit, limit), resample)
-    palette = shared_palette(avatar, source_hands, resolution)
-    hands = [frame.resize((resolution, resolution), resample) for frame in source_hands]
-    frames = []
-    dither = dither_none()
+    avatar.thumbnail((limit, limit), resample_filter())
+    palette = shared_palette(avatar, load_hand_frames(), resolution)
+    hands = resized_hand_frames(resolution)
+    atlas = Image.new("RGB", (resolution, resolution * FRAMES))
+    alpha = []
     for index in range(FRAMES):
+        check_stop(stop)
         rgba = compose_frame(index, avatar, hands, resolution)
-        paletted = rgba.convert("RGB").quantize(palette=palette, dither=dither)
-        frames.append(apply_transparency(paletted, rgba))
-    output = os.path.join(work_dir(), "petpet_%d.gif" % int(time.time() * 1000))
-    frames[0].save(
-        output,
-        save_all=True,
-        append_images=frames[1:],
-        duration=max(20, int(delay)),
-        loop=0,
-        disposal=2,
-        transparency=255,
-        optimize=False,
-    )
+        atlas.paste(rgba.convert("RGB"), (0, index * resolution))
+        alpha.append(rgba.getchannel("A"))
+    indexed = atlas.quantize(palette=palette, dither=dither_none())
+    del atlas
+    frames = []
+    for index, channel in enumerate(alpha):
+        y = index * resolution
+        frames.append(apply_transparency(indexed.crop((0, y, resolution, y + resolution)), channel))
+    check_stop(stop)
+    output = os.path.join(work_dir(), "petpet_%s.gif" % uuid4().hex)
+    try:
+        frames[0].save(
+            output,
+            save_all=True,
+            append_images=frames[1:],
+            duration=max(20, int(delay)),
+            loop=0,
+            disposal=2,
+            transparency=255,
+            optimize=False,
+        )
+    except Exception:
+        remove_file(output)
+        raise
     return output
 
 
-def open_image(source):
-    image = Image.open(source)
-    image.load()
-    return image.convert("RGBA")
+class Cancelled(Exception):
+    pass
 
 
-def open_loaded(path):
+def check_stop(stop):
+    if stop is not None and stop.is_set():
+        raise Cancelled()
+
+
+class MediaBudget:
+    def __init__(self, stop, resolution):
+        self.stop = stop
+        self.resolution = resolution
+        self.limit = max(160, resolution * 2)
+        self.deadline = time.monotonic() + MEDIA_TIMEOUT_SEC
+
+
+def open_image(source, limit):
+    with Image.open(source) as image:
+        if image.width * image.height > MAX_IMAGE_PIXELS:
+            raise ValueError("image dimensions exceed limit")
+        image.draft("RGB", (limit, limit))
+        if image.mode in ("RGB", "RGBA", "L", "LA"):
+            image.thumbnail((limit, limit), resample_filter())
+            return image.convert("RGBA")
+        result = image.convert("RGBA")
+        result.thumbnail((limit, limit), resample_filter())
+        return result
+
+
+def open_loaded(path, limit):
     if not path:
         return None
     try:
-        return open_image(path)
+        return open_image(path, limit)
+    except (ValueError, Image.DecompressionBombError):
+        return None
     except Exception:
-        return image_from_bitmap(path)
+        return image_from_bitmap(path, limit)
 
 
-def image_from_bitmap(path):
-    text = as_path(path)
-    if not text:
-        return None
+def image_from_bitmap(path, limit):
     try:
-        bitmap = BitmapFactory.decodeFile(text)
+        options = BitmapFactory.Options()
+        options.inJustDecodeBounds = True
+        BitmapFactory.decodeFile(path, options)
+        width, height = int(options.outWidth), int(options.outHeight)
+        if min(width, height) <= 0 or width * height > MAX_IMAGE_PIXELS:
+            return None
+        sample = 1
+        while max(width, height) >= limit * sample * 2:
+            sample *= 2
+        options.inJustDecodeBounds = False
+        options.inSampleSize = sample
+        return bitmap_to_image(BitmapFactory.decodeFile(path, options), limit)
     except Exception:
         return None
-    if bitmap is None:
-        return None
-    try:
-        return open_image(save_bitmap(bitmap, "decoded"))
-    except Exception:
-        return None
-    finally:
-        try:
-            bitmap.recycle()
-        except Exception:
-            pass
 
 
 def file_ready(path):
@@ -651,110 +697,196 @@ def file_ready(path):
         return False
 
 
-def wait_for_file(path, timeout=DOWNLOAD_TIMEOUT_SEC, refresh=None):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if refresh is not None:
-            try:
-                path = refresh() or path
-            except Exception:
-                pass
+def attachment_path(loader, attach, location, ext):
+    if attach is None:
+        return None
+    document = isinstance(attach, TLRPC.Document)
+    try:
+        path = loader.getPathToAttach(attach, ext, True)
         if file_ready(path):
             return as_path(path)
-        time.sleep(0.15)
-    return as_path(path) if file_ready(path) else None
+        if not document and location is not None:
+            try:
+                path = loader.getLocalFile(location)
+                if file_ready(path):
+                    return as_path(path)
+            except AttributeError:
+                pass
+        if document:
+            get_path = getattr(loader, "getPathToAttachForAccount", None)
+            path = get_path(attach) if get_path is not None else loader.getPathToAttach(attach)
+        else:
+            path = loader.getPathToAttach(attach, ext, False)
+        return as_path(path) if file_ready(path) else None
+    except Exception:
+        return None
 
 
-def load_attach(account, attach, parent, location=None, ext="jpg"):
-    if attach is None and location is None:
+def load_attach(account, attach, parent, media, location=None, ext="jpg"):
+    check_stop(media.stop)
+    if attach is None:
         return None
     loader = get_file_loader(account)
-
-    def current_path():
-        if attach is None:
-            return None
-        try:
-            if isinstance(attach, TLRPC.Document):
-                return loader.getPathToAttach(attach)
-            return loader.getPathToAttach(attach, True)
-        except Exception:
-            return None
-
-    path = current_path()
-    if file_ready(path):
-        return as_path(path)
-    try:
-        if location is not None:
-            loader.loadFile(location, parent, ext, FileLoader.PRIORITY_HIGH, jint(1))
-        elif attach is not None:
-            loader.loadFile(attach, parent, FileLoader.PRIORITY_HIGH, jint(0))
-    except Exception:
-        try:
-            if location is not None:
-                loader.loadFile(location, parent, ext, FileLoader.PRIORITY_HIGH, 1)
-        except Exception:
-            return as_path(path) if file_ready(path) else None
-    return wait_for_file(path, refresh=current_path)
-
-
-def save_bitmap(bitmap, prefix):
-    if bitmap is None:
+    document = isinstance(attach, TLRPC.Document)
+    path_ext = None if document else ext
+    path = attachment_path(loader, attach, location, path_ext)
+    if path:
+        return path
+    deadline = min(media.deadline, time.monotonic() + ATTACH_TIMEOUT_SEC)
+    if deadline <= time.monotonic():
         return None
-    path = os.path.join(work_dir(), "%s_%d.png" % (prefix, int(time.time() * 1000)))
-    stream = FileOutputStream(path)
     try:
-        ok = bitmap.compress(Bitmap.CompressFormat.PNG, jint(100), stream)
-    finally:
+        cache_path = as_path(loader.getPathToAttach(attach, path_ext, True))
+        if location is not None and getattr(location, "location", None) is not None:
+            file_name = FileLoader.getAttachFileName(location.location, ext)
+            if not file_name:
+                return None
+            loader.loadFile(location, parent, ext, FileLoader.PRIORITY_HIGH, jint(1))
+        elif document:
+            file_name = FileLoader.getAttachFileName(attach)
+            if not file_name:
+                return None
+            loader.loadFile(attach, parent, FileLoader.PRIORITY_HIGH, jint(0))
+        else:
+            return None
+    except Exception:
+        return None
+    started = time.monotonic()
+    while True:
+        check_stop(media.stop)
+        if file_ready(cache_path):
+            return cache_path
+        now = time.monotonic()
+        if now >= deadline or (now - started >= 0.35 and not loader.isLoadingFile(file_name)):
+            return attachment_path(loader, attach, location, path_ext)
+        media.stop.wait(min(0.12, deadline - now))
+
+
+def remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def recycle_bitmap(bitmap):
+    if bitmap is not None:
         try:
-            stream.close()
+            bitmap.recycle()
         except Exception:
             pass
-    if not ok or not file_ready(path):
+
+
+def bitmap_to_image(bitmap, limit):
+    if bitmap is None:
         return None
-    return path
-
-
-def render_avatar_placeholder(account, peer, size):
-    drawable = AvatarDrawable()
+    path = None
     try:
-        drawable.setInfo(jint(account), peer)
-    except Exception:
-        drawable.setInfo(peer)
-    bitmap = Bitmap.createBitmap(jint(size), jint(size), Bitmap.Config.ARGB_8888)
-    canvas = Canvas(bitmap)
-    drawable.setBounds(jint(0), jint(0), jint(size), jint(size))
-    drawable.draw(canvas)
-    return save_bitmap(bitmap, "avatar")
+        path = os.path.join(work_dir(), "bitmap_%s.png" % uuid4().hex)
+        stream = FileOutputStream(path)
+        try:
+            ok = bitmap.compress(Bitmap.CompressFormat.PNG, jint(100), stream)
+        finally:
+            stream.close()
+        return open_image(path, limit) if ok else None
+    finally:
+        recycle_bitmap(bitmap)
+        if path is not None:
+            remove_file(path)
 
 
-def image_from_peer(account, peer, resolution):
-    location = ImageLocation.getForUserOrChat(jint(account), peer, ImageLocation.TYPE_BIG)
-    attach = None
-    if location is not None:
-        attach = getattr(location, "photoSize", None) or getattr(location, "location", None)
-    image = open_loaded(load_attach(account, attach, peer, location=location, ext="jpg"))
-    if image is not None:
-        return image
-    placeholder = render_avatar_placeholder(account, peer, max(resolution, 160))
-    return open_loaded(placeholder)
+def render_avatar_placeholder(account, peer, media):
+    size = max(media.resolution, 160)
+    result = Future()
+
+    def draw():
+        if not result.set_running_or_notify_cancel():
+            return
+        bitmap = None
+        try:
+            check_stop(media.stop)
+            drawable = AvatarDrawable()
+            try:
+                drawable.setInfo(jint(account), peer)
+            except Exception:
+                drawable.setInfo(peer)
+            bitmap = Bitmap.createBitmap(jint(size), jint(size), Bitmap.Config.ARGB_8888)
+            drawable.setBounds(jint(0), jint(0), jint(size), jint(size))
+            drawable.draw(Canvas(bitmap))
+            result.set_result(bitmap)
+        except Exception as error:
+            recycle_bitmap(bitmap)
+            result.set_exception(error)
+
+    def discard(future):
+        if future.exception() is None:
+            recycle_bitmap(future.result())
+
+    run_on_ui_thread(draw)
+    deadline = time.monotonic() + 2.0
+    while not media.stop.is_set() and time.monotonic() < deadline:
+        try:
+            bitmap = result.result(timeout=0.1)
+        except FutureTimeout:
+            continue
+        return bitmap_to_image(bitmap, media.limit)
+    if not result.cancel():
+        result.add_done_callback(discard)
+    check_stop(media.stop)
+    return None
 
 
-def closest_size(thumbs):
+def image_from_peer(account, peer, media):
+    primary = ImageLocation.TYPE_SMALL if media.resolution <= 128 else ImageLocation.TYPE_BIG
+    secondary = ImageLocation.TYPE_BIG if media.resolution <= 128 else ImageLocation.TYPE_SMALL
+    choices = []
+    fallback = None
+    loader = get_file_loader(account)
+    for kind in (primary, secondary):
+        location = ImageLocation.getForUserOrChat(jint(account), peer, kind)
+        attach = getattr(location, "location", None) if location is not None else None
+        if attach is None:
+            continue
+        path = attachment_path(loader, attach, location, "jpg")
+        image = open_loaded(path, media.limit)
+        if image is not None:
+            if not choices or media.resolution <= 128:
+                return image
+            fallback = image
+        choices.append((attach, location))
+    if choices:
+        attach, location = choices[0]
+        path = load_attach(account, attach, peer, media, location=location)
+        image = open_loaded(path, media.limit)
+        if image is not None:
+            return image
+    check_stop(media.stop)
+    return fallback if fallback is not None else render_avatar_placeholder(account, peer, media)
+
+
+def image_from_photo_thumbs(account, message, thumbs, parent, media):
     if thumbs is None:
         return None
-    try:
-        return FileLoader.getClosestPhotoSizeWithSize(thumbs, AndroidUtilities.getPhotoSize())
-    except Exception:
-        try:
-            return FileLoader.getClosestPhotoSizeWithSize(thumbs, jint(1280))
-        except Exception:
-            return None
-
-
-def image_from_photo_thumbs(account, message, thumbs, parent):
-    size = closest_size(thumbs)
-    if size is None:
+    sizes = []
+    for index in range(int(thumbs.size())):
+        size = thumbs.get(jint(index))
+        if size is not None and getattr(size, "location", None) is not None:
+            side = max(int(size.w), int(size.h))
+            if side > 0:
+                sizes.append((side, size))
+    if not sizes:
         return None
+    sizes.sort(key=lambda item: (item[0] < media.limit, abs(item[0] - media.limit)))
+    loader = get_file_loader(account)
+    for index, (side, size) in enumerate(sizes):
+        if index and side < media.resolution:
+            continue
+        check_stop(media.stop)
+        path = attachment_path(loader, size, None, "jpg")
+        image = open_loaded(path, media.limit)
+        if image is not None:
+            return image
+    size = sizes[0][1]
     location = None
     try:
         location = ImageLocation.getForObject(size, parent)
@@ -768,8 +900,8 @@ def image_from_photo_thumbs(account, message, thumbs, parent):
                 location = ImageLocation.getForDocument(size, parent)
         except Exception:
             location = None
-    path = load_attach(account, size, message or parent, location=location, ext="jpg")
-    return open_loaded(path)
+    path = load_attach(account, size, message or parent, media, location=location)
+    return open_loaded(path, media.limit)
 
 
 def sticker_kind(document):
@@ -790,50 +922,74 @@ def sticker_kind(document):
     return None
 
 
-def image_from_lottie(path, size=512):
-    text = as_path(path)
-    if not text:
+def image_from_lottie(path, size, stop):
+    if not path:
         return None
-    meta = jarray(jint)([0, 0, 0])
-    try:
-        ptr = RLottieNative.create(text, None, jint(size), jint(size), meta, False, None, False, 0)
-    except Exception:
-        return None
-    if not ptr:
-        return None
+    decoder = None
+    ptr = None
     bitmap = None
     try:
-        count = int(meta[0]) if int(meta[0]) > 0 else 1
-        frame = count // 3
+        create = getattr(RLottieNative, "createFromFile", None)
+        if create is not None:
+            decoder = create(path)
+            if decoder is None:
+                return None
+            count = int(decoder.getFrameCount())
+        else:
+            meta = jarray(jint)([0, 0, 0])
+            ptr = RLottieNative.create(path, None, jint(size), jint(size), meta, False, None, False, 0)
+            if not ptr:
+                return None
+            count = int(meta[0])
+        frame = jint(max(0, count) // 3)
         bitmap = Bitmap.createBitmap(jint(size), jint(size), Bitmap.Config.ARGB_8888)
-        if RLottieNative.getFrame(ptr, jint(frame), bitmap, True) == -5:
-            return None
-        return open_image(save_bitmap(bitmap, "lottie"))
+        for _ in range(3):
+            check_stop(stop)
+            if decoder is not None:
+                status = decoder.getFrame(frame, bitmap, True)
+            else:
+                status = RLottieNative.getFrame(ptr, frame, bitmap, True)
+            if status >= 0:
+                rendered, bitmap = bitmap, None
+                return bitmap_to_image(rendered, size)
+            if status != -5:
+                return None
+            stop.wait(0.02)
+        return None
+    except Cancelled:
+        raise
     except Exception:
         return None
     finally:
-        if bitmap is not None:
-            try:
-                bitmap.recycle()
-            except Exception:
-                pass
+        recycle_bitmap(bitmap)
         try:
-            RLottieNative.destroy(ptr)
+            if decoder is not None:
+                decoder.recycle()
+            elif ptr:
+                RLottieNative.destroy(ptr)
         except Exception:
             pass
 
 
-def image_from_video_frame(path):
-    text = as_path(path)
-    if not text:
+def image_from_video_frame(path, size):
+    if not path:
         return None
     retriever = MediaMetadataRetriever()
     bitmap = None
     try:
-        retriever.setDataSource(text)
-        bitmap = retriever.getFrameAtTime(jlong(0), MediaMetadataRetriever.OPTION_CLOSEST)
+        retriever.setDataSource(path)
+        if Build.VERSION.SDK_INT >= 27:
+            try:
+                bitmap = retriever.getScaledFrameAtTime(
+                    jlong(0), MediaMetadataRetriever.OPTION_CLOSEST, jint(size), jint(size)
+                )
+            except Exception:
+                pass
+        if bitmap is None:
+            bitmap = retriever.getFrameAtTime(jlong(0), MediaMetadataRetriever.OPTION_CLOSEST)
         if bitmap is None:
             bitmap = retriever.getFrameAtTime(jlong(0))
+        return bitmap_to_image(bitmap, size)
     except Exception:
         return None
     finally:
@@ -841,71 +997,64 @@ def image_from_video_frame(path):
             retriever.release()
         except Exception:
             pass
-    if bitmap is None:
-        return None
-    try:
-        return open_image(save_bitmap(bitmap, "sticker"))
-    except Exception:
-        return None
-    finally:
-        try:
-            bitmap.recycle()
-        except Exception:
-            pass
 
 
-def image_from_document(account, message, document):
+def image_from_document(account, message, document, media, kind=None):
     if document is None:
         return None
     mime = str(getattr(document, "mime_type", "") or "").lower()
-    file_name = str(getattr(document, "file_name", "") or "").lower()
-    kind = sticker_kind(document)
-    is_image = mime in ("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif") or file_name.endswith(
-        (".jpg", ".jpeg", ".png", ".webp", ".gif")
-    )
+    is_image = mime in ("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif")
+    if not is_image and kind is None:
+        file_name = str(FileLoader.getDocumentFileName(document) or "").lower()
+        is_image = file_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif"))
     if is_image or kind is not None:
-        ext = "jpg"
+        path = load_attach(account, document, message, media)
+        check_stop(media.stop)
         if kind == "lottie":
-            ext = "tgs"
-        elif kind == "video":
-            ext = "webm"
-        elif "png" in mime:
-            ext = "png"
-        elif "webp" in mime or kind == "image":
-            ext = "webp"
-        elif "gif" in mime:
-            ext = "gif"
-        path = load_attach(account, document, message, ext=ext)
-        if kind == "lottie":
-            image = image_from_lottie(path)
-        elif kind == "video":
-            image = image_from_video_frame(path)
-        else:
-            image = open_loaded(path)
-        if image is not None:
-            return image
-    thumbs = getattr(document, "thumbs", None)
-    return image_from_photo_thumbs(account, message, thumbs, document)
+            return image_from_lottie(path, max(160, media.resolution), media.stop)
+        if kind == "video":
+            return image_from_video_frame(path, max(160, media.resolution))
+        return open_loaded(path, media.limit)
+    return None
 
 
-def image_from_message(account, message):
+def image_from_message(account, message, media):
     if message is None or not isinstance(message, MessageObject):
         return None
+    owner = message.messageOwner
+    dialog_id = as_int(message.getDialogId())
+    is_preview = getattr(message, "hasExtendedMediaPreview", None)
+    is_ephemeral = getattr(message, "isEphemeral", None)
+    controller = get_messages_controller(account)
+    no_forwards = getattr(controller, "isPeerNoForwards", None)
+    no_chat_forwards = getattr(controller, "isChatNoForwards", None)
+    peer_protected = no_forwards(jlong(dialog_id)) if no_forwards is not None else (
+        dialog_id < 0 and no_chat_forwards is not None and no_chat_forwards(jlong(-dialog_id))
+    )
+    if (
+        peer_protected or getattr(owner, "noforwards", False) or message.isSecretMedia()
+        or (is_preview is not None and is_preview()) or (is_ephemeral is not None and is_ephemeral())
+    ):
+        raise RuntimeError(tr("error_protected_media"))
     document = None
     try:
         document = message.getDocument()
     except Exception:
         document = None
-    if sticker_kind(document) is not None:
-        image = image_from_document(account, message, document)
+    kind = sticker_kind(document)
+    if kind is not None:
+        image = image_from_document(account, message, document, media, kind)
         if image is not None:
             return image
-    image = image_from_photo_thumbs(
-        account, message, getattr(message, "photoThumbs", None), getattr(message, "photoThumbsObject", None)
-    )
-    if image is not None:
+    thumbs = getattr(message, "photoThumbs", None)
+    parent = getattr(message, "photoThumbsObject", None)
+    if (thumbs is None or parent is None) and isinstance(document, TLRPC.Document):
+        thumbs = getattr(document, "thumbs", None)
+        parent = document
+    image = image_from_photo_thumbs(account, message, thumbs, parent, media)
+    if image is not None or kind is not None:
         return image
-    return image_from_document(account, message, document)
+    return image_from_document(account, message, document, media)
 
 
 def sender_of(account, message):
@@ -932,28 +1081,32 @@ def peer_from_dialog(account, dialog_id):
     return None
 
 
-def download_url(url):
-    response = requests.get(
-        url,
-        timeout=DOWNLOAD_TIMEOUT_SEC,
-        headers={"User-Agent": "exteragram-petpet/1.0"},
-        stream=True,
-    )
-    response.raise_for_status()
-    content_type = str(response.headers.get("Content-Type") or "").lower()
-    if content_type and not content_type.startswith("image/") and "octet-stream" not in content_type:
-        raise ValueError("not an image")
-    data = io.BytesIO()
-    total = 0
-    for chunk in response.iter_content(64 * 1024):
-        if not chunk:
-            continue
-        total += len(chunk)
-        if total > MAX_URL_BYTES:
+def download_url(url, media):
+    import requests
+
+    check_stop(media.stop)
+    with requests.get(
+        url, timeout=(5, 5), headers={"User-Agent": "exteragram-petpet/1.0"}, stream=True
+    ) as response, io.BytesIO() as data:
+        response.raise_for_status()
+        content_type = str(response.headers.get("Content-Type") or "").lower()
+        if content_type and not content_type.startswith("image/") and "octet-stream" not in content_type:
+            raise ValueError("not an image")
+        length = str(response.headers.get("Content-Length") or "")
+        if length.isdigit() and int(length) > MAX_URL_BYTES:
             raise ValueError("image too large")
-        data.write(chunk)
-    data.seek(0)
-    return open_image(data)
+        total = 0
+        for chunk in response.iter_content(16 * 1024):
+            check_stop(media.stop)
+            if time.monotonic() >= media.deadline:
+                raise TimeoutError("image download took too long")
+            if chunk:
+                total += len(chunk)
+                if total > MAX_URL_BYTES:
+                    raise ValueError("image too large")
+                data.write(chunk)
+        data.seek(0)
+        return open_image(data, media.limit)
 
 
 TME_PREFIXES = (
@@ -993,24 +1146,39 @@ def lookup_cached_peer(account, username):
         return None
 
 
-def resolve_username(account, username):
+def resolve_username(account, username, stop):
     cached = lookup_cached_peer(account, username)
     if cached is not None:
         return cached
     req = TLRPC.TL_contacts_resolveUsername()
     req.username = username
-    latch = CountDownLatch(1)
+    done = Event()
     box = {}
 
     def on_done(response, error):
         box["response"] = response
         box["error"] = error
-        latch.countDown()
+        done.set()
 
-    send_request(req, on_done, account=account)
-    finished = getattr(latch, "await")(RESOLVE_TIMEOUT_SEC, TimeUnit.SECONDS)
-    if not finished:
+    check_stop(stop)
+    token = send_request(req, on_done, account=account)
+    if token == 0:
         return None
+    deadline = time.monotonic() + RESOLVE_TIMEOUT_SEC
+    try:
+        while not done.is_set():
+            check_stop(stop)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            done.wait(min(remaining, 0.12))
+    finally:
+        if token and not done.is_set():
+            try:
+                get_connections_manager(account).cancelRequest(jint(token), True)
+            except Exception:
+                pass
+    check_stop(stop)
     if box.get("error") is not None or box.get("response") is None:
         return None
     response = box["response"]
@@ -1062,18 +1230,50 @@ def notify(kind, message):
         BulletinHelper.show_info(message)
 
 
-def send_gif(account, dialog_id, path, reply):
-    client = get_client(account)
-    peer = as_int(dialog_id, 0)
+def command_send_options(params):
+    options = {}
+    for key in ("replyToTopMsg", "monoForumPeer", "scheduleDate", "scheduleRepeatPeriod"):
+        value = getattr(params, key, None)
+        if value:
+            options[key] = value
+    try:
+        if not params.getClass().getField("notify").getBoolean(params):
+            options["notify"] = False
+    except Exception:
+        pass
+    return options
+
+
+def chat_send_options(fragment, account, dialog_id):
+    if not isinstance(fragment, ChatActivity):
+        return {}
+    if as_int(fragment.getCurrentAccount(), -1) != account or as_int(fragment.getDialogId()) != dialog_id:
+        return {}
+    options = {}
+    thread = fragment.getThreadMessage()
+    if thread is not None:
+        options["replyToTopMsg"] = thread
+    get_peer = getattr(fragment, "getSendMonoForumPeerId", None)
+    if get_peer is not None:
+        peer = as_int(get_peer())
+        if peer:
+            options["monoForumPeer"] = peer
+    return options
+
+
+def send_gif(account, dialog_id, path, reply, send_options):
+    options = dict(send_options)
+    if reply is None:
+        reply = options.get("replyToTopMsg")
     if reply is not None:
-        client.send_document(peer, path, caption="", replyToMsg=reply)
-        return
-    client.send_document(peer, path, "")
+        options["replyToMsg"] = reply
+    get_client(account).send_document(dialog_id, path, "", **options)
 
 
 class PetpetPlugin(BasePlugin):
     def on_plugin_load(self):
-        self._busy = False
+        self._stop = Event()
+        self._job_lock = Lock()
         self.add_on_send_message_hook()
         self.add_menu_item(
             MenuItemData(
@@ -1108,6 +1308,9 @@ class PetpetPlugin(BasePlugin):
             )
         )
         self.log("petpet loaded")
+
+    def on_plugin_unload(self):
+        self._stop.set()
 
     def create_settings(self) -> List[Any]:
         delay_items = ["%d ms" % value for value in DELAY_VALUES]
@@ -1190,10 +1393,10 @@ class PetpetPlugin(BasePlugin):
     def _peer_from_context(self, context):
         return context.get("user") or context.get("chat")
 
-    def _image_from_peer_or_raise(self, account, peer):
+    def _image_from_peer_or_raise(self, account, peer, media):
         if peer is None:
             raise RuntimeError(tr("error_user"))
-        image = image_from_peer(account, peer, self.resolution())
+        image = image_from_peer(account, peer, media)
         if image is None:
             raise RuntimeError(tr("error_download"))
         return image
@@ -1213,10 +1416,11 @@ class PetpetPlugin(BasePlugin):
         self._start(
             account,
             as_int(getattr(params, "peer", 0), 0),
-            get_last_fragment(),
+            None,
             message=reply,
             argument=argument,
             reply=self._reply_to(reply),
+            send_options=command_send_options(params),
         )
         return HookResult(strategy=HookStrategy.CANCEL)
 
@@ -1225,7 +1429,7 @@ class PetpetPlugin(BasePlugin):
             return
         message = context.get("message")
         self._start(
-            as_int(context.get("account"), 0),
+            as_int(context.get("account"), -1),
             as_int(context.get("dialog_id"), 0),
             context.get("fragment"),
             message=message,
@@ -1244,7 +1448,7 @@ class PetpetPlugin(BasePlugin):
             else:
                 dialog_id = peer_id
         self._start(
-            as_int(context.get("account"), 0),
+            as_int(context.get("account"), -1),
             dialog_id,
             context.get("fragment"),
             peer=peer,
@@ -1254,59 +1458,102 @@ class PetpetPlugin(BasePlugin):
         if not self._flag("enable_chat_menu"):
             return
         self._start(
-            as_int(context.get("account"), 0),
+            as_int(context.get("account"), -1),
             as_int(context.get("dialog_id"), 0),
             context.get("fragment"),
             peer=self._peer_from_context(context),
         )
 
-    def _start(self, account, dialog_id, fragment, message=None, peer=None, argument="", reply=None):
-        account = as_int(account, 0)
+    def _start(self, account, dialog_id, fragment, message=None, peer=None, argument="", reply=None, send_options=None):
+        account = as_int(account, -1)
         dialog_id = as_int(dialog_id, 0)
-        if not dialog_id:
-            if not isinstance(fragment, ChatActivity):
-                fragment = get_last_fragment()
-            if isinstance(fragment, ChatActivity):
-                try:
-                    dialog_id = as_int(fragment.getDialogId(), 0)
-                except Exception:
-                    dialog_id = 0
+        if account < 0:
+            notify("error", tr("error_no_chat"))
+            return
+        if not dialog_id and send_options is None and isinstance(fragment, ChatActivity):
+            if as_int(fragment.getCurrentAccount(), -1) == account:
+                dialog_id = as_int(fragment.getDialogId())
         error = can_send_to(account, dialog_id)
         if error:
             notify("error", error)
             return
-        if self._busy:
+        stop, job_lock = self._stop, self._job_lock
+        if stop.is_set():
+            return
+        if not job_lock.acquire(blocking=False):
             notify("error", tr("error_busy"))
             return
-        self._busy = True
-        notify("info", tr("making"))
-        job = {
-            "account": account,
-            "dialog_id": dialog_id,
-            "message": message,
-            "peer": peer,
-            "argument": argument or "",
-            "reply": reply,
-        }
-        run_on_queue(lambda: self._run(job), GLOBAL_QUEUE)
-
-    def _run(self, job):
         try:
-            image = self._resolve_image(job)
+            job = {
+                "account": account,
+                "dialog_id": dialog_id,
+                "message": message,
+                "peer": peer,
+                "argument": argument or "",
+                "reply": reply,
+                "send_options": chat_send_options(fragment, account, dialog_id) if send_options is None else send_options,
+                "resolution": self.resolution(),
+                "delay": self.delay_ms(),
+                "prefer_media": self._flag("prefer_media"),
+            }
+            notify("info", tr("making"))
+            Thread(
+                target=copy_context().run,
+                args=(self._run, job, stop, job_lock),
+                name="petpet-worker",
+                daemon=True,
+            ).start()
+        except Exception as error:
+            job_lock.release()
+            self.log("petpet could not start worker: %s" % type(error).__name__)
+            if not stop.is_set():
+                notify("error", tr("error_generic"))
+
+    def _run(self, job, stop, job_lock):
+        started = time.monotonic()
+        stage = "source"
+        path = None
+        dispatched = False
+        try:
+            check_stop(stop)
+            media = MediaBudget(stop, job["resolution"])
+            image = self._resolve_image(job, media)
+            check_stop(stop)
             if image is None:
+                self.log("petpet source unavailable after %d ms" % ((time.monotonic() - started) * 1000))
                 notify("error", tr("error_no_image"))
                 return
-            path = render_petpet(image, self.resolution(), self.delay_ms())
-            send_gif(job["account"], job["dialog_id"], path, job.get("reply"))
-            notify("success", tr("success"))
+            resolved = time.monotonic()
+            stage = "render"
+            path = render_petpet(image, media.resolution, job["delay"], stop)
+            rendered = time.monotonic()
+            check_stop(stop)
+            stage = "dispatch"
+            send_gif(job["account"], job["dialog_id"], path, job.get("reply"), job["send_options"])
+            dispatched = True
+            self.log("petpet %dpx: source=%d ms, render=%d ms, dispatch=%d ms" % (
+                media.resolution, (resolved - started) * 1000, (rendered - resolved) * 1000,
+                (time.monotonic() - rendered) * 1000,
+            ))
+            if not stop.is_set():
+                notify("success", tr("success"))
+        except Cancelled:
+            pass
         except Exception as error:
-            self.log("petpet failed: %s" % error)
-            message = str(error) if isinstance(error, RuntimeError) else tr("error_generic")
-            notify("error", message or tr("error_generic"))
+            trace = " > ".join("%s:%d" % (frame.name, frame.lineno) for frame in extract_tb(error.__traceback__)[-5:])
+            detail = ": " + str(error) if isinstance(error, TypeError) else ""
+            self.log("petpet failed at %s after %d ms: %s%s [%s]" % (
+                stage, (time.monotonic() - started) * 1000, type(error).__name__, detail, trace,
+            ))
+            if not stop.is_set():
+                message = str(error) if isinstance(error, RuntimeError) else tr("error_generic")
+                notify("error", message or tr("error_generic"))
         finally:
-            self._busy = False
+            if path is not None and not dispatched:
+                remove_file(path)
+            job_lock.release()
 
-    def _resolve_image(self, job):
+    def _resolve_image(self, job, media):
         account = job["account"]
         argument = (job.get("argument") or "").strip()
         message = job.get("message")
@@ -1316,23 +1563,22 @@ class PetpetPlugin(BasePlugin):
             token = argument.split()[0]
             username = username_from_text(token)
             if username:
-                return self._image_from_peer_or_raise(
-                    account, resolve_username(account, username)
-                )
+                resolved = resolve_username(account, username, media.stop)
+                return self._image_from_peer_or_raise(account, resolved, MediaBudget(media.stop, media.resolution))
             if URL_RE.match(token):
                 try:
-                    return download_url(token)
+                    return download_url(token, media)
+                except Cancelled:
+                    raise
                 except Exception as error:
-                    self.log("petpet url failed: %s" % error)
-                    raise RuntimeError(tr("error_url"))
+                    self.log("petpet URL failed: %s" % type(error).__name__)
+                    raise RuntimeError(tr("error_url")) from error
             if token.isdigit():
-                return self._image_from_peer_or_raise(
-                    account, peer_from_dialog(account, int(token))
-                )
+                return self._image_from_peer_or_raise(account, peer_from_dialog(account, int(token)), media)
             raise RuntimeError(tr("error_no_image"))
 
-        if self._flag("prefer_media") and message is not None:
-            image = image_from_message(account, message)
+        if job["prefer_media"] and message is not None:
+            image = image_from_message(account, message, media)
             if image is not None:
                 return image
 
@@ -1342,4 +1588,4 @@ class PetpetPlugin(BasePlugin):
             peer = peer_from_dialog(account, job["dialog_id"])
         if peer is None:
             return None
-        return image_from_peer(account, peer, self.resolution())
+        return image_from_peer(account, peer, media)
