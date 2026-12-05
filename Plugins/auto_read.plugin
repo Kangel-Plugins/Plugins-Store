@@ -1,990 +1,1538 @@
 __id__ = 'auto_read'
 __name__ = 'Auto Read'
-__description__ = 'Авто-чтение выбранных чатов, папок и тем форумов.'
-__author__ = '~GRED~(@GREDpl) модификацияот @l_Nuril_l'
-__version__ = '2.2'
+__description__ = 'Авто-чтение выбранных чатов, папок и тем форумов в рабработке так так же участвовали @l_Nuril_l и Е̷в̷г̷е̷н̷и̷й̷.'
+__author__ = '~GRED~(@GREDpl) модификация от @l_Nuril_l и Е̷в̷г̷е̷н̷и̷й̷ '
+__version__ = '2.3'
 __icon__ = 'exteraPlugins/0'
-__min_version__ = '11.12.0'
+__app_version__ = '>=11.12.0'
 
 import json
 import threading
 import time
-from typing import Any
+from collections import deque
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from base_plugin import BasePlugin, MenuItemData, MenuItemType, HookResult
-from client_utils import get_last_fragment, get_messages_controller, send_request, RequestCallback
+from base_plugin import BasePlugin, HookResult, MenuItemData, MenuItemType
 try:
-    from client_utils import get_account_instance
-except Exception:
-    get_account_instance = None
-from android_utils import run_on_ui_thread
-try:
-    from android_utils import copy_to_clipboard
-except Exception:
-    copy_to_clipboard = None
-from ui.bulletin import BulletinHelper
-from ui.settings import Header, Switch, Divider, Text
-from ui.alert import AlertDialogBuilder
-from org.telegram.tgnet import TLRPC
-
+    from base_plugin import MethodHook
+except ImportError:
+    MethodHook = None
 try:
     from hook_utils import find_class
-except Exception:
+except ImportError:
     find_class = None
+from client_utils import RequestCallback, get_last_fragment, send_request
+from android_utils import run_on_ui_thread
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Selector, Switch, Text
+from java.util import ArrayList
+from org.telegram.messenger import (
+    AccountInstance, ApplicationLoader, ChatObject, DialogObject, MessagesController,
+    MessagesStorage, NotificationCenter, UserConfig,
+)
+from org.telegram.tgnet import ConnectionsManager, TLRPC
+
+try:
+    from android_utils import copy_to_clipboard
+except ImportError:
+    copy_to_clipboard = None
+
+try:
+    from client_utils import STAGE_QUEUE, run_on_queue
+except ImportError:
+    run_on_queue = None
+    STAGE_QUEUE = None
+
+
+# ── Константы ─────────────────────────────────────────────────────────────
+
+HOOK_NAMES = (
+    "TL_updateNewMessage", "TL_updateNewChannelMessage",
+    "TL_updateShortMessage", "TL_updateShortChatMessage",
+    "TL_updateMessageReactions", "TL_updates", "TL_updatesCombined",
+)
+
+KEY_CHATS = "chats_v2"        # {"<user id аккаунта>": [dialog_id, ...]}
+KEY_FOLDERS = "folders_v2"    # {"<user id аккаунта>": [folder_id, ...]}
+KEY_SCHEMA = "schema"
+LEGACY_CHATS = "chat_ids"
+LEGACY_FOLDERS = "folder_ids"
+KEY_EXCLUDED = "excluded_v2"  # {"<user id аккаунта>": [dialog_id, ...]} - не читать, даже если чат в папке
+LEGACY_EXCLUDED = "excluded_ids"
+
+MODES = ("default", "local", "online", "ghost")
+MODE_LABELS = {
+    "default": "⚙️ По умолчанию",
+    "local": "🏠 Только локально",
+    "online": "🖥 Только онлайн",
+    "ghost": "👻 Под призрака",
+}
+
+SWEEP_INTERVAL = 45.0        # сек: периодическая проверка
+SWEEP_MIN_GAP = 30.0         # сек: минимум между проверками, запускаемыми хуками
+RESUME_DELAYS = (0.5, 3.0, 8.0, 20.0)
+FOLLOWUP_DELAY = 2.5         # хук приходит раньше, чем клиент обработал сообщение
+CHAIN_DELAY = 3.0
+CHAIN_MAX = 3
+LOCAL_RETRY_GAP = 2.0        # повтор локального чтения того же max_id не чаще
+LOCAL_RETRY_MAX = 3          # ...и не больше N раз подряд
+LOCAL_RETRY_COOLDOWN = 300.0  # потом пауза
+FOLDER_CACHE_TTL = 15.0
+TOPICS_RETRY = 300.0
+STORIES_THROTTLE = 60.0
+REACTIONS_THROTTLE = 1.0
+LOG_LIMIT = 1200
+STATE_LIMIT = 2000
+STATE_SYNC_GAP = 2.0         # сек: как часто перечитывать списки чатов/папок/исключений из настроек
+
+
+# ── Утилиты для Java-объектов ─────────────────────────────────────────────
+
+def _jlist(lst) -> list:
+    """Java List / Python iterable -> list (None -> [])."""
+    if lst is None:
+        return []
+    try:
+        return [lst.get(i) for i in range(lst.size())]
+    except Exception:
+        pass
+    try:
+        return list(lst)
+    except Exception:
+        return []
+
+
+def _field(obj, name: str, default=None):
+    """Публичное java-поле; если имя перекрыто методом - берём через рефлексию."""
+    try:
+        value = getattr(obj, name)
+    except Exception:
+        return default
+    if value is not None and callable(value):
+        try:
+            return obj.getClass().getField(name).get(obj)
+        except Exception:
+            try:
+                return value()
+            except Exception:
+                return default
+    return default if value is None else value
+
+
+def _int_set(lst) -> Set[int]:
+    res = set()
+    for x in _jlist(lst):
+        try:
+            res.add(int(x))
+        except Exception:
+            continue
+    return res
+
+
+def _dialog_id_set(lst) -> Set[int]:
+    res = set()
+    for d in _jlist(lst):
+        try:
+            res.add(int(d.id))
+        except Exception:
+            continue
+    return res
+
+
+def _class_name(obj) -> str:
+    try:
+        return str(obj.getClass().getSimpleName())
+    except Exception:
+        return type(obj).__name__
+
+
+def _peer_to_dialog_id(peer) -> int:
+    if peer is None:
+        return 0
+    try:
+        channel_id = int(getattr(peer, "channel_id", 0) or 0)
+        if channel_id:
+            return -channel_id
+        chat_id = int(getattr(peer, "chat_id", 0) or 0)
+        if chat_id:
+            return -chat_id
+        return int(getattr(peer, "user_id", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _topic_of(msg) -> int:
+    """id темы форума для сообщения (0 - не тема или General)."""
+    try:
+        rt = getattr(msg, "reply_to", None)
+        if rt is not None and getattr(rt, "forum_topic", False):
+            return int(getattr(rt, "reply_to_top_id", 0) or getattr(rt, "reply_to_msg_id", 0) or 0)
+        action = getattr(msg, "action", None)
+        if action is not None and _class_name(action) == "TL_messageActionTopicCreate":
+            return int(msg.id)
+    except Exception:
+        pass
+    return 0
+
+
+def _trim(d: dict, limit: int = STATE_LIMIT):
+    if len(d) > limit:
+        d.clear()
+
+
+class _FolderIndex:
+    """Снимок включённых папок одного аккаунта: проверка «входит ли чат в папку»."""
+
+    def __init__(self, entries: list, account_instance):
+        # entries: [(folder_id, filter, never_show, always_show, dialogs)]
+        self.entries = entries
+        self.account_instance = account_instance
+
+    def static_ids(self) -> Set[int]:
+        ids: Set[int] = set()
+        for _fid, _f, never, always, dialogs in self.entries:
+            ids |= (always | dialogs) - never
+        return ids
+
+    def contains(self, did: int) -> Tuple[bool, str]:
+        notes = []
+        for fid, f, never, always, dialogs in self.entries:
+            if did in never:
+                notes.append("%s:never" % fid)
+                continue
+            if did in always or did in dialogs:
+                return True, "папка %s" % fid
+            if self.account_instance is None:
+                continue
+            try:
+                if f.includesDialog(self.account_instance, did):
+                    return True, "папка %s" % fid
+            except Exception as e:
+                notes.append("%s:%r" % (fid, e))
+        return False, "; ".join(notes) or "не в папках"
+
+
+if MethodHook is not None:
+    class _ScreenHook(MethodHook):
+        """Открыт чат/профиль -> обновляем ✅ в пунктах меню под этот чат."""
+
+        def __init__(self, plugin):
+            self.plugin = plugin
+
+        def before_hooked_method(self, param):
+            try:
+                self.plugin._on_screen(param.thisObject)
+            except Exception:
+                pass  # меню - косметика, экран открываться не должен ломаться
+else:
+    _ScreenHook = None
 
 
 class AutoReadPlugin(BasePlugin):
 
-    MENU_ITEM_ID = "auto_read_toggle"
+    MENU_CHAT_ID = "auto_read_toggle"
     MENU_PROFILE_ID = "auto_read_toggle_profile"
     MENU_FOLDERS_ID = "auto_read_folders"
     MENU_FOLDERS_MAIN_ID = "auto_read_folders_main"
+    MENU_EXCLUDE_ID = "auto_read_exclude"
+    MENU_EXCLUDE_PROFILE_ID = "auto_read_exclude_profile"
+    ALL_MENU_IDS = (MENU_CHAT_ID, MENU_PROFILE_ID, MENU_FOLDERS_ID, MENU_FOLDERS_MAIN_ID,
+                    MENU_EXCLUDE_ID, MENU_EXCLUDE_PROFILE_ID)
 
-    _stopped = False
-    _last_sweep = 0.0
-    _chain = 0
+    # ── Жизненный цикл ───────────────────────────────────────────────────
 
     def on_plugin_load(self):
-        self._load_chats()
-        for update in ("TL_updateNewMessage", "TL_updateNewChannelMessage",
-                       "TL_updateShortMessage", "TL_updateShortChatMessage",
-                       "TL_updateMessageReactions", "TL_updates", "TL_updatesCombined"):
+        self._init_state()
+        self._load_state()
+        for name in HOOK_NAMES:
             try:
-                self.add_hook(update)
-            except Exception:
-                pass
-        try:
-            self._refresh_menu(0)
-        except Exception:
-            pass
-        self._stopped = False
-        self._schedule_sweeps()
-        self._start_periodic()
+                self.add_hook(name)
+            except Exception as e:
+                self._err("add_hook " + name, e)
+        self._register_menu()
+        self._install_screen_hooks()
+        self._schedule_resume_sweeps()
+        self._schedule_periodic()
 
     def on_plugin_unload(self):
         self._stopped = True
-        try:
-            t = getattr(self, "_periodic_timer", None)
-            if t is not None:
-                t.cancel()
-        except Exception:
-            pass
+        with self._lock:
+            timers = list(self._timers)
+            self._timers.clear()
+        for t in timers:
+            t.cancel()
+        self._remove_menu()
 
     def on_app_event(self, event_type):
         """Возврат из фона / запуск приложения -> добираем непрочитанное."""
-        try:
-            name = str(event_type).upper()
-            if "RESUME" in name or "START" in name:
-                self._schedule_sweeps()
-        except Exception:
-            pass
+        name = str(event_type).upper()
+        if "RESUME" in name or "START" in name:
+            self._uid_cache.clear()
+            self._folder_cache.clear()
+            self._schedule_resume_sweeps()
 
-    # ── Хранение списка чатов ──────────────────────────────────────────
+    def _init_state(self):
+        self._stopped = False
+        self._lock = threading.RLock()
+        self._timers: Set[threading.Timer] = set()
+        self._resume_timers: List[threading.Timer] = []
+        self._soon_timer: Optional[threading.Timer] = None
+        self._soon_due = 0.0
+        self._last_sweep = 0.0
+        self._chain = 0
+        self._chats: Dict[int, Set[int]] = {}
+        self._folders: Dict[int, Set[int]] = {}
+        self._excluded: Dict[int, Set[int]] = {}
+        self._menu_state: Optional[tuple] = None
+        self._raw: Dict[str, str] = {}   # последние прочитанные/записанные JSON-строки списков
+        self._synced_at = 0.0
+        self._uid_cache: Dict[int, int] = {}
+        self._folder_cache: Dict[int, Tuple[float, _FolderIndex]] = {}
+        self._folders_error = ""
+        self._local_tries: Dict[tuple, list] = {}
+        self._online_sent: Dict[tuple, int] = {}
+        self._throttle: Dict[tuple, float] = {}
+        self._topics_tried: Dict[tuple, float] = {}
+        self._log_buf: deque = deque(maxlen=LOG_LIMIT)
+        self._ayu_cls = None
+        self._ayu_checked = False
 
-    def _load_chats(self):
-        try:
-            raw = self.get_setting("chat_ids", "[]")
-            self._chats = set(json.loads(raw))
-        except Exception:
-            self._chats = set()
-        try:
-            self._folders = set(json.loads(self.get_setting("folder_ids", "[]")))
-        except Exception:
-            self._folders = set()
+    # ── Лог ──────────────────────────────────────────────────────────────
 
-    def _save_chats(self):
-        try:
-            self.set_setting("chat_ids", json.dumps(list(self._chats)), reload_settings=False)
-        except Exception:
-            pass
+    def _debug_enabled(self) -> bool:
+        return bool(self.get_setting("debug_log", False))
 
-    def _save_folders(self):
+    def _dbg(self, msg: str, force: bool = False):
+        """Подробный лог: только при включённом «Подробном логе» (или force для диагностики)."""
+        if not force and not self._debug_enabled():
+            return
+        self._log_buf.append(time.strftime("%H:%M:%S ") + msg)
         try:
-            self.set_setting("folder_ids", json.dumps(list(self._folders)), reload_settings=False)
+            self.logger.info("%s", msg)
         except Exception:
-            pass
-
-    def _is_enabled(self, dialog_id: int, quiet: bool = False) -> bool:
-        did = int(dialog_id)
-        if did in self._chats:
-            if not quiet:
-                self._dbg("msg did=%s -> chat enabled" % did)
-            return True
-        res = self._in_enabled_folder(did, quiet)
-        if not quiet:
-            self._dbg("msg did=%s -> %s [%s]" % (did, "folder enabled" if res else "ignored", self._folder_trace))
-        return res
-
-    def _dbg(self, msg):
-        """Лог в памяти (кнопка 'Скопировать лог' в настройках) + logcat."""
-        try:
-            buf = getattr(self, "_dbg_buf", None)
-            if buf is None:
-                buf = self._dbg_buf = []
-            buf.append(time.strftime("%H:%M:%S ") + str(msg))
-            if len(buf) > 1200:
-                del buf[:400]
-        except Exception:
-            pass
-        try:
-            self.logger.info("%s", str(msg))
-        except Exception:
-            pass
+            pass  # логгер недоступен - буфера в памяти достаточно
 
     def _log(self, msg: str):
-        self._dbg("ERR " + str(msg))
-
-    @staticmethod
-    def _jlist(lst) -> list:
-        if lst is None:
-            return []
+        """Ошибки пишутся всегда."""
+        self._log_buf.append(time.strftime("%H:%M:%S ") + "ERR " + msg)
         try:
-            return [lst.get(i) for i in range(lst.size())]
+            self.logger.error("%s", msg)
         except Exception:
             pass
-        try:
-            return list(lst)
-        except Exception:
-            return []
+
+    def _err(self, where: str, e: BaseException):
+        self._log("%s: %r" % (where, e))
+
+    # ── Аккаунты ─────────────────────────────────────────────────────────
 
     @staticmethod
-    def _field(obj, name, default=None):
-        """Публичное java-поле; если имя перекрыто методом - берём через рефлексию."""
+    def _selected_account() -> int:
         try:
-            v = getattr(obj, name)
+            return int(UserConfig.selectedAccount)
         except Exception:
-            v = None
-        try:
-            if v is not None and callable(v):
-                try:
-                    return obj.getClass().getField(name).get(obj)
-                except Exception:
-                    return v()
-        except Exception:
-            return default
-        return default if v is None else v
+            return 0
 
-    def _filters_raw(self) -> list:
-        """Список java-объектов папок (без 'Все чаты')."""
+    @staticmethod
+    def _active_accounts() -> List[int]:
+        res = []
+        try:
+            for a in range(int(UserConfig.MAX_ACCOUNT_COUNT)):
+                if UserConfig.getInstance(a).isClientActivated():
+                    res.append(a)
+        except Exception:
+            pass
+        return res or [AutoReadPlugin._selected_account()]
+
+    def _uid(self, account: int) -> int:
+        """user id владельца аккаунта: ключ хранения (номер слота аккаунта может меняться)."""
+        uid = self._uid_cache.get(account)
+        if uid:
+            return uid
+        try:
+            uid = int(UserConfig.getInstance(account).getClientUserId())
+        except Exception:
+            uid = 0
+        if uid:
+            self._uid_cache[account] = uid
+        return uid
+
+    @staticmethod
+    def _mc(account: int):
+        return MessagesController.getInstance(account)
+
+    def _account_name(self, account: int) -> str:
+        try:
+            user = UserConfig.getInstance(account).getCurrentUser()
+            name = (str(user.first_name or "") + " " + str(user.last_name or "")).strip()
+            return name or str(self._uid(account))
+        except Exception:
+            return "аккаунт %d" % (account + 1)
+
+    def _excluded_for(self, account: int) -> Set[int]:
+        return self._excluded.get(self._uid(account), set())
+
+    def _has_config(self, account: int) -> bool:
+        self._sync_state()
+        uid = self._uid(account)
+        return bool(uid and (self._chats.get(uid) or self._folders.get(uid)))
+
+    def _any_config(self) -> bool:
+        self._sync_state()
+        return any(self._chats.values()) or any(self._folders.values())
+
+    def _configured_accounts(self) -> List[int]:
+        return [a for a in self._active_accounts() if self._has_config(a)]
+
+    # ── Хранение ─────────────────────────────────────────────────────────
+
+    def _load_map(self, key: str) -> Dict[int, Set[int]]:
+        try:
+            text = str(self.get_setting(key, "{}") or "{}")
+            self._raw[key] = text
+            return {int(k): {int(x) for x in v} for k, v in json.loads(text).items()}
+        except Exception as e:
+            self._err("load " + key, e)
+            return {}
+
+    def _save_map(self, key: str, data: Dict[int, Set[int]], reload_settings: bool):
+        payload = json.dumps({str(k): sorted(v) for k, v in data.items() if v})
+        self._raw[key] = payload
+        self.set_setting(key, payload, reload_settings=reload_settings)
+
+    def _sync_state(self, force: bool = False):
+        """Хранилище настроек - единственный источник правды.
+        Экран настроек и пункты меню могут работать с разными копиями плагина: без перечитывания
+        добавленное через меню появлялось в настройках (и удалённое в настройках переставало
+        читаться) только после рестарта TG. Перечитываем, только если строка в хранилище изменилась."""
+        now = time.time()
+        if not force and now - self._synced_at < STATE_SYNC_GAP:
+            return
+        self._synced_at = now
+        with self._lock:
+            for key, attr in ((KEY_CHATS, "_chats"), (KEY_FOLDERS, "_folders"), (KEY_EXCLUDED, "_excluded")):
+                try:
+                    text = str(self.get_setting(key, "{}") or "{}")
+                except Exception as e:
+                    self._err("sync " + key, e)
+                    continue
+                if text == self._raw.get(key):
+                    continue
+                try:
+                    data = {int(k): {int(x) for x in v} for k, v in json.loads(text).items()}
+                except Exception as e:
+                    self._err("sync parse " + key, e)
+                    continue
+                self._raw[key] = text
+                setattr(self, attr, data)
+                if key == KEY_FOLDERS:
+                    self._folder_cache.clear()
+                self._menu_state = None
+
+    def _save_chats(self, reload_settings: bool = False):
+        self._save_map(KEY_CHATS, self._chats, reload_settings)
+
+    def _save_folders(self, reload_settings: bool = False):
+        self._folder_cache.clear()
+        self._save_map(KEY_FOLDERS, self._folders, reload_settings)
+
+    def _save_excluded(self, reload_settings: bool = False):
+        self._save_map(KEY_EXCLUDED, self._excluded, reload_settings)
+
+    def _load_state(self):
+        self._chats = self._load_map(KEY_CHATS)
+        self._folders = self._load_map(KEY_FOLDERS)
+        self._excluded = self._load_map(KEY_EXCLUDED)
+        if int(self.get_setting(KEY_SCHEMA, 0) or 0) < 2:
+            self._migrate_v1()
+        self._migrate_excluded()
+
+    def _migrate_excluded(self):
+        """Исключения из v2.2 (excluded_ids, без привязки к аккаунту) -> текущему аккаунту."""
+        try:
+            old = [int(x) for x in json.loads(self.get_setting(LEGACY_EXCLUDED, "[]") or "[]")]
+        except Exception as e:
+            self._err("migrate excluded", e)
+            return
+        if not old:
+            return
+        uid = self._uid(self._selected_account())
+        if not uid:
+            return  # аккаунт ещё не готов - попробуем при следующей загрузке
+        excluded = self._excluded.setdefault(uid, set())
+        excluded.update(old)
+        chats = self._chats.get(uid)
+        if chats:
+            chats.difference_update(excluded)
+            self._save_chats()
+        self._save_excluded()
+        self.set_setting(LEGACY_EXCLUDED, "[]", reload_settings=False)
+        self._dbg("миграция исключений v2.2: %d" % len(old), force=True)
+
+    def _migrate_v1(self):
+        """v2.2 хранила чаты/папки/режимы без привязки к аккаунту - отдаём их текущему аккаунту."""
+        uid = self._uid(self._selected_account())
+        if not uid:
+            return  # аккаунт ещё не готов - попробуем при следующей загрузке
+        try:
+            old_chats = [int(x) for x in json.loads(self.get_setting(LEGACY_CHATS, "[]") or "[]")]
+            old_folders = [int(x) for x in json.loads(self.get_setting(LEGACY_FOLDERS, "[]") or "[]")]
+        except Exception as e:
+            self._err("migrate", e)
+            old_chats, old_folders = [], []
+        if old_chats:
+            self._chats.setdefault(uid, set()).update(old_chats)
+            for did in old_chats:
+                mode = self.get_setting("mode_%d" % did, "default")
+                if mode in MODES and mode != "default":
+                    self.set_setting(self._mode_key(uid, did), MODES.index(mode), reload_settings=False)
+        if old_folders:
+            self._folders.setdefault(uid, set()).update(old_folders)
+        self._save_chats()
+        self._save_folders()
+        self.set_setting(KEY_SCHEMA, 2, reload_settings=False)
+        self._dbg("миграция v1 -> v2: чатов %d, папок %d" % (len(old_chats), len(old_folders)), force=True)
+
+    # ── Режимы чтения ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _mode_key(uid: int, did: int) -> str:
+        return "mode_%d_%d" % (uid, did)
+
+    def _chat_mode(self, account: int, did: int) -> str:
+        """Режим чата из списка. Для чатов, попавших через папку, - режим по умолчанию."""
+        uid = self._uid(account)
+        if not uid or did not in self._chats.get(uid, ()):
+            return "default"
+        value = self.get_setting(self._mode_key(uid, did), 0)
+        if isinstance(value, str):
+            return value if value in MODES else "default"
+        try:
+            idx = int(value)
+        except Exception:
+            return "default"
+        return MODES[idx] if 0 <= idx < len(MODES) else "default"
+
+    def _ayu_available(self) -> bool:
+        if not self._ayu_checked:
+            self._ayu_checked = True
+            try:
+                from com.radolyn.ayugram.controllers import AyuGhostController
+                self._ayu_cls = AyuGhostController
+            except Exception:
+                self._ayu_cls = None
+        return self._ayu_cls is not None
+
+    def _ghost_active(self, account: int) -> bool:
+        if not self._ayu_available():
+            return False
+        try:
+            return bool(self._ayu_cls.getInstance(account).isGhostModeActive())
+        except Exception:
+            return False
+
+    def _read_modes(self, account: int, did: int) -> Tuple[bool, bool]:
+        """-> (читать локально, отправлять на сервер)."""
+        mode = self._chat_mode(account, did)
+        if mode == "local":
+            return True, False
+        if mode == "online":
+            return False, True
+        ghost_rules = mode == "ghost" or self.get_setting("ghost_adapt", False)
+        if ghost_rules and self._ayu_available():
+            return True, not self._ghost_active(account)
+        return bool(self.get_setting("read_local", True)), bool(self.get_setting("read_online", True))
+
+    # ── Папки ────────────────────────────────────────────────────────────
+
+    def _filters_raw(self, account: int) -> list:
+        """java-объекты папок аккаунта (без «Все чаты»)."""
         self._folders_error = ""
-        mc = get_messages_controller()
+        mc = self._mc(account)
         lst = None
         try:
             lst = mc.getDialogFilters()
         except Exception as e:
-            self._folders_error = "getDialogFilters: " + repr(e)
+            self._folders_error = "getDialogFilters: %r" % e
         if lst is None:
             try:
                 lst = mc.dialogFilters
             except Exception as e:
-                self._folders_error += " | dialogFilters: " + repr(e)
-        if lst is None:
-            return []
+                self._folders_error += " | dialogFilters: %r" % e
         res = []
-        for f in self._jlist(lst):
+        for f in _jlist(lst):
             try:
                 if f.isDefault():
                     continue
             except Exception:
-                pass
+                pass  # нет isDefault - считаем обычной папкой
             res.append(f)
         return res
 
+    @staticmethod
+    def _folder_id(f) -> int:
+        return int(_field(f, "id", 0))
+
     def _folder_name(self, f) -> str:
         try:
-            n = self._field(f, "name")
+            n = _field(f, "name")
             t = getattr(n, "text", None)
             name = str(t if t is not None else n).strip()
-            return name or ("Папка " + str(int(self._field(f, "id"))))
+            return name or "Папка %d" % self._folder_id(f)
         except Exception:
             return "Папка"
 
-    def _get_folders(self) -> list:
-        """[(id, name)]"""
+    def _get_folders(self, account: int) -> List[Tuple[int, str]]:
         try:
-            return [(int(self._field(f, "id")), self._folder_name(f)) for f in self._filters_raw()]
+            return [(self._folder_id(f), self._folder_name(f)) for f in self._filters_raw(account)]
         except Exception as e:
             self._folders_error = repr(e)
-            self._log("auto_read folders: " + repr(e))
+            self._err("folders", e)
             return []
 
-    def _filter_includes(self, f, did: int):
-        """-> (bool, причина)"""
-        notes = []
-        try:
-            if did in [int(x) for x in self._jlist(self._field(f, "neverShow"))]:
-                return False, "neverShow"
-        except Exception as e:
-            notes.append("never:" + repr(e))
-        try:
-            if did in [int(x) for x in self._jlist(self._field(f, "alwaysShow"))]:
-                return True, "alwaysShow"
-        except Exception as e:
-            notes.append("always:" + repr(e))
-        try:
-            if get_account_instance is None:
-                notes.append("no get_account_instance")
-            elif f.includesDialog(get_account_instance(), did):
-                return True, "includesDialog"
-            else:
-                notes.append("includesDialog=False")
-        except Exception as e:
-            notes.append("includes:" + repr(e))
-        try:
-            ds = self._jlist(self._field(f, "dialogs"))
-            if any(int(d.id) == did for d in ds):
-                return True, "dialogs"
-            notes.append("dialogs(%d) no" % len(ds))
-        except Exception as e:
-            notes.append("dialogs:" + repr(e))
-        return False, "; ".join(notes)
-
-    def _in_enabled_folder(self, did: int, quiet: bool = False) -> bool:
-        self._folder_trace = ""
-        if not self._folders:
-            return False
-        trace = []
-        try:
-            for f in self._filters_raw():
-                fid = int(self._field(f, "id"))
-                if fid not in self._folders:
+    def _folder_index(self, account: int, force: bool = False) -> Optional[_FolderIndex]:
+        """Кэш на FOLDER_CACHE_TTL: список папок не перечитывается на каждое сообщение. Только UI-поток."""
+        enabled = self._folders.get(self._uid(account))
+        if not enabled:
+            return None
+        now = time.time()
+        cached = self._folder_cache.get(account)
+        if cached is not None and not force and now - cached[0] < FOLDER_CACHE_TTL:
+            return cached[1]
+        entries = []
+        for f in self._filters_raw(account):
+            try:
+                fid = self._folder_id(f)
+                if fid not in enabled:
                     continue
-                ok, why = self._filter_includes(f, did)
-                trace.append("%s=%s[%s]" % (fid, ok, why))
-                if ok:
-                    self._folder_trace = "папка %s" % fid
-                    return True
-        except Exception as e:
-            self._log("in_enabled_folder: " + repr(e))
-        self._folder_trace = "; ".join(trace)
-        return False
-
-    def _folder_dialog_ids(self) -> set:
-        ids = set()
+                entries.append((fid, f, _int_set(_field(f, "neverShow")), _int_set(_field(f, "alwaysShow")),
+                                _dialog_id_set(_field(f, "dialogs"))))
+            except Exception as e:
+                self._err("folder index", e)
         try:
-            for f in self._filters_raw():
-                if int(self._field(f, "id")) in self._folders:
-                    for d in self._jlist(self._field(f, "dialogs")):
-                        ids.add(int(d.id))
-                    for x in self._jlist(self._field(f, "alwaysShow")):
-                        ids.add(int(x))
+            account_instance = AccountInstance.getInstance(account)
         except Exception:
-            pass
-        return ids
+            account_instance = None
+        index = _FolderIndex(entries, account_instance)
+        self._folder_cache[account] = (now, index)
+        return index
 
-    def _toggle_folder(self, fid: int) -> bool:
-        if fid in self._folders:
-            self._folders.discard(fid)
-            on = False
+    def _toggle_folder(self, account: int, fid: int, reload_settings: bool) -> bool:
+        self._sync_state(force=True)
+        folders = self._folders.setdefault(self._uid(account), set())
+        on = fid not in folders
+        if on:
+            folders.add(fid)
         else:
-            self._folders.add(fid)
-            on = True
-        self._save_folders()
+            folders.discard(fid)
+        self._save_folders(reload_settings)
         if on:
             self._sweep_async()
         return on
 
+    def _is_enabled(self, account: int, did: int) -> Tuple[bool, str]:
+        if did in self._excluded_for(account):
+            return False, "исключение"
+        if did in self._chats.get(self._uid(account), ()):
+            return True, "чат"
+        index = self._folder_index(account)
+        if index is None:
+            return False, "нет папок"
+        return index.contains(did)
+
+    # ── Меню ─────────────────────────────────────────────────────────────
+
+    def _remove_menu(self):
+        for iid in self.ALL_MENU_IDS:
+            try:
+                self.remove_menu_item(iid)
+            except Exception:
+                pass  # пункт мог не зарегистрироваться - удалять нечего
+
+    def _register_menu(self):
+        # Снимаем всё, что могло остаться от прошлой загрузки, и регистрируем пункты ровно один раз.
+        # «Папки» - только в одно меню: раньше пункт добавлялся и в DRAWER_MENU, и в MAIN_MENU -> задвоение.
+        self._remove_menu()
+        main_menu = getattr(MenuItemType, "MAIN_MENU", None) or getattr(MenuItemType, "DRAWER_MENU", None)
+        folders_id = self.MENU_FOLDERS_MAIN_ID if getattr(MenuItemType, "MAIN_MENU", None) else self.MENU_FOLDERS_ID
+        self._add_item(main_menu, folders_id, "Авто-чтение: папки", self._on_folders_click, "msg_markread")
+        self._menu_state = None
+        self._set_chat_items((False, False, False))
+
+    def _add_item(self, menu_type, item_id: str, text: str, handler, icon: str):
+        if menu_type is None:
+            return
+        try:
+            self.remove_menu_item(item_id)
+        except Exception:
+            pass  # ещё не был добавлен
+        try:
+            self.add_menu_item(MenuItemData(menu_type=menu_type, text=text, on_click=handler,
+                                            icon=icon, item_id=item_id))
+        except Exception as e:
+            self._err("menu " + item_id, e)
+
+    def _set_chat_items(self, state: tuple):
+        """Пункты меню чата/профиля с ✅ под состояние чата. Перерегистрируем только при смене состояния."""
+        if state == self._menu_state:
+            return
+        self._menu_state = state
+        on, excluded, via_folder = state
+        if on:
+            toggle = "✅ Авто-чтение"
+        elif via_folder:
+            toggle = "📁 Авто-чтение (через папку)"
+        else:
+            toggle = "Авто-чтение"
+        exclude = ("✅ " if excluded else "") + "Авто-чтение: не читать"
+        for menu_type, toggle_id, exclude_id in (
+                (MenuItemType.CHAT_ACTION_MENU, self.MENU_CHAT_ID, self.MENU_EXCLUDE_ID),
+                (MenuItemType.PROFILE_ACTION_MENU, self.MENU_PROFILE_ID, self.MENU_EXCLUDE_PROFILE_ID)):
+            self._add_item(menu_type, toggle_id, toggle, self._on_toggle_chat_click, "msg_markread")
+            self._add_item(menu_type, exclude_id, exclude, self._on_toggle_exclude_click, "msg_delete")
+
+    def _refresh_chat_menu(self, account: int, did: int):
+        try:
+            uid = self._uid(account)
+            on = did in self._chats.get(uid, ())
+            excluded = did in self._excluded.get(uid, ())
+            via_folder = False
+            if not on and not excluded:
+                index = self._folder_index(account)
+                via_folder = bool(index is not None and index.contains(did)[0])
+            self._set_chat_items((on, excluded, via_folder))
+        except Exception as e:
+            self._err("refresh menu", e)
+
+    def _install_screen_hooks(self):
+        """Хуки на открытие чата/профиля: текст пунктов меню зависит от открытого чата."""
+        if _ScreenHook is None or find_class is None:
+            self._dbg("нет MethodHook/find_class: ✅ в меню обновляется только по нажатию", force=True)
+            return
+        hook = _ScreenHook(self)
+        for cls_name in ("org.telegram.ui.ChatActivity", "org.telegram.ui.ProfileActivity"):
+            try:
+                cls = find_class(cls_name)
+                if cls is None:
+                    continue
+                for method in ("createView", "onResume"):
+                    self.hook_all_methods(cls, method, hook)
+            except Exception as e:
+                self._err("screen hook " + cls_name, e)
+
+    def _on_screen(self, fragment):
+        if self._stopped or fragment is None:
+            return
+        self._sync_state()
+        try:
+            did = int(fragment.getDialogId())
+        except Exception:
+            return
+        try:
+            account = int(fragment.getCurrentAccount())
+        except Exception:
+            account = self._selected_account()
+        if did:
+            self._refresh_chat_menu(account, did)
+
+    def _context_account(self, context) -> int:
+        try:
+            value = context.get("account")
+            if value is not None:
+                return int(value)
+        except Exception:
+            pass
+        return self._selected_account()
+
+    @staticmethod
+    def _context_dialog_id(context) -> int:
+        def get(key):
+            try:
+                return context.get(key)
+            except Exception:
+                return None
+
+        for key in ("dialog_id", "dialogId"):
+            value = get(key)
+            if value:
+                return int(value)
+        chat = get("chat")
+        if chat is not None:
+            return -int(chat.id)
+        for key in ("chatId", "chat_id"):
+            value = get(key)
+            if value:
+                return -abs(int(value))
+        user = get("user")
+        if user is not None:
+            return int(user.id)
+        for key in ("userId", "user_id"):
+            value = get(key)
+            if value:
+                return int(value)
+        fragment = get_last_fragment()
+        if fragment is not None and hasattr(fragment, "getDialogId"):
+            return int(fragment.getDialogId())
+        return 0
+
+    def _on_toggle_chat_click(self, context):
+        try:
+            self._sync_state(force=True)
+            account = self._context_account(context)
+            did = self._context_dialog_id(context)
+            uid = self._uid(account)
+            if not did or not uid:
+                BulletinHelper.show_error("Не удалось определить чат")
+                return
+            chats = self._chats.setdefault(uid, set())
+            on = did not in chats
+            if on:
+                chats.add(did)
+                if did in self._excluded.get(uid, ()):
+                    self._excluded[uid].discard(did)  # явно включённый чат не может быть исключением
+                    self._save_excluded()
+            else:
+                chats.discard(did)
+            # reload_settings=True: иначе экран настроек плагина держит старый список до рестарта TG
+            self._save_chats(reload_settings=True)
+            prefix = "✅ Авто-чтение включено: " if on else "❌ Авто-чтение отключено: "
+            BulletinHelper.show_info(prefix + self._chat_name(account, did))
+            self._refresh_chat_menu(account, did)
+            if on:
+                self._sweep_async()
+        except Exception as e:
+            self._err("toggle chat", e)
+            BulletinHelper.show_error("Авто-чтение: ошибка, подробности в логе")
+
+    def _on_toggle_exclude_click(self, context):
+        """Исключение: чат не читается, даже если входит во включённую папку."""
+        try:
+            self._sync_state(force=True)
+            account = self._context_account(context)
+            did = self._context_dialog_id(context)
+            uid = self._uid(account)
+            if not did or not uid:
+                BulletinHelper.show_error("Не удалось определить чат")
+                return
+            excluded = self._excluded.setdefault(uid, set())
+            on = did not in excluded
+            if on:
+                excluded.add(did)
+                if did in self._chats.get(uid, ()):
+                    self._chats[uid].discard(did)
+                    self._save_chats()
+            else:
+                excluded.discard(did)
+            # reload_settings=True: иначе раздел «Исключения» в настройках обновится только после рестарта TG
+            self._save_excluded(reload_settings=True)
+            prefix = "🚫 Не читать автоматически: " if on else "✅ Исключение снято: "
+            BulletinHelper.show_info(prefix + self._chat_name(account, did))
+            self._refresh_chat_menu(account, did)
+            if not on:
+                self._sweep_async()
+        except Exception as e:
+            self._err("toggle exclude", e)
+            BulletinHelper.show_error("Авто-чтение: ошибка, подробности в логе")
+
     def _on_folders_click(self, context=None):
         try:
-            self._load_chats()
-            folders = self._get_folders()
+            self._sync_state(force=True)
+            account = self._selected_account()
+            folders = self._get_folders(account)
+            enabled = self._folders.get(self._uid(account), set())
             fragment = get_last_fragment()
             activity = fragment.getParentActivity() if fragment else None
             if activity is None:
                 BulletinHelper.show_error("Нет активного экрана")
                 return
-            b = AlertDialogBuilder(activity)
-            b.set_title("Авто-чтение: папки")
+            builder = AlertDialogBuilder(activity)
+            builder.set_title("Авто-чтение: папки")
             if not folders:
                 msg = "Папки не найдены."
                 if self._folders_error:
                     msg += "\n" + self._folders_error
-                b.set_message(msg)
-                b.set_positive_button("OK", lambda bld, w: bld.dismiss())
+                builder.set_message(msg)
+                builder.set_positive_button("OK", lambda bld, w: bld.dismiss())
             else:
-                names = [("✅ " if fid in self._folders else "") + name for fid, name in folders]
+                names = [("✅ " if fid in enabled else "") + name for fid, name in folders]
 
                 def on_item(bld, which):
                     try:
-                        on = self._toggle_folder(folders[which][0])
-                        BulletinHelper.show_info(("✅ Папка включена: " if on else "❌ Папка отключена: ") + folders[which][1])
+                        fid, name = folders[which]
+                        on = self._toggle_folder(account, fid, reload_settings=True)
+                        BulletinHelper.show_info(("✅ Папка включена: " if on else "❌ Папка отключена: ") + name)
                     except Exception as e:
-                        self._log("auto_read folder toggle: " + repr(e))
+                        self._err("folder toggle", e)
                     bld.dismiss()
 
-                b.set_items(names, on_item)
-                b.set_negative_button("Закрыть", lambda bld, w: bld.dismiss())
-            b.show()
+                builder.set_items(names, on_item)
+                builder.set_negative_button("Закрыть", lambda bld, w: bld.dismiss())
+            builder.show()
         except Exception as e:
-            self._log("auto_read folders dialog: " + repr(e))
+            self._err("folders dialog", e)
+            BulletinHelper.show_error("Авто-чтение: ошибка, подробности в логе")
 
-    # ── Меню чата ───────────────────────────────────────────────────────
-
-    def _refresh_menu(self, dialog_id: int):
-        enabled = (int(dialog_id) in self._chats) if dialog_id else False
-        text = "✅ Авто-чтение" if enabled else "Авто-чтение"
-        for mtype, iid in ((MenuItemType.CHAT_ACTION_MENU, self.MENU_ITEM_ID),
-                           (MenuItemType.PROFILE_ACTION_MENU, self.MENU_PROFILE_ID)):
-            try:
-                self.remove_menu_item(iid)
-            except Exception:
-                pass
-            try:
-                self.add_menu_item(MenuItemData(
-                    menu_type=mtype, text=text, on_click=self._on_add_click,
-                    icon="msg_markread", item_id=iid,
-                ))
-            except Exception as e:
-                self._log("auto_read menu: " + repr(e))
-        for mtype, iid in ((MenuItemType.DRAWER_MENU, self.MENU_FOLDERS_ID),
-                           (MenuItemType.MAIN_MENU, self.MENU_FOLDERS_MAIN_ID)):
-            try:
-                self.remove_menu_item(iid)
-            except Exception:
-                pass
-            try:
-                self.add_menu_item(MenuItemData(
-                    menu_type=mtype, text="Авто-чтение: папки", on_click=self._on_folders_click,
-                    icon="msg_markread", item_id=iid,
-                ))
-            except Exception as e:
-                self._log("auto_read folders menu: " + repr(e))
-
-    def _get_dialog_id(self, context) -> int:
-        try:
-            for key in ("dialog_id", "dialogId"):
-                try:
-                    val = context.get(key)
-                    if val:
-                        return int(val)
-                except Exception:
-                    pass
-            try:
-                chat = context.get("chat")
-                if chat is not None:
-                    return -int(chat.id)
-            except Exception:
-                pass
-            for key in ("chatId", "chat_id"):
-                try:
-                    val = context.get(key)
-                    if val:
-                        return -abs(int(val))
-                except Exception:
-                    pass
-            try:
-                user = context.get("user")
-                if user is not None:
-                    return int(user.id)
-            except Exception:
-                pass
-            for key in ("userId", "user_id"):
-                try:
-                    val = context.get(key)
-                    if val:
-                        return int(val)
-                except Exception:
-                    pass
-            fragment = get_last_fragment()
-            if fragment and hasattr(fragment, "getDialogId"):
-                return int(fragment.getDialogId())
-        except Exception:
-            pass
-        return 0
-
-    def _on_add_click(self, context):
-        try:
-            did = self._get_dialog_id(context)
-            if did == 0:
-                BulletinHelper.show_error("Не удалось определить чат")
-                return
-            if did in self._chats:
-                self._chats.discard(did)
-                self._save_chats()
-                BulletinHelper.show_info("❌ Авто-чтение отключено")
-            else:
-                self._chats.add(did)
-                self._save_chats()
-                BulletinHelper.show_info("✅ Авто-чтение включено")
-                self._sweep_async()
-            self._refresh_menu(did)
-        except Exception:
-            pass
-
-    # ── Хуки апдейтов ───────────────────────────────────────────────────
+    # ── Хуки апдейтов (сетевой поток: только разбор полей, логика - в UI-потоке) ──
 
     def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
         try:
             self._maybe_sweep()
-            if update_name in ("TL_updateNewMessage", "TL_updateNewChannelMessage"):
-                msg = getattr(update, "message", None)
-                if msg is None or getattr(msg, "out", False):
-                    return HookResult()
-                dialog_id = self._get_dialog_id_from_message(msg)
-                if not dialog_id or not self._is_enabled(dialog_id):
-                    return HookResult()
-                msg_id = getattr(msg, "id", 0)
-                topic_id = self._get_topic_id(msg)
-                run_on_ui_thread(lambda: self._mark_read(account, dialog_id, msg_id, topic_id))
-
-            elif update_name == "TL_updateMessageReactions":
-                if not self.get_setting("read_reactions", False):
-                    return HookResult()
-                msg_id = getattr(update, "msg_id", 0)
-                peer = getattr(update, "peer", None)
-                if not msg_id or peer is None:
-                    return HookResult()
-                dialog_id = self._peer_to_dialog_id(peer)
-                if dialog_id and self._is_enabled(dialog_id):
-                    run_on_ui_thread(lambda: self._read_reactions(account, dialog_id, msg_id))
-        except Exception:
-            pass
+            self._dispatch_update(account, update_name, update)
+        except Exception as e:
+            self._err("on_update_hook", e)
         return HookResult()
 
     def on_updates_hook(self, container_name: str, account: int, updates: Any) -> HookResult:
         try:
             self._maybe_sweep()
             if container_name == "TL_updateShortMessage":
-                if getattr(updates, "out", False):
-                    return HookResult()
-                user_id = getattr(updates, "user_id", 0)
-                msg_id = getattr(updates, "id", 0)
-                dialog_id = int(user_id) if user_id else 0
-                if dialog_id and self._is_enabled(dialog_id):
-                    run_on_ui_thread(lambda: self._mark_read(account, dialog_id, msg_id))
-                return HookResult()
-
-            if container_name == "TL_updateShortChatMessage":
-                if getattr(updates, "out", False):
-                    return HookResult()
-                chat_id = getattr(updates, "chat_id", 0)
-                msg_id = getattr(updates, "id", 0)
-                dialog_id = -int(chat_id) if chat_id else 0
-                if dialog_id and self._is_enabled(dialog_id):
-                    run_on_ui_thread(lambda: self._mark_read(account, dialog_id, msg_id))
-                return HookResult()
-
-            if not hasattr(updates, "updates"):
-                return HookResult()
-
-            upd_list = updates.updates
-            for i in range(upd_list.size()):
-                upd = upd_list.get(i)
-                try:
-                    upd_name = type(upd).__name__
-                    if "NewMessage" in upd_name or "NewChannelMessage" in upd_name:
-                        msg = getattr(upd, "message", None)
-                        if msg is None or getattr(msg, "out", False):
-                            continue
-                        dialog_id = self._get_dialog_id_from_message(msg)
-                        if not dialog_id or not self._is_enabled(dialog_id):
-                            continue
-                        msg_id = getattr(msg, "id", 0)
-                        run_on_ui_thread(lambda d=dialog_id, m=msg_id, t=self._get_topic_id(msg): self._mark_read(account, d, m, t))
-                    elif "Reaction" in upd_name:
-                        if not self.get_setting("read_reactions", False):
-                            continue
-                        msg_id = getattr(upd, "msg_id", 0)
-                        peer = getattr(upd, "peer", None)
-                        dialog_id = self._peer_to_dialog_id(peer) if peer else 0
-                        if dialog_id and self._is_enabled(dialog_id):
-                            run_on_ui_thread(lambda d=dialog_id, m=msg_id: self._read_reactions(account, d, m))
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                if not getattr(updates, "out", False):
+                    self._queue_message(account, int(getattr(updates, "user_id", 0) or 0),
+                                        int(getattr(updates, "id", 0) or 0), 0)
+            elif container_name == "TL_updateShortChatMessage":
+                if not getattr(updates, "out", False):
+                    chat_id = int(getattr(updates, "chat_id", 0) or 0)
+                    self._queue_message(account, -chat_id if chat_id else 0, int(getattr(updates, "id", 0) or 0), 0)
+            else:
+                for upd in _jlist(getattr(updates, "updates", None)):
+                    self._dispatch_update(account, _class_name(upd), upd)
+        except Exception as e:
+            self._err("on_updates_hook", e)
         return HookResult()
 
-    def _get_dialog_id_from_message(self, msg) -> int:
-        try:
-            peer = getattr(msg, "peer_id", None)
-            if peer is None:
-                return 0
-            return self._peer_to_dialog_id(peer)
-        except Exception:
-            return 0
-
-    def _peer_to_dialog_id(self, peer) -> int:
-        try:
-            if hasattr(peer, "channel_id") and peer.channel_id:
-                return -peer.channel_id
-            if hasattr(peer, "chat_id") and peer.chat_id:
-                return -peer.chat_id
-            if hasattr(peer, "user_id") and peer.user_id:
-                return peer.user_id
-        except Exception:
-            pass
-        return 0
-
-    def _get_topic_id(self, msg) -> int:
-        try:
-            rt = getattr(msg, "reply_to", None)
-            if rt is not None and getattr(rt, "forum_topic", False):
-                return int(getattr(rt, "reply_to_top_id", 0) or getattr(rt, "reply_to_msg_id", 0))
-            act = getattr(msg, "action", None)
-            if act is not None and type(act).__name__ == "TL_messageActionTopicCreate":
-                return int(msg.id)
-        except Exception:
-            pass
-        return 0
-
-    # ── Режим призрака (AyuGram) ────────────────────────────────────────
-
-    def _ghost_controller(self, account: int):
-        try:
-            from com.radolyn.ayugram.controllers import AyuGhostController
-            return AyuGhostController.getInstance(account)
-        except Exception:
-            return None
-
-    def _is_ayugram(self, account: int) -> bool:
-        return self._ghost_controller(account) is not None
-
-    def _is_ghost_mode(self, account: int) -> bool:
-        gc = self._ghost_controller(account)
-        if gc is None:
-            return False
-        try:
-            return bool(gc.isGhostModeActive())
-        except Exception:
-            return False
-
-    def _current_account(self) -> int:
-        try:
-            return get_messages_controller().currentAccount
-        except Exception:
-            return 0
-
-    # ── Логика "локально / онлайн" на чат ───────────────────────────────
-
-    def _get_chat_mode(self, dialog_id: int) -> str:
-        return self.get_setting(f"mode_{dialog_id}", "default")
-
-    def _set_chat_mode(self, dialog_id: int, mode: str):
-        self.set_setting(f"mode_{dialog_id}", mode, reload_settings=False)
-
-    def _should_read_local_for(self, account: int, dialog_id: int) -> bool:
-        mode = self._get_chat_mode(dialog_id)
-        if mode == "online":
-            return False
-        if mode == "local":
-            return True
-        if mode == "ghost" and self._is_ayugram(account):
-            return True
-        if self.get_setting("ghost_adapt", False) and self._is_ayugram(account):
-            return True
-        return self.get_setting("read_local", True)
-
-    def _should_read_online_for(self, account: int, dialog_id: int) -> bool:
-        mode = self._get_chat_mode(dialog_id)
-        if mode == "local":
-            return False
-        if mode == "online":
-            return True
-        if mode == "ghost" and self._is_ayugram(account):
-            return not self._is_ghost_mode(account)
-        if self.get_setting("ghost_adapt", False) and self._is_ayugram(account):
-            return not self._is_ghost_mode(account)
-        return True
-
-    # ── Отметка прочитанным ──────────────────────────────────────────────
-
-    def _mark_read(self, account: int, dialog_id: int, msg_id: int, topic_id: int = 0):
-        try:
-            now = time.time()
-            seen = getattr(self, "_seen_msgs", None)
-            if seen is None:
-                seen = self._seen_msgs = {}
-            key = (dialog_id, topic_id, msg_id)
-            if now - seen.get(key, 0) < 3.0:
+    def _dispatch_update(self, account: int, name: str, upd):
+        if name.startswith(("TL_updateNewMessage", "TL_updateNewChannelMessage")):
+            msg = getattr(upd, "message", None)
+            if msg is None or getattr(msg, "out", False):
                 return
-            seen[key] = now
-            if len(seen) > 300:
-                for k in [k for k, t in seen.items() if now - t > 10]:
-                    seen.pop(k, None)
-            if dialog_id < 0 and not topic_id:
-                chat = get_messages_controller().getChat(-dialog_id)
-                if chat is not None and getattr(chat, "forum", False):
-                    topic_id = 1  # General
-            if self.get_setting("read_messages", True):
-                loc = self._should_read_local_for(account, dialog_id)
-                onl = self._should_read_online_for(account, dialog_id)
-                self._dbg("mark_read did=%s msg=%s topic=%s local=%s online=%s" % (dialog_id, msg_id, topic_id, loc, onl))
-                if loc:
-                    self._update_local_read(dialog_id, msg_id, topic_id)
-                if onl:
-                    self._send_read_request(dialog_id, msg_id, topic_id)
-            if self.get_setting("read_reactions", False):
-                self._read_reactions(account, dialog_id, msg_id)
-            if self.get_setting("read_stories", False):
-                self._read_stories(account, dialog_id)
-            self._followup_sweep()
-        except Exception:
-            pass
-
-    def _send_read_request(self, dialog_id: int, max_id: int, topic_id: int = 0):
-        try:
-            mc = get_messages_controller()
-            if topic_id:
-                req = TLRPC.TL_messages_readDiscussion()
-                req.peer = mc.getInputPeer(dialog_id)
-                req.msg_id = topic_id
-                req.read_max_id = max_id
-            elif dialog_id < 0:
-                req = TLRPC.TL_channels_readHistory()
-                req.channel = mc.getInputChannel(-dialog_id)
-                req.max_id = max_id
-            else:
-                req = TLRPC.TL_messages_readHistory()
-                req.peer = mc.getInputPeer(dialog_id)
-                req.max_id = max_id
-            send_request(req, RequestCallback(self._on_read_resp))
-        except Exception as e:
-            self._log("send_read_request: " + repr(e))
-
-    def _on_read_resp(self, r, e):
-        if e:
-            self._dbg("read response error: " + str(getattr(e, "text", e)))
-
-    def _update_local_read(self, dialog_id: int, max_id: int, topic_id: int = 0):
-        try:
-            from org.telegram.messenger import NotificationCenter
-            mc = get_messages_controller()
-            try:
-                mc.markDialogAsRead(dialog_id, max_id, max_id, 0, False, topic_id, 0, True, 0)
-            except Exception:
-                pass
-            if topic_id and dialog_id < 0:
-                # Для тем markDialogAsRead локально ничего не меняет (только ставит задачу на сервер):
-                # счётчик темы сбрасываем так же, как приложение при updateReadChannelDiscussionInbox.
-                try:
-                    from org.telegram.messenger import MessagesStorage
-                    MessagesStorage.getInstance(mc.currentAccount).updateRepliesMaxReadId(
-                        -dialog_id, topic_id, max_id, -1, True)
-                except Exception as e:
-                    self._log("topic local read: " + repr(e))
-            try:
-                nc = NotificationCenter.getInstance(mc.currentAccount)
-                nc.postNotificationName(NotificationCenter.dialogsUnreadCounterChanged)
-                nc.postNotificationName(NotificationCenter.dialogsNeedReload)
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    def _read_reactions(self, account: int, dialog_id: int, msg_id: int):
-        try:
-            now = time.time()
-            last = getattr(self, "_last_reaction_call", {})
-            if now - last.get(dialog_id, 0) < 1.0:
+            self._queue_message(account, _peer_to_dialog_id(getattr(msg, "peer_id", None)),
+                                int(getattr(msg, "id", 0) or 0), _topic_of(msg))
+        elif name.startswith("TL_updateMessageReactions"):
+            if not self.get_setting("read_reactions", False) or not self._has_config(account):
                 return
-            last[dialog_id] = now
-            self._last_reaction_call = last
+            did = _peer_to_dialog_id(getattr(upd, "peer", None))
+            topic = int(getattr(upd, "top_msg_id", 0) or 0)
+            if did:
+                run_on_ui_thread(lambda: self._on_reactions(account, did, topic))
 
-            mc = get_messages_controller()
-            try:
-                mc.markReactionsAsRead(dialog_id, 0)
-            except Exception:
-                pass
-            try:
-                storage = mc.getMessagesStorage()
-                storage.markMessageReactionsAsRead(dialog_id, 0, msg_id)
-            except Exception:
-                pass
-            if self._should_read_online_for(account, dialog_id):
-                try:
-                    req = TLRPC.TL_messages_readReactions()
-                    req.peer = mc.getInputPeer(dialog_id)
-                    req.flags |= 1
-                    req.top_msg_id = msg_id
-                    send_request(req, RequestCallback(lambda r, e: None))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    def _read_stories(self, account: int, dialog_id: int):
-        try:
-            mc = get_messages_controller()
-            try:
-                sc = mc.getStoriesController()
-                sc.markStoriesAsReadFromServer(dialog_id, 999999999)
-            except Exception:
-                pass
-            if self._should_read_online_for(account, dialog_id) and find_class is not None:
-                try:
-                    cls = find_class("org.telegram.tgnet.tl.TL_stories$TL_stories_readStories")
-                    if cls is not None:
-                        req = cls()
-                        req.peer = mc.getInputPeer(dialog_id)
-                        req.max_id = 999999999
-                        send_request(req, RequestCallback(lambda r, e: None))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    # ── Добор непрочитанного (старт / возврат из фона / таймер) ─────────
-
-    SWEEP_INTERVAL = 45   # сек: периодическая проверка
-    SWEEP_MIN_GAP = 30    # сек: минимум между проверками, запускаемыми хуками
-
-    def _schedule_sweeps(self):
-        """Несколько проверок подряд: после старта/возврата из фона диалоги подгружаются не сразу."""
-        for delay in (0.5, 3, 8, 20):
-            try:
-                t = threading.Timer(delay, self._sweep_async)
-                t.daemon = True
-                t.start()
-            except Exception:
-                pass
-
-    def _start_periodic(self):
-        def tick():
-            if self._stopped:
-                return
-            self._sweep_async()
-            self._start_periodic()
-        try:
-            t = threading.Timer(self.SWEEP_INTERVAL, tick)
-            t.daemon = True
-            self._periodic_timer = t
-            t.start()
-        except Exception:
-            pass
-
-    def _sweep_async(self, *_):
-        if self._stopped:
+    def _queue_message(self, account: int, did: int, msg_id: int, topic: int):
+        if self._stopped or not did or not msg_id or not self._has_config(account):
             return
-        try:
-            run_on_ui_thread(self._sweep)
-        except Exception:
-            pass
+        run_on_ui_thread(lambda: self._on_new_message(account, did, msg_id, topic))
 
-    def _maybe_sweep(self):
-        if time.time() - self._last_sweep < self.SWEEP_MIN_GAP:
+    def _on_new_message(self, account: int, did: int, msg_id: int, topic: int):
+        if self._stopped or self._in_background():
             return
-        self._last_sweep = time.time()
-        self._sweep_async()
+        enabled, why = self._is_enabled(account, did)
+        if not enabled:
+            return  # чужие чаты не логируем
+        if did < 0 and not topic and self._is_forum(account, did):
+            topic = 1  # General
+        self._dbg("msg acc=%d did=%d msg=%d topic=%d (%s)" % (account, did, msg_id, topic, why))
+        if self.get_setting("read_messages", True):
+            self._read(account, did, msg_id, topic, "hook")
+        if self.get_setting("read_reactions", False):
+            self._read_reactions(account, did, topic)
+        if self.get_setting("read_stories", False):
+            self._read_stories(account, did)
+        self._request_sweep(FOLLOWUP_DELAY)
 
-    def _dialog_obj(self, mc, did: int):
+    def _on_reactions(self, account: int, did: int, topic: int):
+        if self._stopped or self._in_background():
+            return
+        if self._is_enabled(account, did)[0]:
+            self._read_reactions(account, did, topic)
+
+    # ── Проверки чатов ───────────────────────────────────────────────────
+
+    def _in_background(self) -> bool:
+        """Приложение свёрнуто / экран выключен (если не включено «Читать в фоне»)."""
+        if self.get_setting("read_background", False):
+            return False
+        try:
+            return bool(ApplicationLoader.mainInterfacePaused) or not bool(ApplicationLoader.isScreenOn)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_channel(mc, did: int) -> bool:
+        """Канал/супергруппа (channels.*) или обычная группа (messages.*)."""
+        if did >= 0:
+            return False
+        chat = mc.getChat(-did)
+        if chat is None:
+            return True  # неизвестный чат: супергруппы встречаются чаще обычных групп
+        return bool(ChatObject.isChannel(chat))
+
+    def _is_forum(self, account: int, did: int) -> bool:
+        if did >= 0:
+            return False
+        try:
+            chat = self._mc(account).getChat(-did)
+            return chat is not None and bool(getattr(chat, "forum", False))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_encrypted(did: int) -> bool:
+        try:
+            return bool(DialogObject.isEncryptedDialog(did))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _dialog_obj(mc, did: int):
         for attr in ("dialogs_dict", "dialogs"):
             try:
                 d = getattr(mc, attr).get(did)
                 if d is not None:
                     return d
             except Exception:
-                pass
+                continue
         return None
 
-    def _sweep_candidates(self, mc) -> set:
-        ids = set(self._chats) | self._folder_dialog_ids()
-        if self._folders:
-            try:
-                for d in self._jlist(getattr(mc, "allDialogs", None)):
-                    try:
-                        if int(getattr(d, "unread_count", 0) or 0) <= 0:
-                            continue
-                        did = int(d.id)
-                        if did in ids:
-                            continue
-                        if self._in_enabled_folder(did, True):
-                            ids.add(did)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-        return ids
+    def _throttled(self, key: tuple, gap: float) -> bool:
+        """True - можно выполнять (и отметка поставлена), False - слишком часто."""
+        now = time.time()
+        if now - self._throttle.get(key, 0.0) < gap:
+            return False
+        _trim(self._throttle)
+        self._throttle[key] = now
+        return True
 
-    def _followup_sweep(self):
-        """Хук срабатывает раньше, чем приложение обработало сообщение: проверяем ещё раз чуть позже."""
+    # ── Отметка прочитанным ──────────────────────────────────────────────
+
+    def _read(self, account: int, did: int, max_id: int, topic: int, source: str) -> bool:
+        """Читает до max_id. True - что-то реально сделано (для цепочки повторных проверок)."""
+        if max_id <= 0:
+            return False
+        local, online = self._read_modes(account, did)
+        if not local and not online:
+            return False
+        key = (account, did, topic)
+        acted = False
+        server_done = False  # markDialogAsRead уже поставил прочтение на сервер
+        if local and self._local_allowed(key, max_id):
+            server_done = self._local_read(account, did, max_id, topic, online)
+            acted = True
+        if online and max_id > self._online_sent.get(key, 0):
+            _trim(self._online_sent)
+            self._online_sent[key] = max_id
+            if not server_done:
+                self._send_read_request(account, did, max_id, topic)
+            acted = True
+        if acted:
+            self._dbg("read[%s] acc=%d did=%d max=%d topic=%d local=%s online=%s"
+                      % (source, account, did, max_id, topic, local, online))
+        return acted
+
+    def _local_allowed(self, key: tuple, max_id: int) -> bool:
+        """Повтор того же max_id: не чаще LOCAL_RETRY_GAP и не больше LOCAL_RETRY_MAX раз, затем пауза."""
+        now = time.time()
+        rec = self._local_tries.get(key)
+        if rec is None or max_id > rec[0]:
+            _trim(self._local_tries)
+            self._local_tries[key] = [max_id, 1, now]
+            return True
+        if max_id < rec[0] or now - rec[2] < LOCAL_RETRY_GAP:
+            return False
+        if rec[1] >= LOCAL_RETRY_MAX:
+            if now - rec[2] < LOCAL_RETRY_COOLDOWN:
+                return False
+            rec[1] = 0
+        rec[1] += 1
+        rec[2] = now
+        return True
+
+    def _send(self, account: int, req, what: str, on_error: Optional[Callable] = None):
+        """Запрос от имени нужного аккаунта (а не того, что открыт на экране)."""
+        def done(_response, error):
+            if error is not None:
+                self._log("%s: %s" % (what, getattr(error, "text", error)))
+                if on_error is not None:
+                    on_error()
+
+        callback = RequestCallback(done)
         try:
-            t = getattr(self, "_followup_timer", None)
-            if t is not None:
-                t.cancel()
-            t = threading.Timer(2.5, self._sweep_async)
-            t.daemon = True
-            self._followup_timer = t
-            t.start()
-        except Exception:
-            pass
+            ConnectionsManager.getInstance(account).sendRequest(req, callback)
+        except Exception as e:
+            if account != self._selected_account():
+                self._err(what + " sendRequest", e)
+                return
+            send_request(req, callback)
 
-    def _topics_missing(self, mc, did: int, now: float):
-        """Темы форума не загружены - просим загрузить (не чаще раза в 5 минут на чат)."""
-        tried = getattr(self, "_topics_tried", None)
-        if tried is None:
-            tried = self._topics_tried = {}
-        if now - tried.get(did, 0) < 300:
+    def _send_read_request(self, account: int, did: int, max_id: int, topic: int):
+        mc = self._mc(account)
+        try:
+            if topic:
+                req = TLRPC.TL_messages_readDiscussion()
+                req.peer = mc.getInputPeer(did)
+                req.msg_id = topic
+                req.read_max_id = max_id
+            elif self._is_channel(mc, did):
+                req = TLRPC.TL_channels_readHistory()
+                req.channel = mc.getInputChannel(-did)
+                req.max_id = max_id
+            else:  # личка и обычные группы
+                req = TLRPC.TL_messages_readHistory()
+                req.peer = mc.getInputPeer(did)
+                req.max_id = max_id
+        except Exception as e:
+            self._err("build read request did=%d" % did, e)
             return
-        tried[did] = now
-        self._dbg("sweep did=%s forum: темы не загружены, запрашиваю" % did)
+        self._send(account, req, "read did=%d" % did)
+
+    def _local_read(self, account: int, did: int, max_id: int, topic: int, online_too: bool) -> bool:
+        """-> True, если прочтение уже отправлено на сервер (отдельный запрос не нужен)."""
+        mc = self._mc(account)
+        if topic and did < 0:
+            self._local_read_topic(account, did, max_id, topic)
+            return False
+        if online_too:
+            # markDialogAsRead сам ставит задачу прочтения на сервер - годится только когда онлайн разрешён.
+            try:
+                mc.markDialogAsRead(did, max_id, max_id, 0, False, 0, 0, True, 0)
+                return True
+            except Exception as e:
+                self._err("markDialogAsRead", e)
+        self._apply_local_read_update(account, mc, did, max_id)
+        return False
+
+    def _apply_local_read_update(self, account: int, mc, did: int, max_id: int):
+        """Чисто локальное прочтение: подаём клиенту такой же апдейт, как при чтении с другого устройства.
+        На сервер ничего не уходит."""
+        try:
+            if self._is_channel(mc, did):
+                upd = TLRPC.TL_updateReadChannelInbox()
+                upd.channel_id = -did
+            else:
+                upd = TLRPC.TL_updateReadHistoryInbox()
+                if did < 0:
+                    upd.peer = TLRPC.TL_peerChat()
+                    upd.peer.chat_id = -did
+                else:
+                    upd.peer = TLRPC.TL_peerUser()
+                    upd.peer.user_id = did
+            upd.max_id = max_id
+            upd.still_unread_count = 0
+        except Exception as e:
+            self._err("build local read did=%d" % did, e)
+            return
+
+        def apply():
+            try:
+                updates = ArrayList()
+                updates.add(upd)
+                mc.processUpdateArray(updates, ArrayList(), ArrayList(), False, 0)
+            except Exception as e:
+                self._err("local read did=%d" % did, e)
+
+        if run_on_queue is not None and STAGE_QUEUE:
+            run_on_queue(apply, STAGE_QUEUE)
+        else:
+            apply()
+
+    def _local_read_topic(self, account: int, did: int, max_id: int, topic: int):
+        """Счётчик темы сбрасываем так же, как приложение при updateReadChannelDiscussionInbox."""
+        try:
+            MessagesStorage.getInstance(account).updateRepliesMaxReadId(-did, topic, max_id, -1, True)
+        except Exception as e:
+            self._err("topic local read", e)
+            return
+        self._notify_dialogs(account, counters=True)
+
+    @staticmethod
+    def _notify_dialogs(account: int, counters: bool = False):
+        try:
+            nc = NotificationCenter.getInstance(account)
+            if counters:
+                nc.postNotificationName(NotificationCenter.dialogsUnreadCounterChanged)
+            nc.postNotificationName(NotificationCenter.dialogsNeedReload)
+        except Exception:
+            pass  # перерисовка списка не критична
+
+    def _read_reactions(self, account: int, did: int, topic: int):
+        if not self._throttled(("reactions", account, did, topic), REACTIONS_THROTTLE):
+            return
+        local, online = self._read_modes(account, did)
+        mc = self._mc(account)
+        if local and online:
+            try:
+                mc.markReactionsAsRead(did, topic)  # сам сбрасывает локально и отправляет readReactions
+                return
+            except Exception as e:
+                self._err("markReactionsAsRead", e)
+                self._local_reactions_reset(account, mc, did, topic)
+        elif local:
+            self._local_reactions_reset(account, mc, did, topic)
+        if online:
+            try:
+                req = TLRPC.TL_messages_readReactions()
+                req.peer = mc.getInputPeer(did)
+                if topic:  # flags.0 = top_msg_id: id ТЕМЫ форума, не сообщения
+                    req.flags |= 1
+                    req.top_msg_id = topic
+            except Exception as e:
+                self._err("build readReactions", e)
+                return
+            self._send(account, req, "readReactions did=%d" % did)
+
+    def _local_reactions_reset(self, account: int, mc, did: int, topic: int):
+        storage = MessagesStorage.getInstance(account)
+        try:
+            storage.updateUnreadReactionsCount(did, topic, 0)
+        except Exception:
+            try:
+                if not topic:
+                    storage.updateUnreadReactionsCount(did, 0)
+            except Exception as e:
+                self._err("local reactions", e)
+        if not topic:
+            dialog = self._dialog_obj(mc, did)
+            if dialog is not None:
+                try:
+                    dialog.unread_reactions_count = 0
+                except Exception:
+                    pass
+        self._notify_dialogs(account)
+
+    @staticmethod
+    def _new_read_stories_request():
+        try:
+            from org.telegram.tgnet.tl import TL_stories
+            return TL_stories.TL_stories_readStories()
+        except Exception:
+            from java import jclass
+            return jclass("org.telegram.tgnet.tl.TL_stories$TL_stories_readStories")()
+
+    def _read_stories(self, account: int, did: int):
+        """Читаем только реально загруженные истории (до их максимального id), не чаще раза в минуту."""
+        if not self._throttled(("stories", account, did), STORIES_THROTTLE):
+            return
+        local, online = self._read_modes(account, did)
+        if not local and not online:
+            return
+        mc = self._mc(account)
+        try:
+            sc = mc.getStoriesController()
+            try:
+                if not sc.hasUnreadStories(did):
+                    return
+            except Exception:
+                pass  # старые версии без hasUnreadStories - смотрим сами истории
+            peer_stories = sc.getStories(did)
+            ids = [int(s.id) for s in _jlist(_field(peer_stories, "stories"))] if peer_stories is not None else []
+            if not ids:
+                return
+            max_id = max(ids)
+            if local:
+                sc.markStoriesAsReadFromServer(did, max_id)
+            if online:
+                req = self._new_read_stories_request()
+                req.peer = mc.getInputPeer(did)
+                req.max_id = max_id
+                self._send(account, req, "readStories did=%d" % did)
+            self._dbg("stories acc=%d did=%d max=%d" % (account, did, max_id))
+        except Exception as e:
+            self._err("stories did=%d" % did, e)
+
+    # ── Таймеры ──────────────────────────────────────────────────────────
+
+    def _start_timer(self, delay: float, fn: Callable) -> Optional[threading.Timer]:
+        if self._stopped:
+            return None
+        holder: Dict[str, threading.Timer] = {}
+
+        def run():
+            with self._lock:
+                self._timers.discard(holder.get("t"))
+            if self._stopped:
+                return
+            try:
+                fn()
+            except Exception as e:
+                self._err("timer", e)
+
+        t = threading.Timer(delay, run)
+        t.daemon = True
+        holder["t"] = t
+        with self._lock:
+            self._timers.add(t)
+        t.start()
+        return t
+
+    def _cancel_timer(self, t: Optional[threading.Timer]):
+        if t is None:
+            return
+        t.cancel()
+        with self._lock:
+            self._timers.discard(t)
+
+    def _schedule_resume_sweeps(self):
+        """Несколько проверок подряд: после старта/возврата из фона диалоги подгружаются не сразу."""
+        with self._lock:
+            old, self._resume_timers = self._resume_timers, []
+        for t in old:
+            self._cancel_timer(t)
+        timers = [t for t in (self._start_timer(d, self._sweep_async) for d in RESUME_DELAYS) if t]
+        with self._lock:
+            self._resume_timers = timers
+
+    def _schedule_periodic(self):
+        def tick():
+            self._sweep_async()
+            self._schedule_periodic()
+
+        self._start_timer(SWEEP_INTERVAL, tick)
+
+    def _request_sweep(self, delay: float):
+        """Одна отложенная проверка на всех: более ранний запрос поглощает более поздний."""
+        due = time.time() + delay
+        with self._lock:
+            if self._soon_timer is not None and self._soon_due <= due:
+                return
+            old = self._soon_timer
+            self._soon_due = due
+            self._soon_timer = None
+        self._cancel_timer(old)
+
+        def fire():
+            with self._lock:
+                self._soon_timer = None
+                self._soon_due = 0.0
+            self._sweep_async()
+
+        t = self._start_timer(delay, fire)
+        with self._lock:
+            if self._soon_due == due:
+                self._soon_timer = t
+
+    def _maybe_sweep(self):
+        if not self._any_config():
+            return
+        now = time.time()
+        with self._lock:
+            if now - self._last_sweep < SWEEP_MIN_GAP:
+                return
+            self._last_sweep = now
+        self._request_sweep(0.5)
+
+    # ── Добор непрочитанного ─────────────────────────────────────────────
+
+    def _sweep_async(self):
+        if self._stopped or self._in_background() or not self._any_config():
+            return
+        run_on_ui_thread(self._sweep)
+
+    def _sweep(self):
+        """Читает всё непрочитанное во включённых чатах и папках всех аккаунтов (UI-поток)."""
+        if self._stopped or self._in_background():
+            return
+        with self._lock:
+            self._last_sweep = time.time()
+        if not self.get_setting("read_messages", True):
+            return
+        acted = 0
+        for account in self._configured_accounts():
+            try:
+                acted += self._sweep_account(account)
+            except Exception as e:
+                self._err("sweep acc=%d" % account, e)
+        # Что-то читали -> перепроверяем (до CHAIN_MAX раз подряд):
+        # приложение могло обработать сообщения уже после нашего чтения.
+        if acted and self._chain < CHAIN_MAX:
+            self._chain += 1
+            self._request_sweep(CHAIN_DELAY)
+        elif not acted:
+            self._chain = 0
+
+    def _sweep_account(self, account: int) -> int:
+        mc = self._mc(account)
+        candidates = set(self._chats.get(self._uid(account), ()))
+        index = self._folder_index(account)
+        if index is not None:
+            candidates |= index.static_ids()
+            for d in _jlist(getattr(mc, "allDialogs", None)):
+                try:
+                    if int(getattr(d, "unread_count", 0) or 0) <= 0:
+                        continue
+                    did = int(d.id)
+                except Exception:
+                    continue
+                if did not in candidates and index.contains(did)[0]:
+                    candidates.add(did)
+        candidates -= self._excluded_for(account)
+        acted = 0
+        for did in candidates:
+            try:
+                acted += self._sweep_dialog(account, mc, did)
+            except Exception as e:
+                self._err("sweep did=%d" % did, e)
+        return acted
+
+    def _sweep_dialog(self, account: int, mc, did: int) -> int:
+        if self._is_encrypted(did):
+            return 0
+        if self._is_forum(account, did):
+            topics = _jlist(mc.getTopicsController().getTopics(-did))
+            if not topics:
+                self._request_topics(account, mc, did)
+                return 0
+            acted = 0
+            for t in topics:
+                unread = int(getattr(t, "unread_count", 0) or 0)
+                top = int(getattr(t, "top_message", 0) or 0)
+                if unread > 0 and top > 0 and self._read(account, did, top, int(t.id), "sweep"):
+                    acted += 1
+            return acted
+        dialog = self._dialog_obj(mc, did)
+        if dialog is None:
+            return 0
+        unread = int(getattr(dialog, "unread_count", 0) or 0)
+        top = int(getattr(dialog, "top_message", 0) or 0)
+        return 1 if unread > 0 and top > 0 and self._read(account, did, top, 0, "sweep") else 0
+
+    def _request_topics(self, account: int, mc, did: int):
+        """Темы форума не загружены - просим загрузить (не чаще раза в TOPICS_RETRY на чат)."""
+        if not self._throttled(("topics", account, did), TOPICS_RETRY):
+            return
+        self._dbg("sweep did=%d: темы не загружены, запрашиваю" % did)
         try:
             mc.getTopicsController().loadTopics(-did)
         except Exception as e:
-            self._dbg("loadTopics: " + repr(e))
+            self._err("loadTopics", e)
 
-    def _sweep(self):
-        """Читает всё непрочитанное в включённых чатах и папках."""
-        if self._stopped:
-            return
-        self._last_sweep = time.time()
-        did_read = 0
-        try:
-            if not self.get_setting("read_messages", True):
-                return
-            account = self._current_account()
-            mc = get_messages_controller()
-            now = time.time()
-            sent = getattr(self, "_sweep_sent", None)
-            if sent is None:
-                sent = self._sweep_sent = {}
-            for did in self._sweep_candidates(mc):
-                try:
-                    chat = mc.getChat(-did) if did < 0 else None
-                    if chat is not None and getattr(chat, "forum", False):
-                        tl = self._jlist(mc.getTopicsController().getTopics(-did))
-                        if not tl:
-                            self._topics_missing(mc, did, now)
-                            continue
-                        for t in tl:
-                            unread = int(getattr(t, "unread_count", 0) or 0)
-                            if unread <= 0:
-                                continue
-                            tmax = int(getattr(t, "top_message", 0) or 0)
-                            if tmax > 0 and self._sweep_read(account, did, tmax, int(t.id), unread, sent, now):
-                                did_read += 1
-                        continue
-                    dialog = self._dialog_obj(mc, did)
-                    if dialog is None:
-                        continue
-                    unread = int(getattr(dialog, "unread_count", 0) or 0)
-                    if unread <= 0:
-                        continue
-                    top = int(getattr(dialog, "top_message", 0) or 0)
-                    if top > 0 and self._sweep_read(account, did, top, 0, unread, sent, now):
-                        did_read += 1
-                except Exception:
-                    pass
-            if len(sent) > 500:
-                sent.clear()
-        except Exception as e:
-            self._log("sweep: " + repr(e))
-        # Что-то читали -> перепроверяем через 3 сек (до 3 раз подряд):
-        # приложение могло обработать сообщения уже после нашего чтения.
-        try:
-            if did_read:
-                if self._chain < 3:
-                    self._chain += 1
-                    t = threading.Timer(3.0, self._sweep_async)
-                    t.daemon = True
-                    t.start()
-            else:
-                self._chain = 0
-        except Exception:
-            pass
-
-    def _sweep_read(self, account: int, did: int, max_id: int, topic_id: int, unread: int, sent: dict, now: float) -> bool:
-        key = (did, topic_id)
-        prev = sent.get(key)
-        if prev and prev[0] == max_id and now - prev[1] < 2.0:
-            return False
-        sent[key] = (max_id, now)
-        self._dbg("sweep did=%s max=%s topic=%s unread=%s" % (did, max_id, topic_id, unread))
-        self._read_pair(account, did, max_id, topic_id)
-        return True
-
-    def _read_pair(self, account: int, dialog_id: int, max_id: int, topic_id: int):
-        if self._should_read_local_for(account, dialog_id):
-            self._update_local_read(dialog_id, max_id, topic_id)
-        if self._should_read_online_for(account, dialog_id):
-            self._send_read_request(dialog_id, max_id, topic_id)
-
-    # ── Диагностика ─────────────────────────────────────────────────────
+    # ── Диагностика ──────────────────────────────────────────────────────
 
     def _diagnose(self):
-        self._dbg("=== диагностика v%s ===" % __version__)
-        self._dbg("chats=%s folders_on=%s read_local=%s read_messages=%s" % (
-            sorted(self._chats), sorted(self._folders),
-            self.get_setting("read_local", True), self.get_setting("read_messages", True)))
-        self._dbg("get_account_instance=%s account=%s" % (get_account_instance is not None, self._current_account()))
+        account = self._selected_account()
+        uid = self._uid(account)
+        say = lambda m: self._dbg(m, force=True)  # noqa: E731
+        say("=== диагностика v%s (копия %x) ===" % (__version__, id(self)))
+        say("accounts=%s selected=%d uid=%d ayu=%s" % (self._active_accounts(), account, uid, self._ayu_available()))
+        say("chats=%s folders_on=%s excluded=%s" % (sorted(self._chats.get(uid, ())), sorted(self._folders.get(uid, ())),
+                                                    sorted(self._excluded.get(uid, ()))))
+        say("read_messages=%s local=%s online=%s background=%s" % (
+            self.get_setting("read_messages", True), self.get_setting("read_local", True),
+            self.get_setting("read_online", True), self.get_setting("read_background", False)))
         try:
-            mc = get_messages_controller()
-            self._dbg("dialogs_dict=%s allDialogs=%d" % (
-                hasattr(mc, "dialogs_dict"), len(self._jlist(getattr(mc, "allDialogs", None)))))
-        except Exception as e:
-            self._log("diagnose dialogs: " + repr(e))
-        try:
-            raw = self._filters_raw()
-            self._dbg("filters=%d err=%s" % (len(raw), self._folders_error))
+            mc = self._mc(account)
+            say("dialogs_dict=%s allDialogs=%d" % (hasattr(mc, "dialogs_dict"),
+                                                   len(_jlist(getattr(mc, "allDialogs", None)))))
+            raw = self._filters_raw(account)
+            say("filters=%d err=%s" % (len(raw), self._folders_error))
+            index = self._folder_index(account, force=True)
             for f in raw:
-                ds = self._jlist(self._field(f, "dialogs"))
-                al = self._jlist(self._field(f, "alwaysShow"))
-                self._dbg("folder id=%s name=%s on=%s flags=%s dialogs=%d always=%d sample=%s" % (
-                    int(self._field(f, "id")), self._folder_name(f), int(self._field(f, "id")) in self._folders, self._field(f, "flags", "?"),
-                    len(ds), len(al), [int(d.id) for d in ds[:5]]))
-                for d in ds[:3]:
-                    d0 = int(d.id)
-                    self._dbg("  check %s -> %s" % (d0, self._filter_includes(f, d0)))
+                fid = self._folder_id(f)
+                dialogs = _jlist(_field(f, "dialogs"))
+                say("folder id=%d name=%s on=%s flags=%s dialogs=%d always=%d" % (
+                    fid, self._folder_name(f), fid in self._folders.get(uid, ()), _field(f, "flags", "?"),
+                    len(dialogs), len(_jlist(_field(f, "alwaysShow")))))
+                if index is not None:
+                    for d in dialogs[:3]:
+                        say("  check %d -> %s" % (int(d.id), index.contains(int(d.id))))
         except Exception as e:
-            self._log("diagnose: " + repr(e))
-        self._dbg("=== конец ===")
+            self._err("diagnose", e)
+        say("=== конец ===")
 
     def _copy_log(self):
-        text = "\n".join(getattr(self, "_dbg_buf", []) or ["(лог пуст)"])
+        text = "\n".join(self._log_buf) or "(лог пуст)"
+        if copy_to_clipboard is None:
+            BulletinHelper.show_error("Копирование недоступно в этой версии")
+            return
         try:
-            if copy_to_clipboard is None:
-                raise RuntimeError("copy_to_clipboard недоступен")
             copy_to_clipboard(text)
-            BulletinHelper.show_info("Лог скопирован (%d строк)" % text.count("\n"))
+            BulletinHelper.show_info("Лог скопирован (%d строк)" % len(self._log_buf))
         except Exception as e:
-            BulletinHelper.show_error("Не удалось скопировать: " + repr(e))
+            BulletinHelper.show_error("Не удалось скопировать: %r" % e)
 
-    # ── Вспомогательное для UI ───────────────────────────────────────────
+    # ── Настройки ────────────────────────────────────────────────────────
 
-    def _get_chat_name(self, dialog_id: int) -> str:
+    def _chat_name(self, account: int, did: int) -> str:
         try:
-            mc = get_messages_controller()
-            if dialog_id > 0:
-                user = mc.getUser(dialog_id)
-                if user:
-                    fn = str(getattr(user, "first_name", "") or "")
-                    ln = str(getattr(user, "last_name", "") or "")
-                    name = (fn + " " + ln).strip()
+            mc = self._mc(account)
+            if did > 0:
+                user = mc.getUser(did)
+                if user is not None:
+                    name = (str(user.first_name or "") + " " + str(user.last_name or "")).strip()
                     if name:
                         return name
             else:
-                chat = mc.getChat(-dialog_id)
-                if chat:
-                    name = str(getattr(chat, "title", "") or "")
-                    if name:
-                        if getattr(chat, "forum", False):
-                            name += " (темы)"
-                        return name
+                chat = mc.getChat(-did)
+                if chat is not None and chat.title:
+                    return str(chat.title) + (" (темы)" if getattr(chat, "forum", False) else "")
         except Exception:
-            pass
-        return str(dialog_id)
+            pass  # имя - только для отображения
+        return str(did)
 
-    # ── Настройки ─────────────────────────────────────────────────────
+    def _remove_chat(self, uid: int, did: int):
+        self._sync_state(force=True)
+        self._chats.get(uid, set()).discard(did)
+        self._save_chats(reload_settings=True)
+        BulletinHelper.show_info("❌ Чат убран из авто-чтения")
+
+    def _remove_excluded(self, uid: int, did: int):
+        self._sync_state(force=True)
+        self._excluded.get(uid, set()).discard(did)
+        self._save_excluded(reload_settings=True)
+        BulletinHelper.show_info("✅ Исключение снято")
+        self._sweep_async()
+
+    def _excluded_entries(self) -> list:
+        # Text.subtext - одна строка (длинное обрезается), поэтому пояснение - в подписи Divider.
+        entries: list = [Header(text="Исключения")]
+        accounts = [a for a in self._active_accounts() if self._excluded.get(self._uid(a))]
+        if not accounts:
+            entries.append(Text(text="Список пуст"))
+        multi = len(self._active_accounts()) > 1
+        for account in accounts:
+            uid = self._uid(account)
+            suffix = " (" + self._account_name(account) + ")" if multi else ""
+            for did in sorted(self._excluded[uid]):
+                entries.append(Text(
+                    text="🚫 " + self._chat_name(account, did) + suffix,
+                    subtext="Нажми, чтобы убрать",
+                    icon="msg_delete",
+                    red=True,
+                    on_click=lambda _v, u=uid, d=did: self._remove_excluded(u, d),
+                ))
+        entries.append(Divider(text="Эти чаты не читаются автоматически, даже если входят во включённую папку. "
+                                    "Добавить: ⋮ внутри чата → «Авто-чтение: не читать»."))
+        return entries
 
     def create_settings(self):
-        self._load_chats()
-        account = self._current_account()
-        is_ayu = self._is_ayugram(account)
+        self._sync_state(force=True)
+        is_ayu = self._ayu_available()
+        account = self._selected_account()
+        uid = self._uid(account)
 
-        entries = [
+        entries: list = [
             Header(text="Что читать автоматически"),
             Switch(key="read_messages", text="Сообщения",
                    subtext="Отмечать сообщения как прочитанные", default=True),
             Switch(key="read_reactions", text="Реакции",
                    subtext="Отмечать реакции как просмотренные", default=False),
             Switch(key="read_stories", text="Истории",
-                   subtext="Отмечать истории как просмотренные", default=False),
+                   subtext="Отмечать уже загруженные истории собеседника как просмотренные "
+                           "(не чаще раза в минуту на чат)", default=False),
 
             Divider(),
             Header(text="Режим чтения по умолчанию"),
             Switch(key="read_local", text="Читать локально",
-                   subtext="Сразу убирать счётчик непрочитанных в приложении",
+                   subtext="Сбрасывать счётчик непрочитанных в приложении. Без «Читать удалённо» - "
+                           "чтение только на этом устройстве, на сервер ничего не уходит",
                    default=True),
+            Switch(key="read_online", text="Читать удалённо",
+                   subtext="Отправлять прочтение на сервер: собеседник увидит, что прочитано, "
+                           "уведомления на других устройствах погаснут. Если выключить оба "
+                           "переключателя, плагин ничего не читает",
+                   default=True),
+            Switch(key="read_background", text="Читать в фоне",
+                   subtext="Читать при свёрнутом приложении и выключенном экране. Плагин будет слать запросы "
+                           "из фона и держать соединение живым: уведомления на телефон станут приходить "
+                           "быстрее, даже когда ты активен на ПК (при Phone Link уведомления с телефона могут "
+                           "мешать), плюс чуть больше трафика и батареи",
+                   default=False),
         ]
 
         if is_ayu:
@@ -992,103 +1540,67 @@ class AutoReadPlugin(BasePlugin):
                 Divider(),
                 Header(text="Режим призрака (AyuGram)"),
                 Switch(key="ghost_adapt", text="👻 Подстраиваться под призрака",
-                       subtext="для AyuGram",
-                       default=False),
+                       subtext="При включённом призраке читать только локально", default=False),
             ]
 
-        entries += [Divider(), Header(text="Диагностика")]
-        entries.append(Text(
-            text="Проверить папки",
-            subtext="Записать в лог состояние папок",
-            on_click=lambda v: (self._diagnose(), BulletinHelper.show_info("Готово, скопируй лог")),
-        ))
-        entries.append(Text(
-            text="Скопировать лог",
-            subtext="Строк в логе: " + str(len(getattr(self, "_dbg_buf", []) or [])),
-            icon="msg_copy",
-            on_click=lambda v: self._copy_log(),
-        ))
-        entries.append(Text(
-            text="Очистить лог",
-            on_click=lambda v: (setattr(self, "_dbg_buf", []), BulletinHelper.show_info("Лог очищен")),
-        ))
-
         entries += [Divider(), Header(text="Папки")]
-        folders = self._get_folders()
+        folders = self._get_folders(account)
+        enabled_folders = self._folders.get(uid, set())
         if not folders:
-            entries.append(Text(
-                text="Папки не найдены",
-                subtext=self._folders_error or "Создай папки в Telegram или открой экран чатов",
-            ))
-        for fid, fname in folders:
-            def make_folder_click(i):
-                def on_folder_click(v):
-                    self._toggle_folder(i)
-                    self.set_setting("_r", "f" + str(i), reload_settings=True)
-                return on_folder_click
+            entries.append(Text(text="Папки не найдены"))
+            entries.append(Divider(text=self._folders_error or "Создай папки в Telegram или открой экран чатов."))
+        else:
+            for fid, fname in folders:
+                entries.append(Text(
+                    text=("✅ " if fid in enabled_folders else "") + fname,
+                    on_click=lambda _v, f=fid: self._toggle_folder(account, f, reload_settings=True),
+                ))
+            entries.append(Divider(text="Нажми на папку, чтобы включить или выключить авто-чтение всех её чатов "
+                                        "(режим - по умолчанию)."))
 
-            entries.append(Text(
-                text=("✅ " if fid in self._folders else "") + fname,
-                subtext="Авто-чтение всех чатов папки",
-                on_click=make_folder_click(fid),
-            ))
+        entries += self._excluded_entries()
+        entries += self._chat_entries(is_ayu)
 
         entries += [
             Divider(),
-            Header(text="Активные чаты"),
+            Header(text="Диагностика"),
+            Switch(key="debug_log", text="Подробный лог",
+                   subtext="Записывать каждое чтение. Выключено - в лог попадают только ошибки",
+                   default=False),
+            Text(text="Проверить папки", subtext="Записать в лог состояние папок",
+                 on_click=lambda _v: (self._diagnose(), BulletinHelper.show_info("Готово, скопируй лог"))),
+            Text(text="Скопировать лог", subtext="Строк в логе: %d" % len(self._log_buf),
+                 icon="msg_copy", on_click=lambda _v: self._copy_log()),
+            Text(text="Очистить лог",
+                 on_click=lambda _v: (self._log_buf.clear(), BulletinHelper.show_info("Лог очищен"))),
         ]
+        return entries
 
-        MODE_LIST = [("default", "⚙️"), ("local", "🏠"), ("online", "🖥")]
-        if is_ayu:
-            MODE_LIST.append(("ghost", "👻"))
-
-        MODE_NAMES = {
-            "default": "По умолчанию",
-            "local":   "Только локально",
-            "online":  "Только онлайн",
-            "ghost":   "Под призрака",
-        }
-
-        if not self._chats:
-            entries.append(Text(
-                text="Нет добавленных чатов",
-                subtext="Добавь чат через ⋮ меню внутри чата",
-            ))
-        else:
-            for did in sorted(self._chats):
-                chat_name = self._get_chat_name(did)
-                current_mode = self._get_chat_mode(did)
-
-                def make_mode_click(d, mode):
-                    def on_mode_click(v):
-                        self._set_chat_mode(d, mode)
-                        BulletinHelper.show_info("Режим: " + MODE_NAMES[mode])
-                        self.set_setting("_r", str(d), reload_settings=True)
-                    return on_mode_click
-
-                def make_remove(d):
-                    def on_remove_click(v):
-                        self._chats.discard(d)
-                        self._save_chats()
-                        BulletinHelper.show_info("❌ Чат удалён из авто-чтения")
-                        self.set_setting("_r", str(d), reload_settings=True)
-                    return on_remove_click
-
+    def _chat_entries(self, is_ayu: bool) -> list:
+        accounts = [a for a in self._active_accounts() if self._chats.get(self._uid(a))]
+        multi = len(self._active_accounts()) > 1
+        if not accounts:
+            return [Header(text="Активные чаты"),
+                    Text(text="Нет добавленных чатов", subtext="Добавь через ⋮ внутри чата")]
+        entries: list = []
+        for account in accounts:
+            uid = self._uid(account)
+            title = "Активные чаты" + (" - " + self._account_name(account) if multi else "")
+            entries += ([Divider()] if entries else []) + [Header(text=title)]
+            for did in sorted(self._chats[uid]):
+                mode = self._chat_mode(account, did)
+                modes = [m for m in MODES if m != "ghost" or is_ayu or mode == "ghost"]
                 entries.append(Text(
-                    text=chat_name,
-                    subtext="[" + MODE_NAMES[current_mode] + "] Нажми чтобы удалить из авто-чтения",
+                    text=self._chat_name(account, did),
+                    subtext="Нажми, чтобы убрать из авто-чтения",
                     icon="msg_delete",
                     red=True,
-                    on_click=make_remove(did),
+                    on_click=lambda _v, u=uid, d=did: self._remove_chat(u, d),
                 ))
-
-                for mode_key, icon in MODE_LIST:
-                    is_active = mode_key == current_mode
-                    prefix = "✅ " if is_active else "      "
-                    entries.append(Text(
-                        text=prefix + icon + "  " + MODE_NAMES[mode_key],
-                        subtext="",
-                        on_click=make_mode_click(did, mode_key),
-                    ))
-
+                entries.append(Selector(
+                    key=self._mode_key(uid, did),
+                    text="Режим чтения",
+                    default=0,
+                    items=[MODE_LABELS[m] for m in modes],
+                ))
         return entries
