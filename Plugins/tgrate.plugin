@@ -1,0 +1,1082 @@
+import threading
+import time
+import traceback
+from datetime import datetime
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
+from client_utils import (
+    send_request,
+    get_messages_controller,
+    get_user_config,
+    get_last_fragment,
+    get_selected_account,
+)
+from android_utils import run_on_ui_thread, log
+from hook_utils import find_class
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Switch, Selector
+from org.telegram.tgnet import TLRPC
+
+try:
+    from android_utils import OnClickListener
+except ImportError:
+    OnClickListener = None
+
+__id__ = "tgrate"
+__name__ = "TG Rate"
+__description__ = (
+    "Shows the exact unlock schedule and countdown for pending Telegram profile "
+    "rating points from the 21-day Stars hold."
+)
+__author__ = "@myoec, @merkaplug"
+__version__ = "1.4.0"
+__icon__ = "exteraPlugins/1"
+__min_version__ = "13.1.1"
+__app_version__ = ">=13.1.1"
+__category__ = ["tools", "appearance"]
+__sdk_version__ = ">=1.4.4.3"
+
+HOLD_SECONDS = 21 * 86400
+CACHE_TTL = 60
+MENU_ITEM_ID = "tgrate_schedule_btn"
+ROW_COUNT_OPTIONS = (3, 5, 8)
+
+SHEET_MARKERS = (
+    "в ожидании:",
+    "обновится через",
+    "pending:",
+    "updates in",
+    "update in",
+)
+
+STRINGS = {
+    "ru": {
+        "menu_title": "График рейтинга",
+        "loading_toast": "Загружаем график рейтинга...",
+        "loading_card": "Считаем график начислений...",
+        "error_toast": "Ошибка рейтинга: {err}",
+        "error_card": "Ошибка загрузки: {err}",
+        "plugin_crash": "Сбой плагина: {err}",
+        "empty_card": "Активных начислений за 21 день нет",
+        "empty_dialog": "Транзакций в 21-дневном холде не найдено.",
+        "next_unlock": "Ближайшее начисление",
+        "in_time": "через {t}",
+        "more_stages": "Ещё {n} ({pts})",
+        "view_all": "Все этапы ›",
+        "dialog_title": "График рейтинга",
+        "cur_rating": "Текущий рейтинг",
+        "pending_label": "В ожидании",
+        "full_update": "Полное обновление",
+        "all_tranches": "Этапы разморозки",
+        "ok": "ОК",
+        "now": "сейчас",
+        "d": "д.",
+        "h": "ч.",
+        "m": "м.",
+        "min": "мин.",
+        "err_cls_missing": "Класс TL_payments_getStarsTransactions не найден",
+        "err_req_build": "Ошибка сборки запроса: {err}",
+        "settings_header": "Отображение графика",
+        "settings_group_day": "Группировать по дням",
+        "settings_group_day_sub": "Объединяет начисления в пределах одного дня в одну строку",
+        "settings_max_rows": "Строк в карточке шторки",
+    },
+    "en": {
+        "menu_title": "Rating Schedule",
+        "loading_toast": "Loading rating schedule...",
+        "loading_card": "Calculating unlock schedule...",
+        "error_toast": "Rating error: {err}",
+        "error_card": "Failed to load: {err}",
+        "plugin_crash": "Plugin error: {err}",
+        "empty_card": "No active tranches in the 21-day hold",
+        "empty_dialog": "No transactions found in the 21-day hold.",
+        "next_unlock": "Next unlock",
+        "in_time": "in {t}",
+        "more_stages": "{n} more ({pts})",
+        "view_all": "View all ›",
+        "dialog_title": "Rating Schedule",
+        "cur_rating": "Current rating",
+        "pending_label": "Pending",
+        "full_update": "Full update",
+        "all_tranches": "Unlock tranches",
+        "ok": "OK",
+        "now": "now",
+        "d": "d",
+        "h": "h",
+        "m": "m",
+        "min": "min",
+        "err_cls_missing": "TL_payments_getStarsTransactions class not found",
+        "err_req_build": "Failed to build request: {err}",
+        "settings_header": "Schedule Display",
+        "settings_group_day": "Group by day",
+        "settings_group_day_sub": "Combines unlocks within the same day into one row",
+        "settings_max_rows": "Rows in rating sheet card",
+    },
+}
+
+
+def _get_lang() -> str:
+    try:
+        LocaleController = find_class("org.telegram.messenger.LocaleController")
+        if LocaleController is not None:
+            inst = LocaleController.getInstance()
+            if inst is not None:
+                info = inst.getCurrentLocaleInfo()
+                if info is not None:
+                    short_name = str(getattr(info, "shortName", "") or "").lower()
+                    if short_name:
+                        return "ru" if short_name.startswith("ru") else "en"
+                loc = inst.getCurrentLocale()
+                if loc is not None:
+                    lang = str(loc.getLanguage() or "").lower()
+                    if lang:
+                        return "ru" if lang.startswith("ru") else "en"
+    except Exception:
+        pass
+    try:
+        Locale = find_class("java.util.Locale")
+        if Locale is not None:
+            lang = str(Locale.getDefault().getLanguage() or "").lower()
+            return "ru" if lang.startswith("ru") else "en"
+    except Exception:
+        pass
+    return "en"
+
+
+def _tr(key: str, **kwargs) -> str:
+    lang = _get_lang()
+    text = STRINGS.get(lang, STRINGS["en"]).get(key, STRINGS["en"].get(key, key))
+    if kwargs:
+        return text.format(**kwargs)
+    return text
+
+
+def _to_java_int(argb: int) -> int:
+    val = int(argb) & 0xFFFFFFFF
+    return val - 0x100000000 if val >= 0x80000000 else val
+
+
+def _with_alpha(color: int, alpha_byte: int) -> int:
+    rgb = int(color) & 0x00FFFFFF
+    return _to_java_int(((int(alpha_byte) & 0xFF) << 24) | rgb)
+
+
+def _blend_argb(bg_color: int, fg_color: int, ratio: float) -> int:
+    bg = int(bg_color) & 0xFFFFFFFF
+    fg = int(fg_color) & 0xFFFFFFFF
+    inv = 1.0 - ratio
+    r = int(((bg >> 16) & 0xFF) * inv + ((fg >> 16) & 0xFF) * ratio)
+    g = int(((bg >> 8) & 0xFF) * inv + ((fg >> 8) & 0xFF) * ratio)
+    b = int((bg & 0xFF) * inv + (fg & 0xFF) * ratio)
+    return _to_java_int((0xFF << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF))
+
+
+def _to_py_list(jlist):
+    if jlist is None:
+        return []
+    if isinstance(jlist, (list, tuple)):
+        return list(jlist)
+    if hasattr(jlist, "size") and hasattr(jlist, "get"):
+        return [jlist.get(i) for i in range(int(jlist.size()))]
+    try:
+        return list(jlist)
+    except TypeError:
+        return []
+
+
+def format_compact_remaining(seconds: int) -> str:
+    if seconds <= 0:
+        return _tr("now")
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+
+    d_u = _tr("d")
+    h_u = _tr("h")
+    m_u = _tr("m")
+    min_u = _tr("min")
+    sep = " " if _get_lang() == "ru" else ""
+
+    if days > 0:
+        if hours > 0:
+            return f"{days}{sep}{d_u} {hours}{sep}{h_u}"
+        return f"{days}{sep}{d_u}"
+    if hours > 0:
+        if minutes > 0:
+            return f"{hours}{sep}{h_u} {minutes}{sep}{m_u}"
+        return f"{hours}{sep}{h_u}"
+    return f"{max(1, minutes)}{sep}{min_u}"
+
+
+def format_date_time(ts: int, date_only: bool = False) -> str:
+    dt = datetime.fromtimestamp(ts)
+    if date_only:
+        return f"{dt.day:02d}.{dt.month:02d}"
+    return f"{dt.day:02d}.{dt.month:02d}, {dt.hour:02d}:{dt.minute:02d}"
+
+
+def format_signed(val: int) -> str:
+    return f"+{val}" if val > 0 else str(val)
+
+
+class _BottomSheetShowHook(MethodHook):
+    def __init__(self, plugin: "RatingSchedulePlugin"):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            sheet = param.thisObject
+            if sheet is not None:
+                self.plugin.on_bottom_sheet_shown(sheet)
+        except Exception as e:
+            log(f"[TGRate] Hook error: {e}\n{traceback.format_exc()}")
+
+
+class RatingSchedulePlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._hooks = []
+        self._cache = {}
+        self._sheet_cards = {}
+        self._orig_texts = {}
+
+    def on_plugin_load(self):
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                text=_tr("menu_title"),
+                on_click=self._on_menu_click,
+                icon="msg_stats",
+                item_id=MENU_ITEM_ID,
+            )
+        )
+
+        bottom_sheet_cls = find_class("org.telegram.ui.ActionBar.BottomSheet")
+        if bottom_sheet_cls is not None:
+            hooks = self.hook_all_methods(
+                bottom_sheet_cls, "show", _BottomSheetShowHook(self)
+            )
+            if hooks:
+                self._hooks.extend(hooks)
+
+    def on_plugin_unload(self):
+        try:
+            self.remove_menu_item(MENU_ITEM_ID)
+        except Exception as e:
+            log(f"[TGRate] Failed to remove menu item: {e}")
+
+        for h in self._hooks:
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        self._hooks.clear()
+        self._sheet_cards.clear()
+        self._orig_texts.clear()
+        self._cache.clear()
+
+    def create_settings(self):
+        return [
+            Header(text=_tr("settings_header")),
+            Switch(
+                key="group_by_day",
+                text=_tr("settings_group_day"),
+                subtext=_tr("settings_group_day_sub"),
+                default=False,
+                on_change=lambda _: self._cache.clear(),
+            ),
+            Selector(
+                key="max_rows_idx",
+                text=_tr("settings_max_rows"),
+                default=1,
+                items=[str(v) for v in ROW_COUNT_OPTIONS],
+            ),
+        ]
+
+    def _is_group_by_day(self) -> bool:
+        try:
+            return bool(self.get_setting("group_by_day", False))
+        except Exception:
+            return False
+
+    def _get_max_card_rows(self) -> int:
+        try:
+            idx = int(self.get_setting("max_rows_idx", 1))
+            if 0 <= idx < len(ROW_COUNT_OPTIONS):
+                return ROW_COUNT_OPTIONS[idx]
+        except Exception:
+            pass
+        return 5
+
+    def _on_menu_click(self, context):
+        try:
+            BulletinHelper.show_info(_tr("loading_toast"))
+            account = get_selected_account()
+            self._fetch_schedule(
+                account,
+                on_ready=lambda data: run_on_ui_thread(
+                    lambda: self._show_full_dialog(data)
+                ),
+                on_error=lambda err: run_on_ui_thread(
+                    lambda: BulletinHelper.show_error(_tr("error_toast", err=err))
+                ),
+            )
+        except Exception as e:
+            log(f"[TGRate] Menu click error: {e}\n{traceback.format_exc()}")
+            BulletinHelper.show_error(_tr("plugin_crash", err=e))
+
+    # --- Инъекция карточки в стандартную шторку рейтинга ---
+
+    def on_bottom_sheet_shown(self, sheet):
+        self._poll_and_inject(sheet, attempt=0)
+
+    def _poll_and_inject(self, sheet, attempt: int):
+        if attempt > 8:
+            return
+
+        def step():
+            try:
+                if hasattr(sheet, "isShowing") and not sheet.isShowing():
+                    return
+
+                target_tv = self._find_pending_text_view(sheet)
+                if target_tv is None:
+                    threading.Timer(
+                        0.05,
+                        lambda: run_on_ui_thread(
+                            lambda: self._poll_and_inject(sheet, attempt + 1)
+                        ),
+                    ).start()
+                    return
+
+                account = get_selected_account()
+                cached = self._cache.get(account)
+                now = int(time.time())
+
+                if cached and (now - cached["ts"]) < CACHE_TTL:
+                    self._render_sheet_card(sheet, target_tv, data=cached)
+                    return
+
+                self._render_sheet_card(
+                    sheet, target_tv, status_text=_tr("loading_card")
+                )
+
+                def on_ready(data):
+                    run_on_ui_thread(
+                        lambda: self._render_sheet_card(sheet, target_tv, data=data)
+                    )
+
+                def on_error(err):
+                    run_on_ui_thread(
+                        lambda: self._render_sheet_card(
+                            sheet, target_tv, status_text=_tr("error_card", err=err)
+                        )
+                    )
+
+                self._fetch_schedule(account, on_ready=on_ready, on_error=on_error)
+            except Exception as e:
+                log(f"[TGRate] Poll inject error: {e}\n{traceback.format_exc()}")
+
+        run_on_ui_thread(step)
+
+    def _find_pending_text_view(self, sheet):
+        container = (
+            sheet.getContainerView() if hasattr(sheet, "getContainerView") else None
+        )
+        if container is None:
+            return None
+
+        TextView = find_class("android.widget.TextView")
+        ViewGroup = find_class("android.view.ViewGroup")
+        if TextView is None or ViewGroup is None:
+            return None
+
+        found = []
+
+        def walk(view):
+            if isinstance(view, TextView):
+                raw = view.getText()
+                if raw is not None:
+                    low = str(raw).lower()
+                    if any(marker in low for marker in SHEET_MARKERS):
+                        found.append(view)
+            elif isinstance(view, ViewGroup):
+                for i in range(int(view.getChildCount())):
+                    walk(view.getChildAt(i))
+
+        walk(container)
+        return found[-1] if found else None
+
+    def _dp(self, val: float) -> int:
+        AndroidUtilities = find_class("org.telegram.messenger.AndroidUtilities")
+        if AndroidUtilities is not None:
+            return int(AndroidUtilities.dp(float(val)))
+        return int(val * 3)
+
+    def _get_theme_colors(self):
+        Theme = find_class("org.telegram.ui.ActionBar.Theme")
+
+        dialog_bg = _to_java_int(0xFF1E2732)
+        primary = _to_java_int(0xFFFFFFFF)
+        secondary = _to_java_int(0xFF8E959E)
+        accent = _to_java_int(0xFF52A8FF)
+        card_bg = _to_java_int(0xFF263240)
+        divider = _to_java_int(0x20FFFFFF)
+        stroke = _to_java_int(0x24FFFFFF)
+
+        if Theme is not None:
+            def safe_color(key_name, fallback):
+                try:
+                    key = getattr(Theme, key_name, None)
+                    if key is not None:
+                        return _to_java_int(int(Theme.getColor(key)))
+                except Exception:
+                    pass
+                return fallback
+
+            dialog_bg = safe_color("key_dialogBackground", dialog_bg)
+            primary = safe_color("key_dialogTextBlack", primary)
+            secondary = safe_color(
+                "key_dialogTextGray2",
+                safe_color("key_dialogTextGray3", safe_color("key_dialogTextGray", secondary)),
+            )
+            accent = safe_color(
+                "key_dialogTextBlue2",
+                safe_color("key_windowBackgroundWhiteBlueText4", accent),
+            )
+            raw_card_bg = safe_color("key_dialogBackgroundGray", dialog_bg)
+
+            # Если фон карточки совпадает с фоном шторки — мягко тонируем его от primary через blend
+            if (raw_card_bg & 0x00FFFFFF) == (dialog_bg & 0x00FFFFFF):
+                card_bg = _blend_argb(dialog_bg, primary, 0.055)
+            else:
+                card_bg = raw_card_bg
+
+            # Разделитель и обводка строго адаптированы под светлую и тёмную тему
+            theme_divider = safe_color("key_divider", None)
+            if theme_divider is not None:
+                divider = theme_divider
+                stroke = _blend_argb(card_bg, primary, 0.12)
+            else:
+                divider = _with_alpha(primary, 26)
+                stroke = _with_alpha(primary, 32)
+
+        return primary, secondary, accent, card_bg, stroke, divider
+
+    def _ensure_card_container(self, sheet, target_tv):
+        sheet_key = int(sheet.hashCode())
+        existing = self._sheet_cards.get(sheet_key)
+        if existing is not None:
+            return existing
+
+        LinearLayout = find_class("android.widget.LinearLayout")
+        LinearLayoutLP = find_class("android.widget.LinearLayout$LayoutParams")
+        GradientDrawable = find_class("android.graphics.drawable.GradientDrawable")
+        if LinearLayout is None or LinearLayoutLP is None:
+            return None
+
+        anchor_child = target_tv
+        parent = target_tv.getParent()
+        while parent is not None:
+            if isinstance(parent, LinearLayout) and int(parent.getOrientation()) == 1:
+                break
+            anchor_child = parent
+            parent = parent.getParent()
+
+        if parent is None:
+            return None
+
+        context = target_tv.getContext()
+        _, _, _, card_bg, stroke, _ = self._get_theme_colors()
+
+        card = LinearLayout(context)
+        card.setOrientation(1)  # VERTICAL
+        card.setPadding(self._dp(14), self._dp(12), self._dp(14), self._dp(12))
+
+        if GradientDrawable is not None:
+            bg = GradientDrawable()
+            bg.setCornerRadius(float(self._dp(14)))
+            bg.setColor(card_bg)
+            bg.setStroke(max(1, self._dp(1)), stroke)
+            card.setBackground(bg)
+
+        # Выравниваем ширину карточки с контентом шторки без двойных боковых отступов
+        parent_pad_l = int(parent.getPaddingLeft()) if hasattr(parent, "getPaddingLeft") else 0
+        horiz_margin = 0 if parent_pad_l >= self._dp(12) else self._dp(16)
+
+        card_lp = LinearLayoutLP(-1, -2)
+        card_lp.setMargins(horiz_margin, self._dp(12), horiz_margin, self._dp(4))
+
+        idx = int(parent.indexOfChild(anchor_child))
+        parent.addView(card, idx + 1, card_lp)
+        self._sheet_cards[sheet_key] = card
+        return card
+
+    def _make_tv(
+        self,
+        context,
+        text: str,
+        size_dp: float,
+        color: int,
+        bold: bool = False,
+        gravity: int = 3,
+    ):
+        TextView = find_class("android.widget.TextView")
+        TypedValue = find_class("android.util.TypedValue")
+        TextUtils = find_class("android.text.TextUtils")
+
+        tv = TextView(context)
+        tv.setText(text)
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, float(size_dp))
+        tv.setTextColor(color)
+        tv.setGravity(gravity)
+        tv.setSingleLine(True)
+        tv.setMaxLines(1)
+        if TextUtils is not None:
+            try:
+                tv.setEllipsize(TextUtils.TruncateAt.END)
+            except Exception:
+                pass
+        if bold:
+            tv.setTypeface(None, 1)
+        return tv
+
+    def _build_tranche_row(
+        self,
+        context,
+        add_str: str,
+        res_str: str,
+        right_str: str,
+        primary: int,
+        secondary: int,
+        top_pad_dp: float = 0,
+    ):
+        LinearLayout = find_class("android.widget.LinearLayout")
+        LinearLayoutLP = find_class("android.widget.LinearLayout$LayoutParams")
+
+        row = LinearLayout(context)
+        row.setOrientation(0)  # HORIZONTAL
+        row.setGravity(16)     # CENTER_VERTICAL
+        if top_pad_dp > 0:
+            row.setPadding(0, self._dp(top_pad_dp), 0, 0)
+
+        left_box = LinearLayout(context)
+        left_box.setOrientation(0)
+        left_box.setGravity(19)  # LEFT | CENTER_VERTICAL
+
+        tv_add = self._make_tv(context, add_str, 13.0, primary, bold=True, gravity=3)
+        tv_res = self._make_tv(
+            context, f" → {res_str}", 12.5, secondary, bold=False, gravity=3
+        )
+        left_box.addView(tv_add, LinearLayoutLP(-2, -2))
+        left_box.addView(tv_res, LinearLayoutLP(-2, -2))
+
+        left_lp = LinearLayoutLP(0, -2, float(1.0))
+        left_lp.setMargins(0, 0, self._dp(8), 0)
+        row.addView(left_box, left_lp)
+
+        tv_right = self._make_tv(
+            context, right_str, 12.0, secondary, bold=False, gravity=5
+        )
+        row.addView(tv_right, LinearLayoutLP(-2, -2))
+        return row
+
+    def _render_sheet_card(
+        self, sheet, target_tv, data: dict = None, status_text: str = None
+    ):
+        try:
+            if hasattr(sheet, "isShowing") and not sheet.isShowing():
+                return
+
+            card = self._ensure_card_container(sheet, target_tv)
+            if card is None:
+                tv_key = int(target_tv.hashCode())
+                if tv_key not in self._orig_texts:
+                    self._orig_texts[tv_key] = str(target_tv.getText())
+                orig = self._orig_texts[tv_key]
+                fallback_msg = status_text or self._build_fallback_text(data)
+                target_tv.setText(f"{orig}\n\n{fallback_msg}")
+                return
+
+            card.removeAllViews()
+            context = card.getContext()
+            primary, secondary, accent, _, _, divider_color = self._get_theme_colors()
+
+            LinearLayout = find_class("android.widget.LinearLayout")
+            LinearLayoutLP = find_class("android.widget.LinearLayout$LayoutParams")
+            View = find_class("android.view.View")
+
+            if status_text is not None or data is None:
+                tv = self._make_tv(
+                    context,
+                    status_text or _tr("loading_card"),
+                    12.5,
+                    secondary,
+                    bold=False,
+                    gravity=17,
+                )
+                card.addView(tv, LinearLayoutLP(-1, -2))
+                return
+
+            grouped = data["grouped"]
+            if not grouped:
+                tv = self._make_tv(
+                    context,
+                    _tr("empty_card"),
+                    12.5,
+                    secondary,
+                    bold=False,
+                    gravity=17,
+                )
+                card.addView(tv, LinearLayoutLP(-1, -2))
+                return
+
+            if OnClickListener is not None:
+                try:
+                    card.setOnClickListener(
+                        OnClickListener(lambda _: self._show_full_dialog(data))
+                    )
+                except Exception:
+                    pass
+
+            now = int(time.time())
+            running = data["current_rating"]
+            by_day = data.get("by_day", False)
+            max_rows = self._get_max_card_rows()
+
+            # 1. Верхний блок: ближайшее пополнение
+            nearest_ts, nearest_pts = grouped[0]
+            nearest_add = round(nearest_pts)
+            running += nearest_add
+
+            top_meta = LinearLayout(context)
+            top_meta.setOrientation(0)
+            top_meta.setGravity(16)
+
+            lbl_next = self._make_tv(
+                context, _tr("next_unlock"), 12.0, secondary, bold=False, gravity=3
+            )
+            lbl_timer = self._make_tv(
+                context,
+                _tr("in_time", t=format_compact_remaining(nearest_ts - now)),
+                12.0,
+                accent,
+                bold=True,
+                gravity=5,
+            )
+            top_meta.addView(lbl_next, LinearLayoutLP(0, -2, float(1.0)))
+            top_meta.addView(lbl_timer, LinearLayoutLP(-2, -2))
+            card.addView(top_meta, LinearLayoutLP(-1, -2))
+
+            hero_line = LinearLayout(context)
+            hero_line.setOrientation(0)
+            hero_line.setGravity(16)
+            hero_line.setPadding(0, self._dp(3), 0, 0)
+
+            hero_left = LinearLayout(context)
+            hero_left.setOrientation(0)
+            hero_left.setGravity(19)
+            tv_h_add = self._make_tv(
+                context, f"+{nearest_add}", 16.0, primary, bold=True, gravity=3
+            )
+            tv_h_res = self._make_tv(
+                context, f" → {format_signed(running)}", 14.5, secondary, bold=False, gravity=3
+            )
+            hero_left.addView(tv_h_add, LinearLayoutLP(-2, -2))
+            hero_left.addView(tv_h_res, LinearLayoutLP(-2, -2))
+
+            tv_h_date = self._make_tv(
+                context,
+                format_date_time(nearest_ts, date_only=by_day),
+                12.5,
+                secondary,
+                bold=False,
+                gravity=5,
+            )
+            hero_line.addView(hero_left, LinearLayoutLP(0, -2, float(1.0)))
+            hero_line.addView(tv_h_date, LinearLayoutLP(-2, -2))
+            card.addView(hero_line, LinearLayoutLP(-1, -2))
+
+            # 2. Остальные этапы
+            if len(grouped) > 1:
+                div = View(context)
+                div.setBackgroundColor(divider_color)
+                div_lp = LinearLayoutLP(-1, max(1, self._dp(0.75)))
+                div_lp.setMargins(0, self._dp(10), 0, self._dp(8))
+                card.addView(div, div_lp)
+
+                visible_tail = grouped[1:max_rows]
+                for idx, (ts, pts) in enumerate(visible_tail):
+                    add = round(pts)
+                    running += add
+                    right_label = (
+                        f"{format_date_time(ts, date_only=by_day)}  ·  "
+                        f"{format_compact_remaining(ts - now)}"
+                    )
+                    row = self._build_tranche_row(
+                        context,
+                        f"+{add}",
+                        format_signed(running),
+                        right_label,
+                        primary,
+                        secondary,
+                        top_pad_dp=6 if idx > 0 else 0,
+                    )
+                    card.addView(row, LinearLayoutLP(-1, -2))
+
+                if len(grouped) > max_rows:
+                    rem_stages = grouped[max_rows:]
+                    rem_pts = round(sum(p for _, p in rem_stages))
+
+                    div2 = View(context)
+                    div2.setBackgroundColor(divider_color)
+                    div2_lp = LinearLayoutLP(-1, max(1, self._dp(0.75)))
+                    div2_lp.setMargins(0, self._dp(9), 0, self._dp(7))
+                    card.addView(div2, div2_lp)
+
+                    footer = LinearLayout(context)
+                    footer.setOrientation(0)
+                    footer.setGravity(16)
+
+                    f_left = self._make_tv(
+                        context,
+                        _tr("more_stages", n=len(rem_stages), pts=f"+{rem_pts}"),
+                        12.0,
+                        secondary,
+                        bold=False,
+                        gravity=3,
+                    )
+                    f_right = self._make_tv(
+                        context,
+                        _tr("view_all"),
+                        12.0,
+                        accent,
+                        bold=True,
+                        gravity=5,
+                    )
+                    footer.addView(f_left, LinearLayoutLP(0, -2, float(1.0)))
+                    footer.addView(f_right, LinearLayoutLP(-2, -2))
+                    card.addView(footer, LinearLayoutLP(-1, -2))
+
+        except Exception as e:
+            log(f"[TGRate] Render card error: {e}\n{traceback.format_exc()}")
+
+    def _build_fallback_text(self, data: dict) -> str:
+        now = int(time.time())
+        grouped = data["grouped"]
+        running = data["current_rating"]
+        by_day = data.get("by_day", False)
+        if not grouped:
+            return _tr("empty_card")
+        lines = []
+        max_rows = self._get_max_card_rows()
+        for ts, pts in grouped[:max_rows]:
+            add = round(pts)
+            running += add
+            lines.append(
+                f"+{add} → {format_signed(running)} · {format_date_time(ts, date_only=by_day)} ({format_compact_remaining(ts - now)})"
+            )
+        if len(grouped) > max_rows:
+            rem = grouped[max_rows:]
+            rem_pts = round(sum(p for _, p in rem))
+            lines.append(_tr("more_stages", n=len(rem), pts=f"+{rem_pts}"))
+        return "\n".join(lines)
+
+    # --- Получение данных из UserFull и истории Stars ---
+
+    def _get_stars_tx_request_class(self):
+        candidates = (
+            "org.telegram.tgnet.tl.TL_stars$TL_payments_getStarsTransactions",
+            "org.telegram.tgnet.TLRPC$TL_payments_getStarsTransactions",
+            "org.telegram.tgnet.tl.TL_payments$getStarsTransactions",
+        )
+        for name in candidates:
+            cls = find_class(name)
+            if cls is not None:
+                return cls
+        return None
+
+    def _get_user_rating_state(self, account: int, self_id: int):
+        messages_controller = get_messages_controller(account)
+        user_full = messages_controller.getUserFull(self_id)
+        if user_full is None:
+            return 0, 0, 0
+
+        cur_obj = getattr(user_full, "stars_rating", None)
+        pend_obj = getattr(user_full, "stars_my_pending_rating", None)
+        final_date = int(getattr(user_full, "stars_my_pending_rating_date", 0))
+
+        current_rating = int(getattr(cur_obj, "stars", 0)) if cur_obj is not None else 0
+        pending_total = (
+            int(getattr(pend_obj, "stars", current_rating))
+            if pend_obj is not None
+            else current_rating
+        )
+        pending_delta = max(0, pending_total - current_rating)
+        return current_rating, pending_delta, final_date
+
+    def _fetch_schedule(self, account: int, on_ready, on_error):
+        now = int(time.time())
+        cutoff_ts = now - HOLD_SECONDS
+        collected_txs = []
+        by_day = self._is_group_by_day()
+
+        self_id = get_user_config(account).getClientUserId()
+        current_rating, pending_delta, final_date = self._get_user_rating_state(
+            account, self_id
+        )
+
+        req_cls = self._get_stars_tx_request_class()
+        if req_cls is None:
+            on_error(_tr("err_cls_missing"))
+            return
+
+        def fetch_page(offset: str):
+            try:
+                req = req_cls()
+                req.peer = TLRPC.TL_inputPeerSelf()
+                req.outbound = True
+                req.offset = offset
+                req.limit = 100
+            except Exception as e:
+                on_error(_tr("err_req_build", err=e))
+                return
+
+            def on_response(response, error):
+                try:
+                    if error is not None:
+                        err_text = getattr(error, "text", str(error))
+                        on_error(err_text)
+                        return
+
+                    raw_history = getattr(response, "history", None)
+                    txs = _to_py_list(raw_history)
+                    reached_cutoff = False
+
+                    for tx in txs:
+                        tx_date = int(getattr(tx, "date", 0))
+                        if tx_date <= cutoff_ts:
+                            reached_cutoff = True
+                            break
+                        collected_txs.append(tx)
+
+                    next_offset = getattr(response, "next_offset", None)
+                    if not reached_cutoff and next_offset and len(txs) > 0:
+                        fetch_page(str(next_offset))
+                    else:
+                        grouped = self._group_transactions(collected_txs, by_day=by_day)
+                        data = {
+                            "ts": int(time.time()),
+                            "grouped": grouped,
+                            "current_rating": current_rating,
+                            "pending_delta": pending_delta,
+                            "final_date": final_date,
+                            "by_day": by_day,
+                        }
+                        self._cache[account] = data
+                        on_ready(data)
+                except Exception as e:
+                    log(
+                        f"[TGRate] Response parse error: {e}\n{traceback.format_exc()}"
+                    )
+                    on_error(str(e))
+
+            send_request(req, on_response, account=account)
+
+        fetch_page("")
+
+    def _calc_tx_rating(self, tx) -> float:
+        if (
+            getattr(tx, "pending", False)
+            or getattr(tx, "failed", False)
+            or getattr(tx, "refund", False)
+        ):
+            return 0.0
+
+        amount_obj = getattr(tx, "amount", None)
+        if amount_obj is None:
+            return 0.0
+
+        raw_stars = getattr(amount_obj, "amount", amount_obj)
+        stars_spent = abs(int(raw_stars))
+        if stars_spent == 0:
+            return 0.0
+
+        has_gift = getattr(tx, "stargift", None) is not None
+        is_resale = bool(getattr(tx, "stargift_resale", False))
+
+        if has_gift and not is_resale:
+            return float(stars_spent)
+        return stars_spent * 0.2
+
+    def _group_transactions(self, txs, by_day: bool = False):
+        now = int(time.time())
+        events = []
+
+        for tx in txs:
+            pts = self._calc_tx_rating(tx)
+            if pts <= 0:
+                continue
+            release_ts = int(getattr(tx, "date", 0)) + HOLD_SECONDS
+            if release_ts > now:
+                events.append((release_ts, pts))
+
+        events.sort(key=lambda item: item[0])
+
+        grouped = []
+        if by_day:
+            day_buckets = {}
+            order = []
+            for ts, pts in events:
+                day_key = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                if day_key not in day_buckets:
+                    day_buckets[day_key] = [ts, pts]
+                    order.append(day_key)
+                else:
+                    day_buckets[day_key][1] += pts
+            for k in order:
+                grouped.append((day_buckets[k][0], day_buckets[k][1]))
+        else:
+            for ts, pts in events:
+                if grouped and abs(ts - grouped[-1][0]) <= 60:
+                    grouped[-1] = (grouped[-1][0], grouped[-1][1] + pts)
+                else:
+                    grouped.append((ts, pts))
+
+        return grouped
+
+    # --- Полное окно со всеми этапами ---
+
+    def _build_dialog_view(self, context, data: dict):
+        ScrollView = find_class("android.widget.ScrollView")
+        LinearLayout = find_class("android.widget.LinearLayout")
+        LinearLayoutLP = find_class("android.widget.LinearLayout$LayoutParams")
+        View = find_class("android.view.View")
+        GradientDrawable = find_class("android.graphics.drawable.GradientDrawable")
+        if ScrollView is None or LinearLayout is None or LinearLayoutLP is None:
+            return None
+
+        primary, secondary, accent, card_bg, stroke, divider_color = self._get_theme_colors()
+        now = int(time.time())
+        grouped = data["grouped"]
+        running = data["current_rating"]
+        pending_delta = data["pending_delta"]
+        final_date = data["final_date"]
+        by_day = data.get("by_day", False)
+
+        scroll = ScrollView(context)
+        root = LinearLayout(context)
+        root.setOrientation(1)
+        root.setPadding(self._dp(20), self._dp(8), self._dp(20), self._dp(12))
+
+        # Сводная карточка
+        summary = LinearLayout(context)
+        summary.setOrientation(1)
+        summary.setPadding(self._dp(12), self._dp(10), self._dp(12), self._dp(10))
+        if GradientDrawable is not None:
+            bg = GradientDrawable()
+            bg.setCornerRadius(float(self._dp(12)))
+            bg.setColor(card_bg)
+            bg.setStroke(max(1, self._dp(1)), stroke)
+            summary.setBackground(bg)
+
+        def add_kv_row(container, k_text, v_text, v_color, top_pad=0):
+            r = LinearLayout(context)
+            r.setOrientation(0)
+            r.setGravity(16)
+            if top_pad > 0:
+                r.setPadding(0, self._dp(top_pad), 0, 0)
+            r.addView(
+                self._make_tv(context, k_text, 12.5, secondary, bold=False, gravity=3),
+                LinearLayoutLP(0, -2, float(1.0)),
+            )
+            r.addView(
+                self._make_tv(context, v_text, 12.5, v_color, bold=True, gravity=5),
+                LinearLayoutLP(-2, -2),
+            )
+            container.addView(r, LinearLayoutLP(-1, -2))
+
+        add_kv_row(summary, _tr("cur_rating"), format_signed(running), primary)
+        if pending_delta > 0:
+            add_kv_row(
+                summary,
+                _tr("pending_label"),
+                f"+{pending_delta} → {format_signed(running + pending_delta)}",
+                accent,
+                top_pad=5,
+            )
+        if final_date > now:
+            add_kv_row(
+                summary,
+                _tr("full_update"),
+                f"{format_date_time(final_date, date_only=False)} ({format_compact_remaining(final_date - now)})",
+                secondary,
+                top_pad=5,
+            )
+
+        sum_lp = LinearLayoutLP(-1, -2)
+        sum_lp.setMargins(0, 0, 0, self._dp(12))
+        root.addView(summary, sum_lp)
+
+        if not grouped:
+            root.addView(
+                self._make_tv(context, _tr("empty_dialog"), 13.0, secondary, gravity=17),
+                LinearLayoutLP(-1, -2),
+            )
+        else:
+            hdr = self._make_tv(
+                context, _tr("all_tranches"), 12.0, secondary, bold=True, gravity=3
+            )
+            hdr_lp = LinearLayoutLP(-1, -2)
+            hdr_lp.setMargins(0, 0, 0, self._dp(6))
+            root.addView(hdr, hdr_lp)
+
+            for idx, (ts, pts) in enumerate(grouped):
+                add = round(pts)
+                running += add
+                if idx > 0:
+                    d = View(context)
+                    d.setBackgroundColor(divider_color)
+                    d_lp = LinearLayoutLP(-1, max(1, self._dp(0.75)))
+                    d_lp.setMargins(0, self._dp(6), 0, self._dp(6))
+                    root.addView(d, d_lp)
+
+                right_str = (
+                    f"{format_date_time(ts, date_only=by_day)}  ·  "
+                    f"{format_compact_remaining(ts - now)}"
+                )
+                row = self._build_tranche_row(
+                    context,
+                    f"+{add}",
+                    format_signed(running),
+                    right_str,
+                    primary,
+                    secondary,
+                )
+                root.addView(row, LinearLayoutLP(-1, -2))
+
+        scroll.addView(root, LinearLayoutLP(-1, -2))
+        return scroll
+
+    def _show_full_dialog(self, data: dict):
+        fragment = get_last_fragment()
+        if not fragment or not fragment.getParentActivity():
+            return
+        activity = fragment.getParentActivity()
+        builder = AlertDialogBuilder(activity)
+        builder.set_title(_tr("dialog_title"))
+
+        custom_view = None
+        try:
+            custom_view = self._build_dialog_view(activity, data)
+        except Exception as e:
+            log(f"[TGRate] Custom dialog build failed: {e}")
+
+        if custom_view is not None and hasattr(builder, "set_view"):
+            builder.set_view(custom_view)
+        else:
+            builder.set_message(self._build_fallback_text(data))
+
+        builder.set_positive_button(_tr("ok"), lambda bld, _: bld.dismiss())
+        builder.show()
