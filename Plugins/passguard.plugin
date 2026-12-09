@@ -1,13 +1,18 @@
-# Security Manager — exteraGram security plugin
+# Security Manager — exteraGram security plugin (v1.6.0)
 #
-# Feature 1: detect a wrong Telegram passcode and silently send a text alert
-# to Saved Messages, a chosen @username, or a Telegram bot (Bot API).
-# Feature 2: a decoy passcode logs this device out of the account.
-# Feature 3: hidden chats, revealed by a secret code in Telegram search.
+# Feature 1: Wrong Telegram passcode detection with silent alerts,
+#            front-camera capture, device telemetry, attempt threshold,
+#            and local security audit log.
+# Feature 2: Duress (decoy) passcode for instant session logout.
+# Feature 3: Hidden chats revealed by secret/dynamic search code,
+#            push/sound muting, FLAG_SECURE screenshot protection,
+#            idle auto-lock, and list management.
+# Feature 4: Dynamic time-based app passcode & plugin settings lock.
 #
 # Install: copy this file to the device as passguard.plugin and enable it
 # in exteraGram -> Settings -> Plugins.
 
+import json
 import os
 import threading
 import time
@@ -15,13 +20,15 @@ from datetime import datetime
 
 import requests
 
+from android.content import ClipData, Context, Intent, IntentFilter
 from android.graphics import ImageFormat, SurfaceTexture
 from android.hardware import Camera
-from android.os import CountDownTimer, Handler, HandlerThread, Looper
+from android.net import ConnectivityManager, NetworkCapabilities
+from android.os import BatteryManager, Build, CountDownTimer, Handler, HandlerThread, Looper
 from android.text import InputType, SpannableString, Spanned
 from android.text.method import PasswordTransformationMethod
 from android.text.style import ImageSpan
-from android.view import HapticFeedbackConstants, View
+from android.view import HapticFeedbackConstants, WindowManager
 from android.widget import EditText, LinearLayout, Toast
 from android_utils import OnClickListener, run_on_ui_thread
 from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
@@ -57,18 +64,24 @@ from ui.settings import Divider, Header, Input, Selector, Switch, Text
 
 __id__ = "passguard"  # kept for settings compatibility with older versions
 __name__ = "Security Manager"
-__description__ = "Скрытые чаты: исчезают из общего списка и открываются только по секретному паролю в поиске. Динамический пароль приложения по времени телефона. Экстренный выход из аккаунта по коду-приманке. Тихие уведомления с фото при неверном пароле."
+__description__ = (
+    "Комплексная защита exteraGram: скрытые чаты с блокировкой уведомлений, "
+    "защитой от скриншотов и автоблокировкой по таймеру; код экстренного выхода; "
+    "динамический пароль по времени; блокировка настроек плагина; журнал "
+    "инцидентов и тихие алерты с фото и телеметрией."
+)
 __author__ = "@xeate, @xeplagin"
-__version__ = "1.3.0"
+__version__ = "1.6.0"
 __icon__ = "zamokdliamoegoebanogonikomunenujnogoplagina/0"
-__min_version__ = "12.10.6"
-__app_version__ = ">=12.10.6"
+__min_version__ = "13.1.1"
+__app_version__ = ">=13.1.1"
 __sdk_version__ = ">=1.4.5.0"
 __category__ = ["privacy"]
 
 SHARED_CONFIG_CLASS = "org.telegram.messenger.SharedConfig"
 ALERT_COOLDOWN_SECONDS = 3.0
 SECRET_SEARCH_GRACE_SECONDS = 30.0
+MAX_AUDIT_LOG_ENTRIES = 40
 
 
 class PasscodeHook(MethodHook):
@@ -141,6 +154,16 @@ class ChatResumeHook(MethodHook):
 
     def after_hooked_method(self, param):
         self.plugin.on_chat_resume(param)
+
+
+class ChatPauseHook(MethodHook):
+    """After-hook for ChatActivity.onPause()."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        self.plugin.on_chat_pause(param)
 
 
 class ProfileResumeHook(MethodHook):
@@ -233,6 +256,17 @@ class ProfileCellHook(MethodHook):
         self.plugin.on_profile_cell(param)
 
 
+class NotificationHook(MethodHook):
+    """Before-hook for NotificationsController methods to mute hidden chats."""
+
+    def __init__(self, plugin, method_name):
+        self.plugin = plugin
+        self.method_name = method_name
+
+    def before_hooked_method(self, param):
+        self.plugin.on_notification_dispatch(param, self.method_name)
+
+
 class CameraRunnable(dynamic_proxy(Runnable)):
     """Runs camera setup on a HandlerThread with a free Looper."""
 
@@ -313,9 +347,6 @@ class CameraPictureCallback(dynamic_proxy(Camera.PictureCallback)):
         except Exception:
             self.holder["error"] = True
         finally:
-            # Release the camera here, on the camera thread. Releasing it
-            # from the waiting thread while the callback is still running
-            # can crash the camera service on some devices.
             try:
                 camera.stopPreview()
             except Exception:
@@ -328,44 +359,31 @@ class CameraPictureCallback(dynamic_proxy(Camera.PictureCallback)):
             self.event.set()
 
 
-
-
 class PassGuardPlugin(BasePlugin):
     _shared_search_ts = 0.0
     _shared_search_ids = set()
     _shared_unlock_id = None
     _shared_unlock_ts = 0.0
-    # Hidden-chat state shared by every plugin instance. The dialog list
-    # hooks run on every scroll frame, so they must never re-read settings
-    # there; the settings screen publishes changes into these fields.
     _shared_hidden_enabled = None
     _shared_hidden_code = None
     _shared_hidden_ids = None
     _shared_hidden_ts = 0.0
-    # True only when hidden chats are enabled, a password is set and at
-    # least one chat is hidden. Hot hooks check this before doing any
-    # work, so an unused plugin costs almost nothing.
     _shared_hidden_runtime = False
-    # The hidden chat whose screen is really open. A ProfileActivity is
-    # allowed only while this chat is open, not because an old unlock is
-    # still stored somewhere.
     _shared_open_chat_id = None
     _shared_open_chat_ts = 0.0
-    # "Hide" closes the profile/chat it was invoked from. This short-lived
-    # token tells the resume guards that the close is intentional.
     _shared_hide_exit_id = None
     _shared_hide_exit_ts = 0.0
-    # Exit a hidden chat when the app goes to the background. Shared so
-    # every plugin instance sees the setting changed in the UI.
     _shared_hidden_exit_on_bg = None
-    # Dynamic password: use the phone's current HHMM instead of a stored
-    # code. Shared for the same reason as the other hidden-chat settings.
     _shared_hidden_dynamic_password = None
+    _shared_hidden_mute_notifications = None
+    _shared_hidden_prevent_screenshots = None
+    _shared_settings_unlocked_ts = 0.0
 
     def on_plugin_load(self):
         self._unhook = None
         self._shared_config_class = None
         self._last_alert_ts = 0.0
+        self._failed_attempts_count = 0
         self._hidden_unhooks = []
         self._hidden_hooks_installed = False
         self._hidden_menu_hook_installed = False
@@ -394,12 +412,21 @@ class PassGuardPlugin(BasePlugin):
         self._badge_logged = False
         self._search_patch_pending = False
         self._pending_search_adapter = None
+        self._idle_lock_runnable = None
+        self._secure_flag_applied = False
+
         self._hidden_enabled = bool(self.get_setting("hidden_enabled", False))
         self._hidden_code = str(
             self.get_setting("hidden_code", "") or ""
         ).strip()
         self._hidden_exit_on_bg = bool(
             self.get_setting("hidden_exit_on_background", True)
+        )
+        self._hidden_mute_notifications = bool(
+            self.get_setting("hidden_mute_notifications", True)
+        )
+        self._hidden_prevent_screenshots = bool(
+            self.get_setting("hidden_prevent_screenshots", True)
         )
         self._hidden_dynamic_password = bool(
             self.get_setting("hidden_dynamic_password", False)
@@ -410,8 +437,6 @@ class PassGuardPlugin(BasePlugin):
         self._hidden_ids = self._load_hidden_ids()
         self._publish_hidden_state()
 
-        # Older builds used "-" as a visual placeholder for an empty code.
-        # Treat it as empty and remove it so the input stays blank.
         if str(self.get_setting("duress_password", "") or "") == "-":
             self.set_setting("duress_password", "")
 
@@ -426,6 +451,9 @@ class PassGuardPlugin(BasePlugin):
         self._filter_search_hints()
 
     def on_plugin_unload(self):
+        self._cancel_idle_lock_timer()
+        self._set_window_secure_flag(False)
+
         if self._unhook:
             try:
                 self.unhook_method(self._unhook)
@@ -451,13 +479,131 @@ class PassGuardPlugin(BasePlugin):
         self._hidden_menu_dialog_id = None
 
     # ------------------------------------------------------------------
+    # Security Audit Log
+    # ------------------------------------------------------------------
+
+    def _load_audit_log(self):
+        raw = str(self.get_setting("security_audit_log", "") or "").strip()
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+        return []
+
+    def _append_audit_log(self, event_type, details=""):
+        try:
+            if not bool(self.get_setting("audit_log_enabled", True)):
+                return
+            entries = self._load_audit_log()
+            entries.insert(
+                0,
+                {
+                    "ts": datetime.now().strftime("%d.%m %H:%M:%S"),
+                    "type": str(event_type),
+                    "details": str(details),
+                },
+            )
+            if len(entries) > MAX_AUDIT_LOG_ENTRIES:
+                entries = entries[:MAX_AUDIT_LOG_ENTRIES]
+            self.set_setting(
+                "security_audit_log",
+                json.dumps(entries, ensure_ascii=False),
+                reload_settings=False,
+            )
+        except Exception:
+            self.logger.exception("Failed to write security audit log")
+
+    def _clear_audit_log(self, *args):
+        self.set_setting("security_audit_log", "[]", reload_settings=True)
+        BulletinHelper.show_success(
+            "Журнал безопасности очищен", get_last_fragment()
+        )
+
+    # ------------------------------------------------------------------
+    # Window FLAG_SECURE & Idle Auto-Lock
+    # ------------------------------------------------------------------
+
+    def _set_window_secure_flag(self, enable):
+        try:
+            fragment = get_last_fragment()
+            activity = (
+                fragment.getParentActivity() if fragment is not None else None
+            )
+            if activity is None:
+                return
+            window = activity.getWindow()
+            if window is None:
+                return
+            flag_secure = WindowManager.LayoutParams.FLAG_SECURE
+            if enable:
+                window.addFlags(flag_secure)
+                self._secure_flag_applied = True
+            elif self._secure_flag_applied:
+                window.clearFlags(flag_secure)
+                self._secure_flag_applied = False
+        except Exception:
+            self.logger.exception("Failed to toggle FLAG_SECURE")
+
+    def _get_idle_timeout_seconds(self):
+        idx = int(self.get_setting("hidden_idle_timeout", 0) or 0)
+        return {
+            0: 0,      # Выключено
+            1: 60,     # 1 минута
+            2: 180,    # 3 минуты
+            3: 300,    # 5 минут
+            4: 600,    # 10 минут
+        }.get(idx, 0)
+
+    def _cancel_idle_lock_timer(self):
+        if self._idle_lock_runnable is not None:
+            try:
+                self._ui_handler.removeCallbacks(self._idle_lock_runnable)
+            except Exception:
+                pass
+            self._idle_lock_runnable = None
+
+    def _arm_idle_lock_timer(self, dialog_id):
+        self._cancel_idle_lock_timer()
+        timeout_sec = self._get_idle_timeout_seconds()
+        if timeout_sec <= 0 or dialog_id is None:
+            return
+
+        def on_idle_expired():
+            self._idle_lock_runnable = None
+            if not self._hidden_active():
+                return
+            if dialog_id not in self._hidden_ids:
+                return
+            self.logger.info(
+                "Idle timeout (%ss) expired for hidden chat %s",
+                timeout_sec,
+                dialog_id,
+            )
+            self._append_audit_log(
+                "Автоблокировка чата",
+                "Истёк таймер бездействия (%d сек)" % timeout_sec,
+            )
+            self._clear_unlock_state()
+            self._clear_search_authorization()
+            self._clear_open_chat()
+            self._set_window_secure_flag(False)
+            self._close_hidden_screen(dialog_id)
+
+        self._idle_lock_runnable = UiRunnable(on_idle_expired)
+        self._ui_handler.postDelayed(
+            self._idle_lock_runnable, int(timeout_sec * 1000)
+        )
+
+    # ------------------------------------------------------------------
     # Hook installation
     # ------------------------------------------------------------------
 
     def _install_passcode_hook(self):
         try:
-            # find_class() returns a Chaquopy wrapper without reflection on
-            # some builds, so use java.lang.Class.forName() for getDeclaredMethod.
             self._shared_config_class = jclass("java.lang.Class").forName(
                 SHARED_CONFIG_CLASS
             )
@@ -558,15 +704,43 @@ class PassGuardPlugin(BasePlugin):
                 "Could not hook DialogsActivity.getDialogsArray"
             )
 
-        # The search delegate runs when a search result is tapped. The
-        # callback tells us exactly which hidden dialog was opened from
-        # the secret-code search, so only that chat can be unlocked.
+        # Hook NotificationsController to suppress system push banners and sounds
+        try:
+            class_loader = jclass("java.lang.Class")
+            notif_class = class_loader.forName(
+                "org.telegram.messenger.NotificationsController"
+            )
+            target_notif_methods = (
+                "processNewMessages",
+                "showOrUpdateNotification",
+                "playOutChatSound",
+                "playInChatSound",
+            )
+            for method in notif_class.getDeclaredMethods():
+                m_name = str(method.getName())
+                if m_name in target_notif_methods:
+                    try:
+                        method.setAccessible(True)
+                    except Exception:
+                        pass
+                    unhook = self.hook_method(
+                        method, NotificationHook(self, m_name), priority=10
+                    )
+                    if unhook:
+                        self._hidden_unhooks.append(unhook)
+                        self.logger.info(
+                            "Hooked NotificationsController.%s", m_name
+                        )
+        except Exception:
+            self.logger.exception(
+                "Could not hook NotificationsController"
+            )
+
         try:
             class_loader = jclass("java.lang.Class")
             dialogs_class = class_loader.forName(
                 "org.telegram.ui.DialogsActivity"
             )
-            hooked_tap = 0
             for inner_class in dialogs_class.getDeclaredClasses():
                 for method in inner_class.getDeclaredMethods():
                     params = method.getParameterTypes()
@@ -584,7 +758,6 @@ class PassGuardPlugin(BasePlugin):
                         )
                         if unhook:
                             self._hidden_unhooks.append(unhook)
-                            hooked_tap += 1
                             self.logger.info(
                                 "Hooked search result tap callback %s",
                                 inner_class.getName(),
@@ -594,9 +767,6 @@ class PassGuardPlugin(BasePlugin):
                 "Could not hook the search result tap callback"
             )
 
-        # Some builds open search results from DialogsActivity.onItemClick
-        # instead of the search delegate. Remember the tapped hidden dialog
-        # there too, so presentFragment() does not reject the result.
         try:
             class_loader = jclass("java.lang.Class")
             dialogs_class = class_loader.forName(
@@ -628,15 +798,11 @@ class PassGuardPlugin(BasePlugin):
                 "Could not hook DialogsActivity.onItemClick"
             )
 
-        # The ChatHints row at the top of search reads MediaDataController.hints
-        # directly. Prune hidden peers before that adapter reports its size,
-        # otherwise a hidden chat is visible and can be tapped without a code.
         try:
             class_loader = jclass("java.lang.Class")
             search_class = class_loader.forName(
                 "org.telegram.ui.Adapters.DialogsSearchAdapter"
             )
-            hooked_hints = 0
             for inner_class in search_class.getDeclaredClasses():
                 if "CategoryAdapterRecycler" not in str(
                     inner_class.getName()
@@ -656,22 +822,15 @@ class PassGuardPlugin(BasePlugin):
                         )
                         if unhook:
                             self._hidden_unhooks.append(unhook)
-                            hooked_hints += 1
                             self.logger.info(
                                 "Hooked ChatHints adapter getItemCount"
                             )
                         break
-            if not hooked_hints:
-                self.logger.info(
-                    "ChatHints adapter getItemCount not found"
-                )
         except Exception:
             self.logger.exception(
                 "Could not hook the ChatHints adapter"
             )
 
-        # ProfileSearchCell is the row used by search results. Badging the
-        # name here guarantees that the marker survives every list rebuild.
         try:
             class_loader = jclass("java.lang.Class")
             cell_class = class_loader.forName(
@@ -709,10 +868,8 @@ class PassGuardPlugin(BasePlugin):
                 "org.telegram.ui.ChatActivity"
             )
             for method in chat_class.getDeclaredMethods():
-                if (
-                    method.getName() == "onResume"
-                    and len(method.getParameterTypes()) == 0
-                ):
+                m_name = method.getName()
+                if m_name == "onResume" and len(method.getParameterTypes()) == 0:
                     try:
                         method.setAccessible(True)
                     except Exception:
@@ -723,9 +880,19 @@ class PassGuardPlugin(BasePlugin):
                     if unhook:
                         self._hidden_unhooks.append(unhook)
                         self.logger.info("Hooked ChatActivity.onResume")
-                    break
+                elif m_name == "onPause" and len(method.getParameterTypes()) == 0:
+                    try:
+                        method.setAccessible(True)
+                    except Exception:
+                        pass
+                    unhook = self.hook_method(
+                        method, ChatPauseHook(self), priority=10
+                    )
+                    if unhook:
+                        self._hidden_unhooks.append(unhook)
+                        self.logger.info("Hooked ChatActivity.onPause")
         except Exception:
-            self.logger.exception("Could not hook ChatActivity.onResume")
+            self.logger.exception("Could not hook ChatActivity lifecycle")
 
         try:
             class_loader = jclass("java.lang.Class")
@@ -802,7 +969,6 @@ class PassGuardPlugin(BasePlugin):
         except Exception:
             self.logger.exception("Could not hook LaunchActivity.onStop")
 
-        # Block navigation before a hidden chat or profile is shown.
         try:
             class_loader = jclass("java.lang.Class")
             base_fragment_class = class_loader.forName(
@@ -894,9 +1060,6 @@ class PassGuardPlugin(BasePlugin):
                 "Could not hook MessagesController.openByUserName"
             )
 
-        # Fallback: the main folder list is returned directly from
-        # MessagesController.getDialogs(int). Filtering it here guarantees
-        # the chat disappears even if the activity-level hook cannot run.
         try:
             class_loader = jclass("java.lang.Class")
             controller_class = class_loader.forName(
@@ -1063,12 +1226,6 @@ class PassGuardPlugin(BasePlugin):
         self._controller_dialogs_hooked = False
 
     def _sync_hidden_hooks(self):
-        """Keep only the hooks needed by the current hidden-chat state.
-
-        With no hidden chats only the two lightweight menu hooks are
-        installed, so list scrolling and search do not enter Python at
-        all.
-        """
         if PassGuardPlugin._shared_hidden_runtime:
             if getattr(self, "_hidden_hooks_installed", False):
                 return
@@ -1091,25 +1248,29 @@ class PassGuardPlugin(BasePlugin):
             self._remove_hidden_hooks()
 
     # ------------------------------------------------------------------
-    # Detection
+    # Detection & Passcode Handling
     # ------------------------------------------------------------------
+
+    def _get_alert_attempt_threshold(self):
+        idx = int(self.get_setting("alert_attempt_threshold", 0) or 0)
+        return {
+            0: 1,  # С 1-й попытки
+            1: 2,  # Со 2-й попытки
+            2: 3,  # С 3-й попытки
+        }.get(idx, 1)
 
     def on_passcode_checked(self, param):
         try:
             result = param.getResult()
-            if result is None or bool(result):
-                return  # correct passcode (or method failed safely)
+            if result is not None and bool(result):
+                self._failed_attempts_count = 0
+                return
 
-            # appLocked == true only on the lock screen. This filters out
-            # passcode confirmation in Settings (change / disable passcode).
             if not bool(
                 get_static_private_field(self._shared_config_class, "appLocked")
             ):
                 return
 
-            # A deliberately wrong "duress" password logs this device out
-            # of the current account without touching other sessions.
-            # This works independently of the tracking switch.
             try:
                 entered = str(param.args[0] or "")
             except Exception:
@@ -1121,20 +1282,42 @@ class PassGuardPlugin(BasePlugin):
                 and duress_password
             ):
                 if entered and entered == duress_password:
+                    self._append_audit_log(
+                        "Код экстренного выхода",
+                        "Выполнен выход из текущей сессии устройства",
+                    )
                     self._perform_emergency_logout()
                     return
 
-            # Dynamic app password: accept the phone's current time as an
-            # additional lock-screen passcode. Telegram checks the normal
-            # passcode first, so the old password keeps working.
             if self._dynamic_app_password_matches(entered):
+                self._failed_attempts_count = 0
                 param.setResult(True)
+                self._append_audit_log(
+                    "Динамический вход",
+                    "Разблокировка по времени телефона",
+                )
                 self.logger.info(
                     "Dynamic app password accepted on the lock screen"
                 )
                 return
 
+            self._failed_attempts_count += 1
+            attempt_num = self._failed_attempts_count
+            self._append_audit_log(
+                "Неверный пароль",
+                "Попытка #%d на экране блокировки" % attempt_num,
+            )
+
             if not self.get_setting("enabled", True):
+                return
+
+            threshold = self._get_alert_attempt_threshold()
+            if attempt_num < threshold:
+                self.logger.info(
+                    "Wrong passcode attempt %d/%d; waiting for threshold",
+                    attempt_num,
+                    threshold,
+                )
                 return
 
             now = time.time()
@@ -1142,18 +1325,18 @@ class PassGuardPlugin(BasePlugin):
                 return
             self._last_alert_ts = now
 
-            # Never block the UI thread with network / Telegram requests.
-            run_on_queue(self._send_alert, PLUGINS_QUEUE)
+            run_on_queue(
+                lambda: self._send_alert(attempt_num=attempt_num),
+                PLUGINS_QUEUE,
+            )
         except Exception:
             self.logger.exception("Failed to process wrong passcode")
 
     def _get_duress_password(self):
         value = str(self.get_setting("duress_password", "") or "")
-        # Legacy builds stored "-" as a visual placeholder.
         return "" if value in ("", "-") else value
 
     def _dynamic_app_password_matches(self, value):
-        """Check the phone's current HHMM as an extra app passcode."""
         if not bool(getattr(self, "_dynamic_app_password", False)):
             return False
         entered = str(value or "").strip()
@@ -1178,22 +1361,10 @@ class PassGuardPlugin(BasePlugin):
                 account,
             )
 
-            # Do not leave the last captured photo behind.
-            try:
-                photo_path = os.path.join(
-                    get_files_dir(), "passguard_last.jpg"
-                )
-                if os.path.exists(photo_path):
-                    os.remove(photo_path)
-            except Exception:
-                self.logger.exception(
-                    "Could not remove the last captured photo"
-                )
+            self._cleanup_captured_photo()
 
             def logout():
                 try:
-                    # performLogout(1) sends auth.logOut, i.e. terminates
-                    # only this session. Other devices stay logged in.
                     MessagesController.getInstance(account).performLogout(1)
                 except Exception:
                     self.logger.exception(
@@ -1205,7 +1376,7 @@ class PassGuardPlugin(BasePlugin):
             self.logger.exception("Failed to perform emergency logout")
 
     # ------------------------------------------------------------------
-    # Hidden chats
+    # Hidden chats & Notification suppression
     # ------------------------------------------------------------------
 
     def _load_hidden_ids(self):
@@ -1237,7 +1408,6 @@ class PassGuardPlugin(BasePlugin):
         )
 
     def _dynamic_hidden_codes(self, now=None):
-        """Return the current and previous minute as HHMM strings."""
         try:
             timestamp = time.time() if now is None else float(now)
             codes = set()
@@ -1252,7 +1422,6 @@ class PassGuardPlugin(BasePlugin):
             return set()
 
     def _hidden_query_matches(self, query):
-        """Check a search query against the active hidden-chat password."""
         query = str(query or "").strip()
         if not query:
             return False
@@ -1269,12 +1438,6 @@ class PassGuardPlugin(BasePlugin):
         return bool(code) and query == code
 
     def _publish_hidden_state(self):
-        """Share hidden-chat state with every plugin instance.
-
-        The dialog list hooks are called on every scroll frame. Reading
-        settings there caused periodic jank, so the settings screen and the
-        hide/unhide actions publish their state here instead.
-        """
         PassGuardPlugin._shared_hidden_enabled = bool(
             getattr(self, "_hidden_enabled", False)
         )
@@ -1288,6 +1451,12 @@ class PassGuardPlugin(BasePlugin):
         PassGuardPlugin._shared_hidden_ts = time.time()
         PassGuardPlugin._shared_hidden_exit_on_bg = bool(
             getattr(self, "_hidden_exit_on_bg", True)
+        )
+        PassGuardPlugin._shared_hidden_mute_notifications = bool(
+            getattr(self, "_hidden_mute_notifications", True)
+        )
+        PassGuardPlugin._shared_hidden_prevent_screenshots = bool(
+            getattr(self, "_hidden_prevent_screenshots", True)
         )
         PassGuardPlugin._shared_hidden_dynamic_password = bool(
             getattr(self, "_hidden_dynamic_password", False)
@@ -1303,6 +1472,12 @@ class PassGuardPlugin(BasePlugin):
             ).strip()
             self._hidden_exit_on_bg = bool(
                 self.get_setting("hidden_exit_on_background", True)
+            )
+            self._hidden_mute_notifications = bool(
+                self.get_setting("hidden_mute_notifications", True)
+            )
+            self._hidden_prevent_screenshots = bool(
+                self.get_setting("hidden_prevent_screenshots", True)
             )
             self._hidden_dynamic_password = bool(
                 self.get_setting("hidden_dynamic_password", False)
@@ -1323,22 +1498,105 @@ class PassGuardPlugin(BasePlugin):
         else:
             self._hidden_enabled = PassGuardPlugin._shared_hidden_enabled
             self._hidden_code = PassGuardPlugin._shared_hidden_code
-            shared_exit_on_bg = (
-                PassGuardPlugin._shared_hidden_exit_on_bg
-            )
+            shared_exit_on_bg = PassGuardPlugin._shared_hidden_exit_on_bg
             if shared_exit_on_bg is not None:
                 self._hidden_exit_on_bg = bool(shared_exit_on_bg)
-            shared_dynamic = (
-                PassGuardPlugin._shared_hidden_dynamic_password
-            )
+            shared_mute = PassGuardPlugin._shared_hidden_mute_notifications
+            if shared_mute is not None:
+                self._hidden_mute_notifications = bool(shared_mute)
+            shared_sec = PassGuardPlugin._shared_hidden_prevent_screenshots
+            if shared_sec is not None:
+                self._hidden_prevent_screenshots = bool(shared_sec)
+            shared_dynamic = PassGuardPlugin._shared_hidden_dynamic_password
             if shared_dynamic is not None:
                 self._hidden_dynamic_password = bool(shared_dynamic)
             self._hidden_ids = shared_ids
 
         return self._hidden_configured() and bool(self._hidden_ids)
 
+    def on_notification_dispatch(self, param, method_name):
+        """Suppress push notifications and sounds for hidden dialogs."""
+        try:
+            if not self._hidden_active():
+                return
+            if not bool(getattr(self, "_hidden_mute_notifications", True)):
+                return
+
+            hidden_ids = self._hidden_ids
+            if not hidden_ids:
+                return
+
+            if method_name == "processNewMessages":
+                if not param.args or param.args[0] is None:
+                    return
+                msg_list = param.args[0]
+                size = int(msg_list.size())
+                if size == 0:
+                    return
+
+                has_hidden = False
+                for idx in range(size):
+                    msg_obj = msg_list.get(idx)
+                    did = self._message_object_dialog_id(msg_obj)
+                    if did is not None and did in hidden_ids:
+                        has_hidden = True
+                        break
+
+                if not has_hidden:
+                    return
+
+                filtered = ArrayList()
+                for idx in range(size):
+                    msg_obj = msg_list.get(idx)
+                    did = self._message_object_dialog_id(msg_obj)
+                    if did is not None and did in hidden_ids:
+                        continue
+                    filtered.add(msg_obj)
+
+                if filtered.isEmpty():
+                    param.setResult(None)
+                else:
+                    param.args[0] = filtered
+                return
+
+            for arg in param.args:
+                if arg is None:
+                    continue
+                try:
+                    did = int(arg)
+                    if did in hidden_ids:
+                        param.setResult(None)
+                        return
+                except Exception:
+                    did = self._message_object_dialog_id(arg)
+                    if did is not None and did in hidden_ids:
+                        param.setResult(None)
+                        return
+        except Exception:
+            self.logger.exception(
+                "Error filtering notification in %s", method_name
+            )
+
+    def _message_object_dialog_id(self, msg_obj):
+        try:
+            if msg_obj is None:
+                return None
+            did = int(msg_obj.getDialogId())
+            if did:
+                return did
+        except Exception:
+            pass
+        try:
+            owner = getattr(msg_obj, "messageOwner", None)
+            if owner is not None:
+                peer = getattr(owner, "peer_id", None)
+                if peer is not None:
+                    return self._object_dialog_id(peer)
+        except Exception:
+            pass
+        return self._object_dialog_id(msg_obj)
+
     def _dialog_id_fast(self, obj):
-        """Fast path for the common TLRPC.Dialog items in chat lists."""
         try:
             if isinstance(obj, TLRPC.Dialog):
                 return int(obj.id)
@@ -1359,9 +1617,6 @@ class PassGuardPlugin(BasePlugin):
         except Exception:
             pass
 
-        # ChatHints and other suggestion lists wrap the real peer in a
-        # TL_topPeer/Peer object. Resolve those wrappers before falling
-        # back to class-name matching.
         try:
             peer = getattr(obj, "peer", None)
             if peer is not None:
@@ -1386,8 +1641,6 @@ class PassGuardPlugin(BasePlugin):
         except Exception:
             pass
 
-        # Fallback for builds where isinstance() on a TLRPC subclass is
-        # not reliable.
         try:
             name = str(obj.getClass().getSimpleName()).lower()
             if name.startswith("tl_user") or name == "user":
@@ -1407,7 +1660,6 @@ class PassGuardPlugin(BasePlugin):
         return None
 
     def _filter_search_hints(self):
-        """Remove hidden chats from the horizontal ChatHints suggestion row."""
         try:
             if not self._hidden_active():
                 return False
@@ -1421,10 +1673,6 @@ class PassGuardPlugin(BasePlugin):
                 if dialog_id is not None and dialog_id in hidden_ids:
                     hints.remove(index)
                     removed = True
-            if removed:
-                self.logger.info(
-                    "Removed hidden chats from search hints"
-                )
             return removed
         except Exception:
             self.logger.exception(
@@ -1433,7 +1681,6 @@ class PassGuardPlugin(BasePlugin):
             return False
 
     def on_search_hints_count(self):
-        """Prune the hints list before the ChatHints row reports its size."""
         try:
             if not PassGuardPlugin._shared_hidden_runtime:
                 return
@@ -1472,13 +1719,9 @@ class PassGuardPlugin(BasePlugin):
         return "Скрытый чат"
 
     def _drawable_id(self, name):
-        # Resource ids are stable even when Telegram's resource names are
-        # obfuscated in a particular build. Resolve each name once: this
-        # method is called for every bound hidden search row.
         cache = self._drawable_cache
         if name in cache:
             return cache[name]
-        # Resource ids are stable even when Telegram's resource names are
         for class_name in (
             "org.telegram.messenger.R$drawable",
             "com.exteragram.messenger.R$drawable",
@@ -1520,9 +1763,6 @@ class PassGuardPlugin(BasePlugin):
         return 0
 
     def _badged_name(self, name):
-        # The icon goes after the name, separated by one space. The real
-        # Telegram replacement span is used first: it is the same class
-        # Telegram itself uses for inline icons and survives ellipsizing.
         text = str(name)
         plain = text + " ⊘"
         try:
@@ -1536,9 +1776,6 @@ class PassGuardPlugin(BasePlugin):
                     res_id = self._drawable_id("design_ic_visibility_off")
                 self._badge_res_id = res_id or 0
             if not res_id:
-                if not self._badge_logged:
-                    self.logger.error("Hidden chat badge drawable not found")
-                    self._badge_logged = True
                 return plain
 
             try:
@@ -1546,7 +1783,7 @@ class PassGuardPlugin(BasePlugin):
                     Theme.getColor(Theme.key_windowBackgroundWhiteBlackText)
                 )
             except Exception:
-                tint = -7829368  # neutral gray fallback
+                tint = -7829368
             if (tint & 0xFF000000) == 0:
                 tint = -7829368
 
@@ -1572,17 +1809,9 @@ class PassGuardPlugin(BasePlugin):
                     end,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                 )
-                if not self._badge_logged:
-                    self.logger.info(
-                        "Hidden chat badge created with ColoredImageSpan, drawable id %s",
-                        res_id,
-                    )
-                    self._badge_logged = True
                 return spannable
             except Exception:
-                self.logger.exception(
-                    "ColoredImageSpan failed, falling back to ImageSpan"
-                )
+                pass
 
             drawable = resources.getDrawable(res_id)
             try:
@@ -1599,15 +1828,8 @@ class PassGuardPlugin(BasePlugin):
                 end,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
-            if not self._badge_logged:
-                self.logger.info(
-                    "Hidden chat badge created with ImageSpan, drawable id %s",
-                    res_id,
-                )
-                self._badge_logged = True
             return spannable
         except Exception:
-            self.logger.exception("Could not create hidden chat badge")
             return plain
 
     def _is_badged_name(self, name):
@@ -1648,9 +1870,6 @@ class PassGuardPlugin(BasePlugin):
                 return controller.getUser(dialog_id)
             return controller.getChat(-dialog_id)
         except Exception:
-            self.logger.exception(
-                "Could not resolve hidden dialog %s", dialog_id
-            )
             return None
 
     def _current_profile_dialog_id(self):
@@ -1731,12 +1950,6 @@ class PassGuardPlugin(BasePlugin):
             if item_id:
                 self._hidden_menu_item_id = item_id
                 self._hidden_menu_dialog_id = dialog_id
-                self.logger.info(
-                    "Added hidden chat menu item: %s for %s (type %s)",
-                    text,
-                    dialog_id,
-                    menu_type,
-                )
         except Exception:
             self.logger.exception("Could not refresh hidden chat menu")
 
@@ -1822,9 +2035,6 @@ class PassGuardPlugin(BasePlugin):
         except Exception:
             self.logger.exception("Could not refresh the dialog list")
 
-        # The first notification can be ignored while the dialog list is
-        # frozen (for example during an animation). Repeat it after the
-        # list becomes interactive again.
         try:
             Handler(Looper.getMainLooper()).postDelayed(
                 UiRunnable(
@@ -1842,7 +2052,6 @@ class PassGuardPlugin(BasePlugin):
             )
 
     def _schedule_hidden_menu_refresh(self, dialog_id=None):
-        """Rebuild the menu after the current click finishes."""
         try:
             Handler(Looper.getMainLooper()).postDelayed(
                 UiRunnable(lambda: self._refresh_hidden_menu(dialog_id)),
@@ -1875,14 +2084,15 @@ class PassGuardPlugin(BasePlugin):
             self._publish_hidden_state()
             self._sync_hidden_hooks()
             self._filter_search_hints()
-            # The chat is hidden now, so the current screen must lose its
-            # authorization immediately. The actual close is deferred: a
-            # fragment must never be finished from inside onResume().
+
+            self._cancel_idle_lock_timer()
+            self._set_window_secure_flag(False)
             self._clear_unlock_state()
             self._clear_search_authorization()
             self._clear_open_chat()
             self._mark_hide_exit(dialog_id)
             self._schedule_hidden_screen_close(dialog_id)
+            self._append_audit_log("Чат скрыт", "ID: %s" % dialog_id)
             BulletinHelper.show_success(
                 "Чат успешно скрыт", get_last_fragment()
             )
@@ -1892,8 +2102,6 @@ class PassGuardPlugin(BasePlugin):
             except Exception:
                 account = int(get_selected_account())
             self._reload_dialogs(account)
-
-            self.logger.info("Hidden chat dialog id %s", dialog_id)
         except Exception:
             self.logger.exception("Failed to hide chat")
 
@@ -1916,16 +2124,9 @@ class PassGuardPlugin(BasePlugin):
                 )
                 return
 
-            self._hidden_ids.discard(dialog_id)
-            self._save_hidden_ids()
-            self._publish_hidden_state()
-            self._sync_hidden_hooks()
+            self._unhide_dialog_by_id(dialog_id)
             self._schedule_hidden_menu_refresh(dialog_id)
-            if self._current_unlock()[0] == dialog_id:
-                self._clear_unlock_state()
-            self._clear_hide_exit()
-            if PassGuardPlugin._shared_open_chat_id == dialog_id:
-                self._clear_open_chat()
+            self._append_audit_log("Чат возвращён", "ID: %s" % dialog_id)
 
             BulletinHelper.show_success(
                 "Чат возвращён в общий список", get_last_fragment()
@@ -1935,12 +2136,24 @@ class PassGuardPlugin(BasePlugin):
             except Exception:
                 account = int(get_selected_account())
             self._reload_dialogs(account)
-            self.logger.info("Unhidden chat dialog id %s", dialog_id)
         except Exception:
             self.logger.exception("Failed to unhide chat")
 
+    def _unhide_dialog_by_id(self, dialog_id):
+        self._hidden_ids = self._load_hidden_ids()
+        self._hidden_ids.discard(int(dialog_id))
+        self._save_hidden_ids()
+        self._publish_hidden_state()
+        self._sync_hidden_hooks()
+        if self._current_unlock()[0] == dialog_id:
+            self._cancel_idle_lock_timer()
+            self._set_window_secure_flag(False)
+            self._clear_unlock_state()
+        self._clear_hide_exit()
+        if PassGuardPlugin._shared_open_chat_id == dialog_id:
+            self._clear_open_chat()
+
     def _current_unlock(self):
-        """Freshest unlock, shared between plugin instances."""
         shared_id = PassGuardPlugin._shared_unlock_id
         shared_ts = PassGuardPlugin._shared_unlock_ts
         if self._secret_unlock_id is not None and (
@@ -1995,21 +2208,15 @@ class PassGuardPlugin(BasePlugin):
         PassGuardPlugin._shared_hide_exit_ts = 0.0
 
     def _profile_allowed(self, profile_id):
-        """True only for the profile of the hidden chat that is open."""
         unlock_id, unlock_ts = self._current_unlock()
         if unlock_id is None or time.time() - unlock_ts >= 21600:
             return False
-        # A stored unlock alone is not enough: the hidden chat must really
-        # be open. Otherwise an old unlock turns every profile into a key.
         open_id = PassGuardPlugin._shared_open_chat_id
         open_ts = PassGuardPlugin._shared_open_chat_ts
         if open_id != unlock_id or time.time() - open_ts >= 21600:
             return False
         if profile_id == unlock_id:
             return True
-        # Secret-chat profiles carry the peer's user id instead of the
-        # encrypted dialog id. Allow such a profile only while its hidden
-        # chat is genuinely open; any other hidden profile stays blocked.
         hidden_ids = self._hidden_ids
         return profile_id is None or (
             hidden_ids is not None and profile_id not in hidden_ids
@@ -2040,9 +2247,6 @@ class PassGuardPlugin(BasePlugin):
             self._set_unlock(dialog_id)
             return
         self._set_unlock(dialog_id)
-        self.logger.info(
-            "Persisted hidden chat unlock for %s", dialog_id
-        )
 
     def _secret_unlocked(self, dialog_id):
         unlock_id, unlock_ts = self._current_unlock()
@@ -2052,7 +2256,6 @@ class PassGuardPlugin(BasePlugin):
         )
 
     def _secret_tap_active(self, dialog_id):
-        """True right after the hidden chat was tapped in the search list."""
         return (
             self._secret_tap_id == dialog_id
             and time.time() - self._secret_tap_ts < 5
@@ -2068,7 +2271,6 @@ class PassGuardPlugin(BasePlugin):
             return False
 
     def _opened_from_secret_search(self, dialog_id):
-        """True when this dialog was just opened from the password results."""
         search_ts = max(
             self._secret_search_ts,
             PassGuardPlugin._shared_search_ts,
@@ -2080,18 +2282,12 @@ class PassGuardPlugin(BasePlugin):
             return False
         visible = dialog_id in PassGuardPlugin._shared_search_ids
         if visible:
-            # The exact password result row is authorized even if top
-            # fragment detection briefly lags behind the transition.
             return True
         if not self._dialogs_on_top():
             return self._secret_tap_active(dialog_id)
-        # A recent password search authorizes the hidden screen. The
-        # window is short and cleared when the dialog list returns, so a
-        # chat hidden earlier cannot be opened without entering the code.
         return age < SECRET_SEARCH_GRACE_SECONDS
 
     def _secret_tap_from_list(self):
-        """A hidden search row was tapped while the dialog list is on top."""
         if (
             self._secret_tap_id is None
             or time.time() - self._secret_tap_ts >= 5
@@ -2103,8 +2299,22 @@ class PassGuardPlugin(BasePlugin):
         self._secret_tap_id = dialog_id
         self._secret_tap_ts = time.time()
 
+    def _clear_active_search_ui(self):
+        try:
+            top = get_last_fragment()
+            if top is None:
+                return
+            if "DialogsActivity" in str(top.getClass().getName()):
+                try:
+                    action_bar = top.getActionBar()
+                    if action_bar is not None and action_bar.isSearchFieldVisible():
+                        action_bar.closeSearchField()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def on_dialog_item_click(self, param):
-        """Unlock a hidden chat when its row is tapped in search results."""
         try:
             if not self._hidden_active():
                 return
@@ -2132,10 +2342,7 @@ class PassGuardPlugin(BasePlugin):
                 return
             self._set_unlock(dialog_id)
             self._remember_secret_tap(dialog_id)
-            self.logger.info(
-                "Hidden chat %s unlocked from the search list tap",
-                dialog_id,
-            )
+            self._clear_active_search_ui()
         except Exception:
             self.logger.exception(
                 "Failed to process a search list item click"
@@ -2153,16 +2360,10 @@ class PassGuardPlugin(BasePlugin):
                 PassGuardPlugin._shared_search_ts,
             )
             if not search_ts or time.time() - search_ts > 60:
-                self.logger.info(
-                    "Hidden chat %s opened without the secret search",
-                    dialog_id,
-                )
                 return
             self._set_unlock(dialog_id)
             self._remember_secret_tap(dialog_id)
-            self.logger.info(
-                "Hidden chat %s unlocked from the secret search", dialog_id
-            )
+            self._clear_active_search_ui()
         except Exception:
             self.logger.exception(
                 "Failed to process a search result tap"
@@ -2209,7 +2410,6 @@ class PassGuardPlugin(BasePlugin):
             self.logger.exception("Could not show the hidden chat error")
 
     def _schedule_hidden_screen_close(self, dialog_id, delay=350):
-        """Close a just-hidden screen after the current UI callback ends."""
         try:
             Handler(Looper.getMainLooper()).postDelayed(
                 UiRunnable(
@@ -2223,7 +2423,6 @@ class PassGuardPlugin(BasePlugin):
             )
 
     def _finish_hidden_fragment(self, fragment, dialog_id):
-        """Finish one hidden fragment, never from inside its onResume."""
         try:
             name = str(fragment.getClass().getName())
             key = (dialog_id, name)
@@ -2235,10 +2434,9 @@ class PassGuardPlugin(BasePlugin):
                 return False
             self._closing_fragment_key = key
             self._closing_fragment_ts = now
+            self._set_window_secure_flag(False)
+            self._cancel_idle_lock_timer()
             fragment.finishFragment()
-            self.logger.info(
-                "Closed hidden screen %s (%s)", dialog_id, name
-            )
             return True
         except Exception:
             self.logger.exception(
@@ -2247,7 +2445,6 @@ class PassGuardPlugin(BasePlugin):
             return False
 
     def _close_hidden_screen(self, dialog_id):
-        """Close the hidden screen on a fresh UI event, not inside onResume."""
         try:
             if dialog_id is None:
                 return
@@ -2280,13 +2477,12 @@ class PassGuardPlugin(BasePlugin):
             )
 
     def on_app_stop(self):
-        """Leave a hidden chat when the app goes to the background."""
         try:
             if not self._hidden_active():
                 return
             if not self._hidden_exit_on_bg:
                 return
-            unlock_id, unused_ts = self._current_unlock()
+            unlock_id, _unused_ts = self._current_unlock()
             open_id = PassGuardPlugin._shared_open_chat_id or unlock_id
             secret_profile = False
             try:
@@ -2296,10 +2492,8 @@ class PassGuardPlugin(BasePlugin):
             except Exception:
                 pass
 
-            if unlock_id is not None:
-                self.logger.info(
-                    "Leaving hidden chat %s on app background", unlock_id
-                )
+            self._cancel_idle_lock_timer()
+            self._set_window_secure_flag(False)
             self._clear_unlock_state()
             self._clear_search_authorization()
             self._clear_open_chat()
@@ -2326,7 +2520,6 @@ class PassGuardPlugin(BasePlugin):
             )
 
     def _close_hidden_background_layer(self, secret_profile=False):
-        """Close the visible hidden chat/profile after backgrounding."""
         try:
             top = get_last_fragment()
             if top is None:
@@ -2353,8 +2546,6 @@ class PassGuardPlugin(BasePlugin):
             )
 
     def _close_fragment(self, fragment):
-        # Kept for compatibility. Hiding the view left a blank screen when
-        # finishFragment() did not work, so only the fragment is finished.
         try:
             fragment.finishFragment()
         except Exception:
@@ -2366,10 +2557,6 @@ class PassGuardPlugin(BasePlugin):
             if fragment is None:
                 return
             class_name = str(fragment.getClass().getName())
-            # While a hidden chat is open, its profile must stay reachable.
-            # Secret-chat profiles carry the peer id instead of the
-            # encrypted dialog id, so allow them only through the open-chat
-            # check; another hidden profile must still be blocked.
             if "ProfileActivity" in class_name:
                 profile_id = self._fragment_dialog_id(fragment)
                 if self._profile_allowed(profile_id):
@@ -2382,9 +2569,6 @@ class PassGuardPlugin(BasePlugin):
 
             is_profile = "ProfileActivity" in class_name
             from_search = self._opened_from_secret_search(dialog_id)
-            # A hidden profile is allowed only while its hidden chat is
-            # actually open. Returning to the dialog list must block avatar
-            # and username opens immediately.
             if is_profile and not (
                 self._profile_allowed(dialog_id)
                 or self._secret_tap_active(dialog_id)
@@ -2393,10 +2577,6 @@ class PassGuardPlugin(BasePlugin):
             ):
                 self._show_blocked_toast(dialog_id, profile=True)
                 param.setResult(False)
-                self.logger.info(
-                    "Blocked hidden profile %s outside the open chat",
-                    dialog_id,
-                )
                 return
 
             if self._secret_unlocked(dialog_id):
@@ -2406,20 +2586,11 @@ class PassGuardPlugin(BasePlugin):
             if from_search:
                 self._set_unlock(dialog_id)
                 self._remember_secret_tap(dialog_id)
-                self.logger.info(
-                    "Hidden chat %s unlocked from the password search "
-                    "(fragment path)",
-                    dialog_id,
-                )
+                self._clear_active_search_ui()
                 return
 
             self._show_blocked_toast(dialog_id, profile=is_profile)
             param.setResult(False)
-            self.logger.info(
-                "Blocked hidden %s %s",
-                "profile" if is_profile else "chat",
-                dialog_id,
-            )
         except Exception:
             self.logger.exception("Failed to block a hidden chat screen")
 
@@ -2448,24 +2619,10 @@ class PassGuardPlugin(BasePlugin):
             ):
                 return
 
-            # In exteraGram 12.9.0 a search result for a user can open
-            # through openByUserName() instead of the search delegate.
-            # While the password is still the active search query and the
-            # dialog list is on top, treat this as the intended result tap.
-            search_ts = max(
-                self._secret_search_ts,
-                PassGuardPlugin._shared_search_ts,
-            )
-            visible_in_search = dialog_id in PassGuardPlugin._shared_search_ids
             if self._opened_from_secret_search(dialog_id):
                 self._set_unlock(dialog_id)
                 self._remember_secret_tap(dialog_id)
-                self.logger.info(
-                    "Hidden chat %s unlocked from the password search "
-                    "(username path, visible=%s)",
-                    dialog_id,
-                    visible_in_search,
-                )
+                self._clear_active_search_ui()
                 return
 
             fragment = param.args[1] if len(param.args) > 1 else None
@@ -2475,15 +2632,6 @@ class PassGuardPlugin(BasePlugin):
             else:
                 self._show_blocked_toast(dialog_id)
             param.setResult(None)
-            self.logger.info(
-                "Blocked hidden username %s (%s); search_age=%s; "
-                "dialogs_on_top=%s; visible=%s",
-                username,
-                dialog_id,
-                round(time.time() - search_ts, 1) if search_ts else None,
-                self._dialogs_on_top(),
-                visible_in_search,
-            )
         except Exception:
             self.logger.exception("Failed to block a hidden username")
 
@@ -2504,12 +2652,11 @@ class PassGuardPlugin(BasePlugin):
             )
             if not self._hidden_active():
                 return
-            # The profile arguments may carry a group dialog id instead of
-            # the hidden user id. While a hidden chat is unlocked, allow
-            # its profile regardless of the id mismatch.
             if self._hidden_unlock_active() or self._secret_tap_active(
                 dialog_id
             ):
+                if bool(getattr(self, "_hidden_prevent_screenshots", True)):
+                    self._set_window_secure_flag(True)
                 return
             if dialog_id is None:
                 return
@@ -2517,13 +2664,29 @@ class PassGuardPlugin(BasePlugin):
                 return
             if self._secret_unlocked(dialog_id):
                 self._persist_unlock(dialog_id)
+                if bool(getattr(self, "_hidden_prevent_screenshots", True)):
+                    self._set_window_secure_flag(True)
                 return
             self._clear_hidden_menu_item()
             self._show_blocked_toast(dialog_id, profile=True)
             self._schedule_hidden_screen_close(dialog_id)
-            self.logger.info("Blocked hidden profile %s", dialog_id)
         except Exception:
             self.logger.exception("Failed to block a hidden profile")
+
+    def on_chat_pause(self, param):
+        try:
+            activity = param.thisObject
+            if activity is None:
+                return
+            dialog_id = self._fragment_dialog_id(activity)
+            if (
+                dialog_id is not None
+                and self._hidden_active()
+                and dialog_id in self._hidden_ids
+            ):
+                self._set_window_secure_flag(False)
+        except Exception:
+            pass
 
     def on_chat_resume(self, param):
         try:
@@ -2531,8 +2694,6 @@ class PassGuardPlugin(BasePlugin):
             if activity is None:
                 return
 
-            # Never leave a stale "Вернуть" item from another chat in this
-            # menu, even if the current dialog id cannot be resolved.
             self._clear_hidden_menu_item()
 
             dialog_id = self._fragment_dialog_id(activity)
@@ -2540,28 +2701,28 @@ class PassGuardPlugin(BasePlugin):
                 return
 
             if not self._hidden_active():
-                # The feature is configured but nothing is hidden yet.
-                # Groups and channels can still be hidden from this menu.
+                self._set_window_secure_flag(False)
                 self._refresh_chat_menu_if_group(dialog_id)
                 return
 
             if dialog_id not in self._hidden_ids:
+                self._set_window_secure_flag(False)
                 self._refresh_chat_menu_if_group(dialog_id)
                 return
+
             if self._secret_unlocked(dialog_id):
                 self._persist_unlock(dialog_id)
                 self._remember_open_chat(dialog_id)
                 self._refresh_chat_menu_if_group(dialog_id)
+                if bool(getattr(self, "_hidden_prevent_screenshots", True)):
+                    self._set_window_secure_flag(True)
+                self._arm_idle_lock_timer(dialog_id)
                 return
-            # A screen closed right after "Hide" must not be reopened or
-            # kept alive by a stale search authorization.
+
             if self._hide_exit_active(dialog_id):
                 self._schedule_hidden_screen_close(dialog_id)
                 return
-            # The native search-result callback is not always delivered
-            # before ChatActivity opens. A password search from the last
-            # few seconds is enough for this exact hidden dialog; it is
-            # cleared as soon as the dialog list comes back.
+
             now = time.time()
             search_ts = max(
                 self._secret_search_ts,
@@ -2574,17 +2735,13 @@ class PassGuardPlugin(BasePlugin):
                 self._set_unlock(dialog_id, now)
                 self._remember_open_chat(dialog_id)
                 self._refresh_chat_menu_if_group(dialog_id)
-                self.logger.info(
-                    "Hidden chat %s unlocked by the password search result",
-                    dialog_id,
-                )
+                if bool(getattr(self, "_hidden_prevent_screenshots", True)):
+                    self._set_window_secure_flag(True)
+                self._arm_idle_lock_timer(dialog_id)
                 return
+
             self._show_blocked_toast(dialog_id)
             self._schedule_hidden_screen_close(dialog_id)
-            self.logger.info(
-                "Blocked hidden chat %s until the password is used",
-                dialog_id,
-            )
         except Exception:
             self.logger.exception("Failed to close a hidden chat")
 
@@ -2595,12 +2752,6 @@ class PassGuardPlugin(BasePlugin):
             if top is not None:
                 name = str(top.getClass().getName())
                 if "ChatActivity" in name or "ProfileActivity" in name:
-                    self.logger.info(
-                        "Kept hidden chat unlock while %s is open", name
-                    )
-                    # The list's onResume can fire while an opening
-                    # fragment is not on top yet. Retry briefly; if the
-                    # chat/profile is genuinely open, keep the unlock.
                     if attempt < 2:
                         Handler(Looper.getMainLooper()).postDelayed(
                             UiRunnable(
@@ -2613,20 +2764,14 @@ class PassGuardPlugin(BasePlugin):
                     return
                 if "DialogsActivity" not in name:
                     return
-            had_unlock = self._current_unlock()[0] is not None
+            self._cancel_idle_lock_timer()
+            self._set_window_secure_flag(False)
             self._clear_unlock_state()
             self._clear_search_authorization()
             self._clear_open_chat()
             self._clear_hide_exit()
             self._closing_fragment_key = None
             self._closing_fragment_ts = 0.0
-            self.logger.info(
-                "Hidden chat access locked again after returning to the list"
-            )
-            if had_unlock:
-                self.logger.info(
-                    "Cleared persisted hidden chat unlock on the list"
-                )
         except Exception:
             self.logger.exception(
                 "Failed to clear the hidden chat unlock"
@@ -2634,9 +2779,6 @@ class PassGuardPlugin(BasePlugin):
 
     def on_dialogs_resume(self, param):
         try:
-            # Even a brief return to the dialog list must cancel the
-            # password-search authorization. A tiny delay lets an opening
-            # ChatActivity/ProfileActivity become the top fragment first.
             Handler(Looper.getMainLooper()).postDelayed(
                 UiRunnable(self._clear_unlock_if_on_list), 300
             )
@@ -2754,9 +2896,6 @@ class PassGuardPlugin(BasePlugin):
 
     def on_dialogs_array(self, param, source="activity", kind=""):
         try:
-            # The main folder list is already filtered by the controller
-            # hook. Return before touching any plugin state so scrolling
-            # this list costs nothing.
             if source == "activity":
                 try:
                     dialogs_type = int(param.args[1])
@@ -2822,9 +2961,6 @@ class PassGuardPlugin(BasePlugin):
                 self._dialog_filter_cache = cache_map
             generation = getattr(self, "_dialog_filter_generation", 0)
             cached = cache_map.get(key)
-            # No time-based expiry here. While the user scrolls, the list
-            # content and the hidden set do not change, so this is a plain
-            # cache hit instead of a full rescan every 150 ms.
             if (
                 cached is not None
                 and cached[0] == self._hidden_ids
@@ -2835,9 +2971,6 @@ class PassGuardPlugin(BasePlugin):
                     param.setResult(cached[3])
                 return
 
-            # A cache miss means the list itself changed (new message,
-            # folder switch, hide/unhide). Only here is it safe to re-read
-            # settings; the scroll path never does.
             if time.time() - PassGuardPlugin._shared_hidden_ts >= 60.0:
                 self._refresh_hidden_state()
                 if not self._hidden_active():
@@ -2864,15 +2997,6 @@ class PassGuardPlugin(BasePlugin):
             )
 
             if removed:
-                last_removed = getattr(
-                    self, "_dialog_filter_last_removed", -1
-                )
-                if removed != last_removed:
-                    self._dialog_filter_last_removed = removed
-                    self.logger.info(
-                        "Filtered %s hidden chat(s) from the dialog list",
-                        removed,
-                    )
                 param.setResult(filtered)
         except Exception:
             self.logger.exception("Failed to filter hidden chats")
@@ -2884,15 +3008,10 @@ class PassGuardPlugin(BasePlugin):
             adapter = param.thisObject
             if adapter is None:
                 return
-            # updateSearchResults() fires for every keystroke. One queued
-            # patch is enough: it always reads the latest adapter state.
             self._pending_search_adapter = adapter
             if self._search_patch_pending:
                 return
             self._search_patch_pending = True
-            # Handler.post always queues, even when the caller is already
-            # on the UI thread. This must run after updateSearchResults()
-            # has assigned its fresh result lists.
             handler = self._ui_handler
 
             def run_patch():
@@ -2907,7 +3026,6 @@ class PassGuardPlugin(BasePlugin):
             self.logger.exception("Failed to schedule hidden search patch")
 
     def on_search_query_changed(self, param):
-        """Drop stale hidden results the moment the query leaves the code."""
         try:
             if not self._hidden_active():
                 return
@@ -2922,7 +3040,6 @@ class PassGuardPlugin(BasePlugin):
             if self._hidden_query_matches(query):
                 self._secret_search_ts = time.time()
                 PassGuardPlugin._shared_search_ts = self._secret_search_ts
-                # The exact visible ids are filled by the adapter patch.
                 PassGuardPlugin._shared_search_ids = set()
                 return
 
@@ -3015,42 +3132,134 @@ class PassGuardPlugin(BasePlugin):
             self.logger.exception("Failed to patch hidden search results")
 
     # ------------------------------------------------------------------
-    # Delivery
+    # Device Telemetry & Alert Delivery
     # ------------------------------------------------------------------
 
-    def _send_alert(self):
+    def _collect_device_context(self):
+        details = []
         try:
-            account = get_selected_account()
-            text = (
-                "Был неверно введён пароль от Telegram в "
-                + datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            model = str(getattr(Build, "MODEL", "") or "").strip()
+            manufacturer = str(getattr(Build, "MANUFACTURER", "") or "").strip()
+            if model:
+                if manufacturer and not model.lower().startswith(manufacturer.lower()):
+                    details.append("Устройство: %s %s" % (manufacturer, model))
+                else:
+                    details.append("Устройство: %s" % model)
+        except Exception:
+            pass
+
+        try:
+            context = ApplicationLoader.applicationContext
+            if context is not None:
+                try:
+                    intent = context.registerReceiver(
+                        None, IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+                    )
+                    if intent is not None:
+                        level = int(intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1))
+                        scale = int(intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1))
+                        status = int(intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1))
+                        if level >= 0 and scale > 0:
+                            pct = int((level * 100) / scale)
+                            charging = status in (
+                                BatteryManager.BATTERY_STATUS_CHARGING,
+                                BatteryManager.BATTERY_STATUS_FULL,
+                            )
+                            details.append(
+                                "Заряд: %d%%%s"
+                                % (pct, " (заряжается)" if charging else "")
+                            )
+                except Exception:
+                    pass
+
+                try:
+                    cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
+                    if cm is not None:
+                        net_label = "нет сети"
+                        active_net = cm.getActiveNetwork()
+                        if active_net is not None:
+                            caps = cm.getNetworkCapabilities(active_net)
+                            if caps is not None:
+                                if caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI):
+                                    net_label = "Wi-Fi"
+                                elif caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR):
+                                    net_label = "Мобильная сеть"
+                                elif caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN):
+                                    net_label = "VPN"
+                                else:
+                                    net_label = "Онлайн"
+                        details.append("Сеть: %s" % net_label)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        return "\n".join(details)
+
+    def _build_alert_text(self, attempt_num=1, is_test=False):
+        timestamp = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        if is_test:
+            header = "Тестовое уведомление Security Manager (%s)" % timestamp
+        else:
+            header = (
+                "Был неверно введён пароль от Telegram в %s (попытка #%d)"
+                % (timestamp, max(1, int(attempt_num)))
             )
 
-            photo_path = None
-            if self.get_setting("send_photo", True):
+        if bool(self.get_setting("include_device_context", True)):
+            ctx = self._collect_device_context()
+            if ctx:
+                return "%s\n\n%s" % (header, ctx)
+        return header
+
+    def _cleanup_captured_photo(self, photo_path=None):
+        try:
+            target = photo_path or os.path.join(
+                get_files_dir(), "passguard_last.jpg"
+            )
+            if target and os.path.exists(target):
+                os.remove(target)
+        except Exception:
+            self.logger.exception("Could not remove temporary camera photo")
+
+    def _send_alert(self, attempt_num=1, is_test=False, on_complete=None):
+        photo_path = None
+        try:
+            account = get_selected_account()
+            text = self._build_alert_text(
+                attempt_num=attempt_num, is_test=is_test
+            )
+
+            if not is_test and self.get_setting("send_photo", True):
                 photo_path = self._capture_front_photo()
 
             destination = int(self.get_setting("destination", 0))
-            self.logger.info(
-                "Wrong passcode alert: account=%s, destination=%s, photo=%s",
-                account,
-                destination,
-                photo_path,
-            )
             if destination == 0:
                 self._send_to_saved_messages(account, text, photo_path)
             elif destination == 1:
                 self._send_to_username(account, text, photo_path)
             else:
                 self._send_to_bot(account, text, photo_path)
+
+            if callable(on_complete):
+                on_complete(True)
         except Exception:
             self.logger.exception("Failed to send passcode alert")
+            if callable(on_complete):
+                on_complete(False)
+        finally:
+            if photo_path and bool(self.get_setting("auto_delete_photo", True)):
+                try:
+                    Handler(Looper.getMainLooper()).postDelayed(
+                        UiRunnable(
+                            lambda p=photo_path: self._cleanup_captured_photo(p)
+                        ),
+                        15000,
+                    )
+                except Exception:
+                    self._cleanup_captured_photo(photo_path)
 
     def _send_to_peer(self, account, peer, text, photo_path, label):
-        """Send the photo and the text to exactly the same peer.
-
-        Returns True when Telegram accepted at least one send call.
-        """
         if photo_path:
             try:
                 send_photo(
@@ -3060,13 +3269,8 @@ class PassGuardPlugin(BasePlugin):
                     account=account,
                     notify=False,
                 )
-                self.logger.info("Passcode photo sent to %s", label)
                 return True
             except Exception:
-                self.logger.exception(
-                    "Failed to send photo to %s; trying as a document",
-                    label,
-                )
                 try:
                     send_document(
                         peer,
@@ -3075,60 +3279,42 @@ class PassGuardPlugin(BasePlugin):
                         account=account,
                         notify=False,
                     )
-                    self.logger.info(
-                        "Passcode photo sent to %s as document", label
-                    )
                     return True
                 except Exception:
-                    self.logger.exception(
-                        "Failed to send document to %s; falling back to text",
-                        label,
-                    )
+                    pass
 
         try:
             send_message(
                 {"peer": peer, "message": text, "notify": False},
                 account=account,
             )
-            self.logger.info("Passcode alert sent to %s", label)
             return True
         except Exception:
-            self.logger.exception(
-                "Failed to send alert to %s; trying send_text", label
-            )
+            pass
 
         try:
             send_text(peer, text, account=account, notify=False)
-            self.logger.info("Passcode alert sent to %s via send_text", label)
             return True
         except Exception:
-            self.logger.exception("Failed to send alert to %s", label)
             return False
 
     def _send_to_saved_messages(self, account, text, photo_path):
         user = get_user_config(account).getCurrentUser()
         if user is None:
-            self.logger.error("Current user is not available")
             return False
         return self._send_to_peer(
             account, user.id, text, photo_path, "Saved Messages"
         )
 
     def _fallback_to_saved_messages(self, account, text, reason):
-        """Never lose the alert: report a delivery failure to Saved Messages."""
         try:
-            self.logger.warning(
-                "Falling back to Saved Messages: %s", reason
-            )
             note = (
                 "⚠️ Не удалось отправить уведомление выбранным способом.\n"
                 "Причина: %s\n\n%s" % (reason, text)
             )
             self._send_to_saved_messages(account, note, None)
         except Exception:
-            self.logger.exception(
-                "Could not send the fallback alert to Saved Messages"
-            )
+            pass
 
     def _normalize_username(self, value):
         username = str(value or "").strip()
@@ -3149,11 +3335,6 @@ class PassGuardPlugin(BasePlugin):
         return username.strip().lstrip("@")
 
     def _resolved_peer_id(self, response):
-        """Convert contacts.resolvedPeer into a dialog id.
-
-        response.peer is authoritative; the users/chats lists are only a
-        fallback for unusual responses.
-        """
         peer = getattr(response, "peer", None)
         if peer is not None:
             for attribute, sign in (
@@ -3176,7 +3357,7 @@ class PassGuardPlugin(BasePlugin):
             if chats is not None and chats.size() > 0:
                 return -int(chats.get(0).id)
         except Exception:
-            self.logger.exception("Could not read the resolved peer")
+            pass
         return None
 
     def _send_to_username(self, account, text, photo_path):
@@ -3184,7 +3365,6 @@ class PassGuardPlugin(BasePlugin):
             self.get_setting("target_username", "")
         )
         if not username:
-            self.logger.error("Target username is empty")
             self._fallback_to_saved_messages(
                 account, text, "не задан юзернейм получателя"
             )
@@ -3200,15 +3380,9 @@ class PassGuardPlugin(BasePlugin):
                         username,
                         getattr(error, "text", None) or str(error),
                     )
-                    self.logger.error(
-                        "Could not resolve @%s: %s", username, reason
-                    )
                     self._fallback_to_saved_messages(account, text, reason)
                     return
                 if response is None:
-                    self.logger.error(
-                        "Empty response while resolving @%s", username
-                    )
                     self._fallback_to_saved_messages(
                         account,
                         text,
@@ -3216,10 +3390,6 @@ class PassGuardPlugin(BasePlugin):
                     )
                     return
 
-                # A raw resolve request does not populate the controller
-                # cache. send_message() calls getInputPeer(), which needs
-                # access_hash from these objects, otherwise Telegram
-                # rejects the peer and nothing is delivered.
                 try:
                     controller = MessagesController.getInstance(account)
                     if response.users is not None:
@@ -3227,21 +3397,15 @@ class PassGuardPlugin(BasePlugin):
                     if response.chats is not None:
                         controller.putChats(response.chats, False)
                 except Exception:
-                    self.logger.exception(
-                        "Could not cache the resolved peer @%s", username
-                    )
+                    pass
 
                 peer = self._resolved_peer_id(response)
                 if peer is None:
-                    self.logger.error("@%s was not found", username)
                     self._fallback_to_saved_messages(
                         account, text, "@%s не найден" % username
                     )
                     return
 
-                self.logger.info(
-                    "Resolved @%s to dialog %s", username, peer
-                )
                 if not self._send_to_peer(
                     account, peer, text, photo_path, "@" + username
                 ):
@@ -3251,9 +3415,6 @@ class PassGuardPlugin(BasePlugin):
                         "не удалось отправить сообщение @%s" % username,
                     )
             except Exception:
-                self.logger.exception(
-                    "Failed to send alert to @%s", username
-                )
                 self._fallback_to_saved_messages(
                     account, text, "ошибка при отправке @%s" % username
                 )
@@ -3336,17 +3497,9 @@ class PassGuardPlugin(BasePlugin):
                     },
                 )
             if response.status_code == 200:
-                self.logger.info("Passcode photo sent via bot")
                 return True
-            self.logger.error(
-                "Bot sendPhoto failed: %s",
-                self._bot_response_error(response),
-            )
-        except Exception as error:
-            self.logger.error(
-                "Bot sendPhoto failed: %s",
-                self._sanitize_bot_error(error, token),
-            )
+        except Exception:
+            pass
         return False
 
     def _send_bot_text(self, token, chat_id, text):
@@ -3366,11 +3519,6 @@ class PassGuardPlugin(BasePlugin):
                 break
             except Exception as exc:
                 error = self._sanitize_bot_error(exc, token)
-                self.logger.error(
-                    "Bot sendMessage attempt %d failed: %s",
-                    attempt + 1,
-                    error,
-                )
                 if attempt == 0:
                     time.sleep(1.0)
 
@@ -3379,7 +3527,6 @@ class PassGuardPlugin(BasePlugin):
         if response.status_code == 200:
             return True, None
         error = self._bot_response_error(response)
-        self.logger.error("Bot sendMessage failed: %s", error)
         return False, error
 
     def _bot_get_json(self, token, method, data=None):
@@ -3408,12 +3555,10 @@ class PassGuardPlugin(BasePlugin):
         return str(username) if username else None
 
     def _discover_bot_chat_id(self, token, configured_chat_id):
-        """Find the numeric chat id after Bot API says chat not found."""
         username = ""
         if configured_chat_id.startswith("@"):
             username = configured_chat_id[1:]
 
-        # Public channels and groups can often be resolved directly.
         if configured_chat_id.startswith("@"):
             result, error = self._bot_get_json(
                 token, "getChat", {"chat_id": configured_chat_id}
@@ -3505,21 +3650,16 @@ class PassGuardPlugin(BasePlugin):
             self.get_setting("bot_chat_id", "")
         )
         if not token or not chat_id:
-            self.logger.error("Bot token or recipient is empty")
             self._fallback_to_saved_messages(
                 account, text, "не задан токен бота или получатель"
             )
             return
         if ":" not in token:
-            self.logger.error("Bot token has no ':' separator")
             self._fallback_to_saved_messages(
                 account, text, "токен бота выглядит неверно (нет «:»)"
             )
             return
 
-        # Text first: it is the critical part of the alert and does not
-        # depend on uploading a photo. The photo is sent as a second
-        # message when it is available.
         sent, text_error = self._send_bot_text(token, chat_id, text)
 
         if (
@@ -3532,11 +3672,6 @@ class PassGuardPlugin(BasePlugin):
             )
             if discovered is not None:
                 discovered = str(discovered)
-                self.logger.info(
-                    "Bot chat_id %s was not found; using %s from getUpdates",
-                    chat_id,
-                    discovered,
-                )
                 chat_id = discovered
                 sent, text_error = self._send_bot_text(
                     token, chat_id, text
@@ -3548,31 +3683,20 @@ class PassGuardPlugin(BasePlugin):
                             chat_id,
                             reload_settings=False,
                         )
-                        self.logger.info(
-                            "Saved discovered bot chat_id %s", chat_id
-                        )
                     except Exception:
-                        self.logger.exception(
-                            "Could not save the discovered bot chat_id"
-                        )
+                        pass
             else:
-                self.logger.error(
-                    "Could not discover bot chat_id: %s", discovery_error
-                )
                 text_error = text_error + ". " + self._bot_chat_hint(
                     token, discovery_error
                 )
 
         if sent:
-            self.logger.info("Passcode alert sent via bot")
             if photo_path:
                 self._send_bot_photo(
                     token, chat_id, photo_path, "Фото с камеры"
                 )
             return
 
-        # The text request failed; a photo with the alert as a caption is
-        # the last chance to deliver it through Bot API.
         if photo_path and self._send_bot_photo(
             token, chat_id, photo_path, text
         ):
@@ -3588,29 +3712,17 @@ class PassGuardPlugin(BasePlugin):
     # Camera
     # ------------------------------------------------------------------
 
-
     def _save_captured_photo(self, data):
         path = os.path.join(get_files_dir(), "passguard_last.jpg")
         with open(path, "wb") as photo_file:
             photo_file.write(data)
-        self.logger.info(
-            "Camera photo saved to %s (%d bytes)", path, len(data)
-        )
         return path
 
     def _start_front_capture(self, holder, event):
-        """Open a camera and start a capture on the HandlerThread.
-
-        Front camera is preferred, back camera is used as a fallback on
-        devices without a working front camera. This method must return
-        quickly: the same Looper that receives Camera.PictureCallback also
-        runs this method, so waiting here would deadlock.
-        """
         camera = None
         try:
             context = ApplicationLoader.applicationContext
             if context is None:
-                self.logger.error("Application context is not available")
                 holder["error"] = True
                 event.set()
                 return
@@ -3618,15 +3730,10 @@ class PassGuardPlugin(BasePlugin):
             if context.checkCallingOrSelfPermission(
                 "android.permission.CAMERA"
             ) != 0:
-                self.logger.error(
-                    "CAMERA permission is not granted; sending text only"
-                )
                 holder["error"] = True
                 event.set()
                 return
 
-            # Prefer the front camera, then any other camera, then the
-            # default Camera.open().
             candidates = []
             try:
                 camera_count = Camera.getNumberOfCameras()
@@ -3643,9 +3750,7 @@ class PassGuardPlugin(BasePlugin):
                     else:
                         candidates.append((index, orientation))
                 except Exception:
-                    self.logger.exception(
-                        "Could not inspect camera %s", index
-                    )
+                    pass
 
             if not candidates:
                 candidates = [(-1, 270)]
@@ -3658,9 +3763,6 @@ class PassGuardPlugin(BasePlugin):
                         Camera.open(index) if index >= 0 else Camera.open()
                     )
                 except Exception:
-                    self.logger.exception(
-                        "Could not open camera %s", index
-                    )
                     camera = None
                     continue
 
@@ -3682,31 +3784,19 @@ class PassGuardPlugin(BasePlugin):
                         pass
                     camera.setParameters(parameters)
                 except Exception:
-                    self.logger.exception(
-                        "Could not set parameters for camera %s", index
-                    )
+                    pass
 
-                # Best effort: Japanese models may still force the sound.
                 try:
-                    if not bool(camera.enableShutterSound(False)):
-                        self.logger.warning(
-                            "Camera %s enforces the shutter sound", index
-                        )
+                    camera.enableShutterSound(False)
                 except Exception:
                     pass
 
-                # Some devices require a preview before takePicture();
-                # others work without it. Try preview first and still
-                # attempt the capture if preview setup fails.
                 try:
                     texture = SurfaceTexture(0)
                     holder["texture"] = texture
                     camera.setPreviewTexture(texture)
                     camera.startPreview()
                 except Exception:
-                    self.logger.exception(
-                        "Preview setup failed for camera %s", index
-                    )
                     try:
                         camera.stopPreview()
                     except Exception:
@@ -3718,9 +3808,6 @@ class PassGuardPlugin(BasePlugin):
                     )
                     return
                 except Exception:
-                    self.logger.exception(
-                        "takePicture failed for camera %s", index
-                    )
                     try:
                         camera.release()
                     except Exception:
@@ -3731,7 +3818,6 @@ class PassGuardPlugin(BasePlugin):
             holder["error"] = True
             event.set()
         except Exception:
-            self.logger.exception("Failed to start camera capture")
             holder["error"] = True
             if camera is not None:
                 try:
@@ -3758,7 +3844,6 @@ class PassGuardPlugin(BasePlugin):
                 )
             )
             if not event.wait(20):
-                self.logger.error("Camera capture timed out")
                 return None
 
             if holder.get("error"):
@@ -3766,12 +3851,10 @@ class PassGuardPlugin(BasePlugin):
 
             data = holder.get("data")
             if not data:
-                self.logger.error("Camera returned no JPEG data")
                 return None
 
             return self._save_captured_photo(data)
         except Exception:
-            self.logger.exception("Failed to capture camera photo")
             return None
         finally:
             camera = holder.get("camera")
@@ -3793,7 +3876,278 @@ class PassGuardPlugin(BasePlugin):
                     pass
 
     # ------------------------------------------------------------------
-    # Settings
+    # Plugin Settings Lock & Backup
+    # ------------------------------------------------------------------
+
+    def _is_settings_lock_active(self):
+        return bool(self.get_setting("settings_lock_enabled", False)) and bool(
+            str(self.get_setting("settings_lock_code", "") or "").strip()
+        )
+
+    def _is_settings_unlocked(self):
+        if not self._is_settings_lock_active():
+            return True
+        return (time.time() - PassGuardPlugin._shared_settings_unlocked_ts) < 180
+
+    def _dialog_activity(self):
+        fragment = get_last_fragment()
+        return fragment.getParentActivity() if fragment is not None else None
+
+    def _make_edit_text_field(self, activity, hint, is_password=True):
+        resources = activity.getResources()
+        density = resources.getDisplayMetrics().density
+        try:
+            text_color = int(
+                Theme.getColor(Theme.key_windowBackgroundWhiteBlackText)
+            )
+        except Exception:
+            text_color = -7829368
+        try:
+            hint_color = int(
+                Theme.getColor(Theme.key_windowBackgroundWhiteGrayText)
+            )
+        except Exception:
+            hint_color = -7829368
+
+        layout = LinearLayout(activity)
+        layout.setOrientation(LinearLayout.VERTICAL)
+        pad = int(24 * density)
+        layout.setPadding(pad, int(8 * density), pad, 0)
+
+        field = EditText(activity)
+        field.setHint(hint)
+        if is_password:
+            field.setSingleLine(True)
+            field.setInputType(
+                InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD
+            )
+            field.setTransformationMethod(
+                PasswordTransformationMethod.getInstance()
+            )
+        field.setTextColor(text_color)
+        field.setHintTextColor(hint_color)
+        layout.addView(field, LinearLayout.LayoutParams(-1, -2))
+        return layout, field
+
+    def _prompt_unlock_settings(self, *args):
+        try:
+            activity = self._dialog_activity()
+            if activity is None:
+                return
+
+            layout, field = self._make_edit_text_field(
+                activity, "Мастер-пароль плагина"
+            )
+
+            def verify(builder, which):
+                entered = str(field.getText().toString() or "").strip()
+                expected = str(
+                    self.get_setting("settings_lock_code", "") or ""
+                ).strip()
+                if entered and entered == expected:
+                    PassGuardPlugin._shared_settings_unlocked_ts = time.time()
+                    builder.dismiss()
+                    BulletinHelper.show_success(
+                        "Доступ к настройкам открыт", get_last_fragment()
+                    )
+                    self.set_setting(
+                        "settings_lock_enabled",
+                        True,
+                        reload_settings=True,
+                    )
+                else:
+                    self._append_audit_log(
+                        "Попытка входа в плагин",
+                        "Неверный мастер-пароль настроек",
+                    )
+                    BulletinHelper.show_error(
+                        "Неверный мастер-пароль", get_last_fragment()
+                    )
+
+            AlertDialogBuilder(activity).set_title(
+                "Доступ ограничен"
+            ).set_message(
+                "Введите мастер-пароль плагина для просмотра и изменения настроек."
+            ).set_view(layout).set_positive_button(
+                "Разблокировать", verify
+            ).set_negative_button(
+                "Отмена", None
+            ).show()
+        except Exception:
+            self.logger.exception("Failed to prompt settings unlock")
+
+    def _on_settings_lock_toggle(self, value):
+        enabled = bool(value)
+        if not enabled:
+            self.set_setting(
+                "settings_lock_enabled", False, reload_settings=True
+            )
+            return
+
+        existing = str(self.get_setting("settings_lock_code", "") or "").strip()
+        if existing:
+            PassGuardPlugin._shared_settings_unlocked_ts = time.time()
+            self.set_setting(
+                "settings_lock_enabled", True, reload_settings=True
+            )
+            return
+
+        self._on_set_settings_lock_code_click(enable_after=True)
+
+    def _on_set_settings_lock_code_click(self, *args, enable_after=False):
+        try:
+            activity = self._dialog_activity()
+            if activity is None:
+                return
+
+            layout, field = self._make_edit_text_field(
+                activity, "Новый мастер-пароль"
+            )
+
+            def save_code(builder, which):
+                code = str(field.getText().toString() or "").strip()
+                if not code:
+                    BulletinHelper.show_error(
+                        "Пароль не может быть пустым", get_last_fragment()
+                    )
+                    if enable_after:
+                        self.set_setting(
+                            "settings_lock_enabled", False, reload_settings=True
+                        )
+                    return
+                self.set_setting("settings_lock_code", code)
+                PassGuardPlugin._shared_settings_unlocked_ts = time.time()
+                self.set_setting(
+                    "settings_lock_enabled", True, reload_settings=True
+                )
+                builder.dismiss()
+                BulletinHelper.show_success(
+                    "Мастер-пароль сохранён", get_last_fragment()
+                )
+
+            def cancel_code(builder, which):
+                builder.dismiss()
+                if enable_after:
+                    self.set_setting(
+                        "settings_lock_enabled", False, reload_settings=True
+                    )
+
+            AlertDialogBuilder(activity).set_title(
+                "Мастер-пароль плагина"
+            ).set_message(
+                "Этот пароль защитит настройки Security Manager от посторонних."
+            ).set_view(layout).set_positive_button(
+                "Сохранить", save_code
+            ).set_negative_button(
+                "Отмена", cancel_code
+            ).show()
+        except Exception:
+            self.logger.exception("Failed to show settings lock dialog")
+
+    def _export_backup_to_clipboard(self, *args):
+        try:
+            keys = (
+                "enabled",
+                "destination",
+                "send_photo",
+                "auto_delete_photo",
+                "include_device_context",
+                "alert_attempt_threshold",
+                "target_username",
+                "bot_token",
+                "bot_chat_id",
+                "duress_enabled",
+                "duress_password",
+                "dynamic_app_password",
+                "hidden_enabled",
+                "hidden_code",
+                "hidden_dynamic_password",
+                "hidden_exit_on_background",
+                "hidden_mute_notifications",
+                "hidden_prevent_screenshots",
+                "hidden_idle_timeout",
+                "hidden_dialogs",
+                "audit_log_enabled",
+            )
+            payload = {"_plugin": __id__, "_version": __version__}
+            for k in keys:
+                val = self.get_setting(k, None)
+                if val is not None:
+                    payload[k] = val
+
+            serialized = json.dumps(payload, ensure_ascii=False)
+            context = ApplicationLoader.applicationContext
+            cb = context.getSystemService(Context.CLIPBOARD_SERVICE)
+            if cb is not None:
+                cb.setPrimaryClip(
+                    ClipData.newPlainText("SecurityManagerBackup", serialized)
+                )
+                BulletinHelper.show_success(
+                    "Резервная копия скопирована в буфер обмена",
+                    get_last_fragment(),
+                )
+        except Exception:
+            self.logger.exception("Export failed")
+            BulletinHelper.show_error(
+                "Ошибка экспорта настроек", get_last_fragment()
+            )
+
+    def _import_backup_from_dialog(self, *args):
+        try:
+            activity = self._dialog_activity()
+            if activity is None:
+                return
+
+            layout, field = self._make_edit_text_field(
+                activity, "Вставьте JSON резервной копии", is_password=False
+            )
+
+            def apply_import(builder, which):
+                raw = str(field.getText().toString() or "").strip()
+                try:
+                    data = json.loads(raw)
+                    if not isinstance(data, dict) or data.get("_plugin") != __id__:
+                        raise ValueError("Неверный формат")
+                    for k, v in data.items():
+                        if k.startswith("_"):
+                            continue
+                        self.set_setting(k, v, reload_settings=False)
+                    self._refresh_hidden_state()
+                    self._dynamic_app_password = bool(
+                        self.get_setting("dynamic_app_password", False)
+                    )
+                    self._sync_hidden_hooks()
+                    self._reload_dialogs()
+                    builder.dismiss()
+                    BulletinHelper.show_success(
+                        "Настройки восстановлены", get_last_fragment()
+                    )
+                    self.set_setting(
+                        "enabled",
+                        bool(self.get_setting("enabled", True)),
+                        reload_settings=True,
+                    )
+                except Exception:
+                    BulletinHelper.show_error(
+                        "Некорректный JSON резервной копии",
+                        get_last_fragment(),
+                    )
+
+            AlertDialogBuilder(activity).set_title(
+                "Импорт резервной копии"
+            ).set_message(
+                "Вставьте ранее скопированную строку конфигурации:"
+            ).set_view(layout).set_positive_button(
+                "Восстановить", apply_import
+            ).set_negative_button(
+                "Отмена", None
+            ).show()
+        except Exception:
+            self.logger.exception("Import dialog failed")
+
+    # ------------------------------------------------------------------
+    # Settings & Menu Handlers
     # ------------------------------------------------------------------
 
     def _on_enabled_change(self, value):
@@ -3801,6 +4155,49 @@ class PassGuardPlugin(BasePlugin):
 
     def _on_destination_change(self, value):
         self.set_setting("destination", int(value), reload_settings=True)
+
+    def _on_alert_threshold_change(self, value):
+        self.set_setting(
+            "alert_attempt_threshold", int(value), reload_settings=True
+        )
+
+    def _on_include_context_change(self, value):
+        self.set_setting(
+            "include_device_context", bool(value), reload_settings=True
+        )
+
+    def _on_auto_delete_photo_change(self, value):
+        self.set_setting(
+            "auto_delete_photo", bool(value), reload_settings=True
+        )
+
+    def _on_audit_log_enabled_change(self, value):
+        self.set_setting(
+            "audit_log_enabled", bool(value), reload_settings=True
+        )
+
+    def _on_test_alert_click(self, *args):
+        fragment = get_last_fragment()
+        BulletinHelper.show_info("Отправка тестового уведомления...", fragment)
+
+        def done(ok):
+            def show_result():
+                frag = get_last_fragment()
+                if ok:
+                    BulletinHelper.show_success(
+                        "Тестовое уведомление отправлено", frag
+                    )
+                else:
+                    BulletinHelper.show_error(
+                        "Ошибка при отправке теста", frag
+                    )
+
+            run_on_ui_thread(show_result)
+
+        run_on_queue(
+            lambda: self._send_alert(attempt_num=1, is_test=True, on_complete=done),
+            PLUGINS_QUEUE,
+        )
 
     def _on_duress_enabled_change(self, value):
         if not bool(value):
@@ -3819,6 +4216,13 @@ class PassGuardPlugin(BasePlugin):
         self._publish_hidden_state()
         self._sync_hidden_hooks()
         self._refresh_hidden_menu()
+        if not self._hidden_enabled:
+            self._cancel_idle_lock_timer()
+            self._set_window_secure_flag(False)
+            self._clear_unlock_state()
+            self._clear_search_authorization()
+            self._clear_open_chat()
+            self._clear_hide_exit()
 
     def _on_hidden_exit_on_background_change(self, value):
         self._hidden_exit_on_bg = bool(value)
@@ -3829,6 +4233,33 @@ class PassGuardPlugin(BasePlugin):
         )
         self._hidden_ids = self._load_hidden_ids()
         self._publish_hidden_state()
+
+    def _on_hidden_mute_notifications_change(self, value):
+        self._hidden_mute_notifications = bool(value)
+        self.set_setting(
+            "hidden_mute_notifications",
+            self._hidden_mute_notifications,
+            reload_settings=True,
+        )
+        self._publish_hidden_state()
+
+    def _on_hidden_prevent_screenshots_change(self, value):
+        self._hidden_prevent_screenshots = bool(value)
+        self.set_setting(
+            "hidden_prevent_screenshots",
+            self._hidden_prevent_screenshots,
+            reload_settings=True,
+        )
+        self._publish_hidden_state()
+        if not self._hidden_prevent_screenshots:
+            self._set_window_secure_flag(False)
+
+    def _on_hidden_idle_timeout_change(self, value):
+        self.set_setting(
+            "hidden_idle_timeout", int(value), reload_settings=True
+        )
+        if int(value) == 0:
+            self._cancel_idle_lock_timer()
 
     def _on_hidden_dynamic_password_change(self, value):
         self._hidden_dynamic_password = bool(value)
@@ -3874,59 +4305,16 @@ class PassGuardPlugin(BasePlugin):
             BulletinHelper.show_success(
                 "Пароль сохранён", get_last_fragment()
             )
-            self.logger.info("Hidden chat password updated")
         except Exception:
             self.logger.exception("Could not save the hidden chat password")
 
     def _on_hidden_password_click(self, view):
         try:
-            fragment = get_last_fragment()
-            activity = (
-                fragment.getParentActivity() if fragment is not None else None
-            )
+            activity = self._dialog_activity()
             if activity is None:
                 return
 
-            resources = activity.getResources()
-            density = resources.getDisplayMetrics().density
-            try:
-                text_color = int(
-                    Theme.getColor(Theme.key_windowBackgroundWhiteBlackText)
-                )
-            except Exception:
-                text_color = -7829368
-            try:
-                hint_color = int(
-                    Theme.getColor(Theme.key_windowBackgroundWhiteGrayText)
-                )
-            except Exception:
-                hint_color = -7829368
-            if (text_color & 0xFF000000) == 0:
-                text_color = -7829368
-            if (hint_color & 0xFF000000) == 0:
-                hint_color = -7829368
-
-            layout = LinearLayout(activity)
-            layout.setOrientation(LinearLayout.VERTICAL)
-            pixel_padding = int(24 * density)
-            layout.setPadding(
-                pixel_padding, int(8 * density), pixel_padding, 0
-            )
-
-            first = EditText(activity)
-            first.setHint("Пароль")
-            first.setSingleLine(True)
-            first.setInputType(
-                InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_PASSWORD
-            )
-            first.setTransformationMethod(
-                PasswordTransformationMethod.getInstance()
-            )
-            first.setTextColor(text_color)
-            first.setHintTextColor(hint_color)
-
-            layout.addView(first, LinearLayout.LayoutParams(-1, -2))
+            layout, first = self._make_edit_text_field(activity, "Пароль")
 
             AlertDialogBuilder(activity).set_title(
                 "Пароль для скрытых чатов"
@@ -3946,6 +4334,62 @@ class PassGuardPlugin(BasePlugin):
                 "Could not show the hidden chat password dialog"
             )
 
+    def _on_unhide_single_from_settings(self, dialog_id, title):
+        try:
+            self._unhide_dialog_by_id(dialog_id)
+            self._reload_dialogs()
+            BulletinHelper.show_success(
+                "Чат «%s» возвращён в общий список" % title,
+                get_last_fragment(),
+            )
+            self.set_setting(
+                "hidden_enabled",
+                bool(self.get_setting("hidden_enabled", False)),
+                reload_settings=True,
+            )
+        except Exception:
+            self.logger.exception("Failed to unhide dialog from settings")
+
+    def _on_unhide_all_click(self, *args):
+        try:
+            fragment = get_last_fragment()
+            activity = (
+                fragment.getParentActivity() if fragment is not None else None
+            )
+            if activity is None:
+                return
+
+            def confirm_clear(builder, which):
+                builder.dismiss()
+                self._hidden_ids = set()
+                self._save_hidden_ids()
+                self._publish_hidden_state()
+                self._sync_hidden_hooks()
+                self._clear_unlock_state()
+                self._clear_search_authorization()
+                self._clear_open_chat()
+                self._reload_dialogs()
+                BulletinHelper.show_success(
+                    "Все скрытые чаты возвращены", get_last_fragment()
+                )
+                self.set_setting(
+                    "hidden_enabled",
+                    bool(self.get_setting("hidden_enabled", False)),
+                    reload_settings=True,
+                )
+
+            AlertDialogBuilder(activity).set_title(
+                "Вернуть все чаты?"
+            ).set_message(
+                "Все скрытые чаты снова появятся в общем списке и в поиске."
+            ).set_positive_button(
+                "Вернуть все", confirm_clear
+            ).set_negative_button(
+                "Отмена", None
+            ).show()
+        except Exception:
+            self.logger.exception("Failed to confirm unhide all")
+
     def _show_duress_warning(self):
         try:
             fragment = get_last_fragment()
@@ -3953,9 +4397,6 @@ class PassGuardPlugin(BasePlugin):
                 fragment.getParentActivity() if fragment is not None else None
             )
             if activity is None:
-                self.logger.error(
-                    "No activity to show the duress warning dialog"
-                )
                 self.set_setting(
                     "duress_enabled", False, reload_settings=True
                 )
@@ -3970,8 +4411,6 @@ class PassGuardPlugin(BasePlugin):
             def on_confirm(bld, which):
                 if state["confirmed"]:
                     return
-                # The button stays clickable during the countdown so an
-                # early tap can be answered with haptic feedback.
                 if not state["ready"]:
                     self._duress_haptic(bld)
                     return
@@ -4009,8 +4448,6 @@ class PassGuardPlugin(BasePlugin):
             if button is not None:
                 button.setAlpha(0.5)
                 try:
-                    # Handle the click ourselves so an early tap can give
-                    # haptic feedback without dismissing the dialog.
                     button.setOnClickListener(
                         OnClickListener(
                             lambda view: self._on_duress_button_click(
@@ -4019,14 +4456,9 @@ class PassGuardPlugin(BasePlugin):
                         )
                     )
                 except Exception:
-                    self.logger.exception(
-                        "Could not override the duress dialog button"
-                    )
+                    pass
 
             self._set_duress_button(builder, 3)
-            # CountDownTimer is a native Android timer. Unlike Python
-            # threading.Timer or run_on_ui_thread() it reliably keeps a
-            # one-second interval and calls onTick on the UI thread.
             state["timer"] = None
             if COUNTDOWN_TIMER_AVAILABLE:
                 try:
@@ -4037,16 +4469,12 @@ class PassGuardPlugin(BasePlugin):
                     timer.start()
                     return
                 except Exception:
-                    self.logger.exception(
-                        "Failed to start native duress countdown"
-                    )
+                    pass
 
-            # Fallback for builds where java_subclass is unavailable.
             state["handler"] = Handler(Looper.getMainLooper())
             state["runnables"] = []
             self._schedule_duress_tick(builder, state, 2, 1000)
         except Exception:
-            self.logger.exception("Failed to show duress warning")
             self.set_setting(
                 "duress_enabled", False, reload_settings=True
             )
@@ -4059,7 +4487,7 @@ class PassGuardPlugin(BasePlugin):
             if button is not None:
                 return button
         except Exception:
-            self.logger.exception("builder.get_button failed")
+            pass
 
         try:
             dialog = builder.get_dialog()
@@ -4068,7 +4496,7 @@ class PassGuardPlugin(BasePlugin):
                     AlertDialogBuilder.BUTTON_POSITIVE
                 )
         except Exception:
-            self.logger.exception("dialog.getButton failed")
+            pass
 
         return None
 
@@ -4080,7 +4508,7 @@ class PassGuardPlugin(BasePlugin):
                     HapticFeedbackConstants.LONG_PRESS
                 )
         except Exception:
-            self.logger.exception("Duress haptic feedback failed")
+            pass
 
     def _cancel_duress_timers(self, state):
         timer = state.get("timer")
@@ -4088,15 +4516,13 @@ class PassGuardPlugin(BasePlugin):
             try:
                 timer.cancel()
             except Exception:
-                self.logger.exception(
-                    "Failed to cancel duress countdown"
-                )
+                pass
         handler = state.get("handler")
         if handler is not None:
             try:
                 handler.removeCallbacksAndMessages(None)
             except Exception:
-                self.logger.exception("Failed to cancel duress timers")
+                pass
         state["runnables"] = []
 
     def _schedule_duress_tick(self, builder, state, remaining, delay):
@@ -4132,13 +4558,12 @@ class PassGuardPlugin(BasePlugin):
                 builder, state, remaining - 1, 1000
             )
         except Exception:
-            self.logger.exception("Duress countdown failed")
+            pass
 
     def _set_duress_button(self, builder, remaining):
         try:
             button = self._get_duress_button(builder)
             if button is None:
-                self.logger.error("Duress dialog button was not found")
                 return
             if remaining > 0:
                 button.setText("Я понимаю ({})".format(remaining))
@@ -4149,7 +4574,7 @@ class PassGuardPlugin(BasePlugin):
                 button.setEnabled(True)
                 button.setAlpha(1.0)
         except Exception:
-            self.logger.exception("Failed to update duress dialog button")
+            pass
 
     def _on_send_photo_change(self, value):
         enabled = bool(value)
@@ -4189,7 +4614,6 @@ class PassGuardPlugin(BasePlugin):
                 fragment.getParentActivity() if fragment is not None else None
             )
             if activity is None:
-                self.logger.error("No activity to request camera permission")
                 return
 
             run_on_ui_thread(
@@ -4198,7 +4622,7 @@ class PassGuardPlugin(BasePlugin):
                 )
             )
         except Exception:
-            self.logger.exception("Failed to request camera permission")
+            pass
 
     def _destination_name(self):
         destination = int(self.get_setting("destination", 0) or 0)
@@ -4228,55 +4652,86 @@ class PassGuardPlugin(BasePlugin):
                 try:
                     controller.openByUserName(username, fragment, 1)
                 except Exception:
-                    self.logger.exception(
-                        "Failed to open @%s", username
-                    )
+                    pass
 
             run_on_ui_thread(open_chat)
         except Exception:
-            self.logger.exception("Failed to open @%s", username)
+            pass
+
+    # ------------------------------------------------------------------
+    # Redesigned Settings Menu Architecture
+    # ------------------------------------------------------------------
 
     def create_settings(self):
+        # If plugin settings lock is active and locked, show gate screen
+        if not self._is_settings_unlocked():
+            return [
+                Header(text="%s %s · Заблокировано" % (__name__, __version__)),
+                Text(
+                    text="Разблокировать настройки",
+                    subtext="Нажмите и введите мастер-пароль плагина",
+                    icon="msg2_secret",
+                    on_click=self._prompt_unlock_settings,
+                ),
+                Divider(
+                    text="Доступ к конфигурации Security Manager защищён мастер-паролем."
+                ),
+            ]
+
         tracking_enabled = bool(self.get_setting("enabled", True))
         photo_enabled = bool(self.get_setting("send_photo", True))
         if tracking_enabled:
-            tracking_status = "Включено · " + self._destination_name()
+            tracking_status = "Активно · " + self._destination_name()
             if photo_enabled:
-                tracking_status += " · с фото"
+                tracking_status += " · фото"
         else:
-            tracking_status = "Выключено"
+            tracking_status = "Отключено"
 
         duress_enabled = bool(self.get_setting("duress_enabled", False))
         duress_password = self._get_duress_password()
         if duress_enabled and duress_password:
-            duress_status = "Включено"
+            duress_status = "Активно · выход с устройства по коду"
         elif duress_enabled:
-            duress_status = "Включено, пароль не задан"
+            duress_status = "Требуется задать пароль"
         else:
-            duress_status = "Выключено"
+            duress_status = "Отключено"
 
         hidden_enabled = bool(self.get_setting("hidden_enabled", False))
         hidden_code = str(self.get_setting("hidden_code", "") or "")
         hidden_dynamic = bool(
             self.get_setting("hidden_dynamic_password", False)
         )
+        hidden_count = len(getattr(self, "_hidden_ids", set()))
+        if hidden_enabled and (hidden_code or hidden_dynamic):
+            hidden_status = "Активно · скрыто чатов: %d" % hidden_count
+        elif hidden_enabled:
+            hidden_status = "Требуется задать пароль"
+        else:
+            hidden_status = "Отключено"
+
         app_dynamic = bool(
             self.get_setting("dynamic_app_password", False)
         )
-        if app_dynamic:
-            app_dynamic_status = "Включено · вход по времени телефона"
-        else:
-            app_dynamic_status = "Выключено"
-        hidden_count = len(getattr(self, "_hidden_ids", set()))
-        if hidden_enabled and (hidden_code or hidden_dynamic):
-            hidden_status = "Включено · скрыто " + str(hidden_count)
-        elif hidden_enabled:
-            hidden_status = "Включено, код не задан"
-        else:
-            hidden_status = "Выключено"
+        app_dynamic_status = (
+            "Активно · вход по времени ЧЧММ" if app_dynamic else "Отключено"
+        )
+
+        lock_active = self._is_settings_lock_active()
+        lock_status = "Включена защита мастер-паролем" if lock_active else "Отключено"
+
+        log_entries = self._load_audit_log()
+        log_status = "Записей в журнале: %d" % len(log_entries)
 
         return [
-            Header(text=__name__ + " " + __version__),
+            Header(text="%s %s" % (__name__, __version__)),
+            Divider(text="Скрытность и чаты"),
+            Text(
+                text="Скрытые чаты",
+                subtext=hidden_status,
+                icon="msg_archive_hide",
+                create_sub_fragment=self._hidden_chats_settings,
+            ),
+            Divider(text="Защита доступа"),
             Text(
                 text="Код экстренного стирания",
                 subtext=duress_status,
@@ -4284,24 +4739,38 @@ class PassGuardPlugin(BasePlugin):
                 create_sub_fragment=self._duress_settings,
             ),
             Text(
-                text="Отслеживать неверный пароль",
+                text="Динамический пароль приложения",
+                subtext=app_dynamic_status,
+                icon="msg_password",
+                create_sub_fragment=self._app_dynamic_password_settings,
+            ),
+            Text(
+                text="Блокировка настроек плагина",
+                subtext=lock_status,
+                icon="msg_permissions",
+                create_sub_fragment=self._plugin_lock_settings,
+            ),
+            Divider(text="Мониторинг и тревога"),
+            Text(
+                text="Отслеживание неверного пароля",
                 subtext=tracking_status,
                 icon="msg2_secret",
                 create_sub_fragment=self._tracking_settings,
             ),
             Text(
-                text="Динамический пароль приложения",
-                subtext=app_dynamic_status,
-                icon="msg2_secret",
-                create_sub_fragment=self._app_dynamic_password_settings,
+                text="Журнал событий безопасности",
+                subtext=log_status,
+                icon="msg_log",
+                create_sub_fragment=self._audit_log_subpage,
             ),
+            Divider(text="Инструменты и резервное копирование"),
             Text(
-                text="Скрытые чаты",
-                subtext=hidden_status,
-                icon="msg_archive_hide",
-                create_sub_fragment=self._hidden_chats_settings,
+                text="Резервное копирование",
+                subtext="Экспорт и импорт настроек в буфер обмена",
+                icon="msg_saved",
+                create_sub_fragment=self._backup_settings_subpage,
             ),
-            Divider(text="Авторы"),
+            Divider(text="О плагине"),
             Text(
                 text="Связаться с автором",
                 subtext="@xeate",
@@ -4313,6 +4782,94 @@ class PassGuardPlugin(BasePlugin):
                 subtext="@xeplagin",
                 icon="msg_channel",
                 on_click=self._open_author_channel,
+            ),
+        ]
+
+    def _plugin_lock_settings(self):
+        enabled = bool(self.get_setting("settings_lock_enabled", False))
+        has_code = bool(str(self.get_setting("settings_lock_code", "") or "").strip())
+        items = [
+            Header(text="Блокировка настроек плагина"),
+            Switch(
+                key="settings_lock_enabled",
+                text="Запрашивать мастер-пароль",
+                default=False,
+                subtext="Запрещает вход в настройки плагина без пароля",
+                on_change=self._on_settings_lock_toggle,
+            ),
+        ]
+        if enabled or has_code:
+            items.append(
+                Text(
+                    text="Изменить мастер-пароль" if has_code else "Задать мастер-пароль",
+                    subtext="Отдельный код для доступа к конфигурации плагина",
+                    icon="msg_password",
+                    on_click=lambda v: self._on_set_settings_lock_code_click(enable_after=False),
+                )
+            )
+        items.append(
+            Divider(
+                text="После ввода мастер-пароль действует 3 минуты, затем настройки снова блокируются."
+            )
+        )
+        return items
+
+    def _audit_log_subpage(self):
+        entries = self._load_audit_log()
+        items = [
+            Header(text="Журнал безопасности (%d)" % len(entries)),
+            Switch(
+                key="audit_log_enabled",
+                text="Вести журнал событий",
+                default=True,
+                subtext="Фиксировать ошибки пароля, входы и изменения",
+                on_change=self._on_audit_log_enabled_change,
+            ),
+        ]
+        if entries:
+            items.append(
+                Text(
+                    text="Очистить журнал",
+                    subtext="Удалить все сохранённые записи",
+                    icon="msg_delete",
+                    on_click=self._clear_audit_log,
+                )
+            )
+            items.append(Divider(text="Последние события"))
+            for item in entries:
+                ts = item.get("ts", "")
+                ev_type = item.get("type", "Событие")
+                details = item.get("details", "")
+                items.append(
+                    Text(
+                        text="%s · %s" % (ts, ev_type),
+                        subtext=details if details else "Без подробностей",
+                        icon="msg_info",
+                    )
+                )
+        else:
+            items.append(
+                Divider(text="Журнал пуст. События безопасности ещё не фиксировались.")
+            )
+        return items
+
+    def _backup_settings_subpage(self):
+        return [
+            Header(text="Резервное копирование"),
+            Text(
+                text="Экспортировать в буфер обмена",
+                subtext="Скопировать все настройки и список скрытых чатов (JSON)",
+                icon="msg_copy",
+                on_click=self._export_backup_to_clipboard,
+            ),
+            Text(
+                text="Импортировать из строки",
+                subtext="Восстановить конфигурацию из резервной копии",
+                icon="msg_download",
+                on_click=self._import_backup_from_dialog,
+            ),
+            Divider(
+                text="Резервная копия содержит ваши пароли плагина и токены бота в открытом виде. Храните её в надёжном месте."
             ),
         ]
 
@@ -4358,7 +4915,7 @@ class PassGuardPlugin(BasePlugin):
         photo_enabled = bool(self.get_setting("send_photo", True))
 
         items = [
-            Header(text="Отслеживать неверный пароль"),
+            Header(text="Отслеживание неверного пароля"),
             Switch(
                 key="enabled",
                 text="Тихая отправка при ошибке",
@@ -4377,7 +4934,18 @@ class PassGuardPlugin(BasePlugin):
         destination = int(self.get_setting("destination", 0) or 0)
         items.extend(
             [
-                Divider(text="Куда отправлять"),
+                Divider(text="Условия срабатывания и получатель"),
+                Selector(
+                    key="alert_attempt_threshold",
+                    text="Порог отправки тревоги",
+                    default=0,
+                    items=[
+                        "С 1-й неверной попытки",
+                        "Со 2-й неверной попытки",
+                        "С 3-й неверной попытки",
+                    ],
+                    on_change=self._on_alert_threshold_change,
+                ),
                 Selector(
                     key="destination",
                     text="Получатель",
@@ -4393,21 +4961,41 @@ class PassGuardPlugin(BasePlugin):
                     key="send_photo",
                     text="Отправлять фото с камеры",
                     default=True,
-                    subtext="Фото с камеры в момент ошибки",
+                    subtext="Снимок фронтальной камеры в момент ошибки",
                     on_change=self._on_send_photo_change,
                 ),
             ]
         )
 
-        if photo_enabled and not self._has_camera_permission():
+        if photo_enabled:
             items.append(
-                Text(
-                    text="Разрешить камеру",
-                    subtext="Нажмите, чтобы выдать разрешение",
-                    icon="msg_info",
-                    on_click=self._on_request_camera_click,
+                Switch(
+                    key="auto_delete_photo",
+                    text="Удалять фото после отправки",
+                    default=True,
+                    subtext="Очищать временный снимок из памяти телефона",
+                    on_change=self._on_auto_delete_photo_change,
                 )
             )
+            if not self._has_camera_permission():
+                items.append(
+                    Text(
+                        text="Разрешить камеру",
+                        subtext="Нажмите, чтобы выдать разрешение",
+                        icon="msg_info",
+                        on_click=self._on_request_camera_click,
+                    )
+                )
+
+        items.append(
+            Switch(
+                key="include_device_context",
+                text="Добавлять сводку об устройстве",
+                default=True,
+                subtext="Модель телефона, заряд батареи и статус сети в тексте",
+                on_change=self._on_include_context_change,
+            )
+        )
 
         if destination == 1:
             items.append(
@@ -4441,6 +5029,18 @@ class PassGuardPlugin(BasePlugin):
                 ]
             )
 
+        items.extend(
+            [
+                Divider(text="Проверка"),
+                Text(
+                    text="Отправить тестовое уведомление",
+                    subtext="Проверить доставку выбранным способом (без фото)",
+                    icon="msg_send",
+                    on_click=self._on_test_alert_click,
+                ),
+            ]
+        )
+
         return items
 
     def _app_dynamic_password_settings(self):
@@ -4467,8 +5067,7 @@ class PassGuardPlugin(BasePlugin):
                     text=(
                         "Действует текущая и предыдущая минута. "
                         "Динамический код дополнительный: обычный пароль "
-                        "приложения не меняется. Вход по времени менее "
-                        "безопасен, чем обычный пароль."
+                        "приложения не меняется."
                     )
                 )
             )
@@ -4482,6 +5081,43 @@ class PassGuardPlugin(BasePlugin):
                     )
                 )
             )
+        return items
+
+    def _hidden_chats_manage_subpage(self):
+        stored = sorted(self._load_hidden_ids())
+        items = [Header(text="Список скрытых чатов (%d)" % len(stored))]
+
+        if not stored:
+            items.append(
+                Divider(
+                    text="Список пуст. Откройте профиль любого чата или группы → три точки → Плагины → Скрыть."
+                )
+            )
+            return items
+
+        for did in stored:
+            obj = self._resolve_dialog_object(did)
+            title = self._dialog_name(obj) if obj is not None else ("ID " + str(did))
+            items.append(
+                Text(
+                    text=title,
+                    subtext="ID: %s · Нажмите, чтобы вернуть в общий список" % did,
+                    icon="msg_views",
+                    on_click=lambda view, d=did, t=title: self._on_unhide_single_from_settings(d, t),
+                )
+            )
+
+        items.extend(
+            [
+                Divider(text="Массовые действия"),
+                Text(
+                    text="Вернуть все чаты",
+                    subtext="Сделать все скрытые чаты снова видимыми",
+                    icon="msg_delete",
+                    on_click=self._on_unhide_all_click,
+                ),
+            ]
+        )
         return items
 
     def _hidden_chats_settings(self):
@@ -4498,23 +5134,22 @@ class PassGuardPlugin(BasePlugin):
             Header(text="Скрытые чаты"),
             Switch(
                 key="hidden_enabled",
-                text="Скрытые чаты",
+                text="Включить скрытые чаты",
                 default=False,
-                subtext="Убрать выбранные чаты из общего списка",
+                subtext="Убрать выбранные чаты из общего списка и поиска",
                 on_change=self._on_hidden_enabled_change,
             ),
         ]
 
         if enabled:
+            items.append(Divider(text="Доступ и пароль"))
             items.append(
                 Switch(
                     key="hidden_dynamic_password",
                     text="Динамический пароль",
                     default=False,
                     subtext=(
-                        "Пароль — текущее время телефона. "
-                        "Например, 09:11 → 0911. Действует текущая и "
-                        "предыдущая минута"
+                        "Пароль — текущее время телефона (например, 09:11 → 0911)"
                     ),
                     on_change=self._on_hidden_dynamic_password_change,
                 )
@@ -4526,36 +5161,76 @@ class PassGuardPlugin(BasePlugin):
                             "Изменить пароль" if code else "Задать пароль"
                         ),
                         subtext=(
-                            "Пароль скрыт и вводится один раз. "
-                            "Его нельзя посмотреть"
+                            "Вводится в поиске Telegram для показа скрытых чатов"
                         ),
-                        icon="msg_archive_hide",
+                        icon="msg_password",
                         on_click=self._on_hidden_password_click,
                     )
                 )
+            items.append(Divider(text="Приватность и автоблокировка"))
+            items.append(
+                Switch(
+                    key="hidden_mute_notifications",
+                    text="Глушить уведомления и звук",
+                    default=True,
+                    subtext=(
+                        "Не показывать push-баннеры и не проигрывать звук для скрытых чатов"
+                    ),
+                    on_change=self._on_hidden_mute_notifications_change,
+                )
+            )
+            items.append(
+                Switch(
+                    key="hidden_prevent_screenshots",
+                    text="Защита от скриншотов",
+                    default=True,
+                    subtext=(
+                        "Запрещать снимки и запись экрана внутри скрытых чатов (FLAG_SECURE)"
+                    ),
+                    on_change=self._on_hidden_prevent_screenshots_change,
+                )
+            )
             items.append(
                 Switch(
                     key="hidden_exit_on_background",
-                    text="Выходить из скрытых в фоне",
+                    text="Выходить при сворачивании",
                     default=True,
                     subtext=(
-                        "Закрывать скрытый чат, когда приложение уходит "
-                        "в фон. Для повторного входа снова нужен пароль"
+                        "Закрывать скрытый чат при уходе приложения в фон"
                     ),
                     on_change=self._on_hidden_exit_on_background_change,
+                )
+            )
+            items.append(
+                Selector(
+                    key="hidden_idle_timeout",
+                    text="Автоблокировка по бездействию",
+                    default=0,
+                    items=[
+                        "Выключено",
+                        "Через 1 минуту",
+                        "Через 3 минуты",
+                        "Через 5 минут",
+                        "Через 10 минут",
+                    ],
+                    on_change=self._on_hidden_idle_timeout_change,
+                )
+            )
+            items.append(Divider(text="Список"))
+            items.append(
+                Text(
+                    text="Управление скрытыми чатами",
+                    subtext="Скрыто чатов: %d · Просмотр и возврат" % count,
+                    icon="msg_list",
+                    create_sub_fragment=self._hidden_chats_manage_subpage,
                 )
             )
             if dynamic:
                 items.append(
                     Divider(
                         text=(
-                            "Скрыто чатов: "
-                            + str(count)
-                            + ". Пароль сейчас — время телефона, например "
-                            "09:11 → 0911. Чтобы скрыть или вернуть чат: "
-                            "профиль → три точки → Плагины → "
-                            "Скрыть/Вернуть. Чтобы найти скрытый чат, "
-                            "наберите текущее время в поиске Telegram."
+                            "Чтобы скрыть чат: профиль → три точки → Плагины → Скрыть. "
+                            "Для открытия наберите текущее время (ЧЧММ) в поиске Telegram."
                         )
                     )
                 )
@@ -4563,12 +5238,8 @@ class PassGuardPlugin(BasePlugin):
                 items.append(
                     Divider(
                         text=(
-                            "Скрыто чатов: "
-                            + str(count)
-                            + ". Чтобы скрыть или вернуть чат: профиль → "
-                            "три точки → Плагины → Скрыть/Вернуть. "
-                            "Чтобы найти скрытый чат в поиске Telegram, "
-                            "наберите свой пароль."
+                            "Чтобы скрыть чат: профиль → три точки → Плагины → Скрыть. "
+                            "Для открытия наберите заданный пароль в поиске Telegram."
                         )
                     )
                 )
