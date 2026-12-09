@@ -1,0 +1,1535 @@
+import gc
+import math
+import time
+import traceback
+import weakref
+from typing import Any, List
+
+from java import jclass, jfloat, jint, jlong
+from java.lang import Boolean as JBoolean, Float as JFloat, Integer as JInteger
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin
+from ui.settings import Header, Input, Switch, Text
+
+try:
+    from ui.settings import Custom
+except Exception:
+    Custom = None
+
+__id__ = "swipe_reaction_carousel"
+__name__ = "Swipe Reaction Carousel"
+__description__ = "Удержание на быстрой реакции в карусели свайпа открывает карусель реакций."
+__author__ = "@arthonek & ClaudeAI & GeminiAI"
+__version__ = "1.0.0"
+__icon__ = "MejMej111/11"
+__app_version__ = ">=13.1.1"
+__category__ = ["tools"]
+__sdk_version__ = ">=1.4.3.10"
+
+DEFAULT_REACTIONS = "👍 ❤ 🔥 😁 😮 😢 🎉 🤔"
+DEFAULT_HOLD_MS = 600
+MIN_HOLD_MS = 200
+MAX_HOLD_MS = 3000
+ARMED_DP = 50
+REACTION_ACTION_ID = 1
+
+FIELD_NAMES = [
+    "actions", "selected", "slot", "direction",
+    "reactionImage", "reactionDrawable",
+    "position", "positionSpring", "parent",
+]
+SHAKE_DELAY_MS = 100
+SHAKE_MAX_DP = 3.0
+SHAKE_MAX_DEG = 7.0
+SHAKE_FREQ_START = 9.0
+SHAKE_FREQ_END = 20.0
+SHAKE_TICK_MS = 16
+
+DRAWABLE_FIELD_NAMES = ["animatedReaction"]
+
+HELP_TEXT = (
+    "Включённые реакции показываются в карусели в том порядке, в каком ты их включал. "
+    "В чатах и каналах со своим набором реакций вместо этого показываются реакции чата "
+    "(в том числе кастомные). Если твоей быстрой реакции в таком чате нет, на её месте "
+    "будет первая реакция чата. Карусель реакций открывается с середины списка, "
+    "чтобы выбирать можно было и вверх, и вниз."
+)
+
+
+def _norm(s):
+    return str(s).replace("\ufe0f", "")
+
+
+def _err_text(e, limit=50):
+    text = str(e)
+    if "has no attribute" in text:
+        return "нет такого метода"
+    return _short(e, limit)
+
+
+def _short(e, limit=100):
+    lines = str(e).splitlines()
+    return (lines[0] if lines else "")[:limit]
+
+
+VR_NAME = "org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble$VisibleReaction"
+POSITION_UNIT = 2000.0
+MAX_REACTIONS_LIMIT = 20
+SWIPE_SETTINGS_URL = "https://t.me/exteraSettings?s=swipeActions"
+
+DEFAULT_SET = set(_norm(e) for e in DEFAULT_REACTIONS.split())
+
+
+class _State:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.active = False
+        self.dwelling = False
+        self.in_perform = False
+        self.items = []
+        self.helper = None
+        self.saved = None
+        self.custom = {}
+        self.custom_parent = None
+        self.custom_helper = None
+        self.diag_done = False
+        self.dwell_start = 0.0
+        self.dwell_ms = 0
+        self.shake_mark = None
+        self.dwell_token = 0
+        self.slot_alphas = {}
+
+
+class SwipeReactionCarousel(BasePlugin):
+    def on_plugin_load(self):
+        self.state = _State()
+        self.token = 0
+        self.emoji_cache = {}
+        self._reported = set()
+        self.f = {}
+        self.f_chat_info = None
+        self.chat = None
+        self.msg = None
+        self.MessagesController = None
+        self.quick_trace = ""
+        self.sub_item = None
+        self.bubble_diag = ""
+        self.collect_info = ""
+        self.last_error = ""
+        self.vr_cls = None
+        self.m_can_react = None
+        self.f_swipe_helper = None
+        self.f_tracking = None
+        self.f_current_chat = None
+        self._err_counts = {}
+        self._sel_cache = None
+        self.in_collect = False
+        self._shake_broken = False
+        self.quick_info = ""
+        self.shake_error = ""
+        self.diag_frames = 0
+        self.diag_peak = 0.0
+        self.diag_ticks = 0
+        self.notes = []
+        self.last_info = ""
+        self.status = "Запуск..."
+        self._vr_factories_cache = None
+
+        failures = []
+        try:
+            self._install(failures)
+        except Exception as e:
+            failures.append("install: %s" % str(e)[:100])
+            self.log("install crashed:\n" + traceback.format_exc())
+
+        if failures:
+            self.status = "Ошибки установки:\n" + "\n".join(failures)
+            self.log(self.status)
+            self._toast("Swipe Reaction Carousel: " + failures[0][:150], force=True, long=True)
+        else:
+            self.status = "Хуки установлены"
+
+    def on_plugin_unload(self):
+        try:
+            self.token += 1
+            if hasattr(self, "state"):
+                self._release_custom()  # до reset(): он забывает, что привязано
+                self.state.reset()
+                self._drop_refs()
+            self._sel_cache = None
+            if hasattr(self, "_err_counts"):
+                self._err_counts.clear()
+            if hasattr(self, "emoji_cache") and self.emoji_cache:
+                self.emoji_cache.clear()
+            if hasattr(self, "f") and self.f:
+                self.f.clear()
+            gc.collect()
+            self.log("[SwipeReactionCarousel] Unloaded and resources released.")
+        except Exception as e:
+            self.log(f"[SwipeReactionCarousel] Unload error: {e}")
+
+    def create_settings(self) -> List[Any]:
+        lines = str(getattr(self, "status", "-")).split("\n")
+        for n in getattr(self, "notes", []):
+            lines.append("Не критично: " + n)
+        debug = self._debug()
+        diag = "Дрожание: кадров %d, пик %.1f px, перерисовок %d" % (
+            getattr(self, "diag_frames", 0),
+            getattr(self, "diag_peak", 0.0),
+            getattr(self, "diag_ticks", 0),
+        )
+        if getattr(self, "_shake_broken", False):
+            diag += "; отключено: " + getattr(self, "shake_error", "")
+
+        if debug:
+            if getattr(self, "last_info", ""):
+                lines.append("Последняя карусель: " + self.last_info)
+            if getattr(self, "quick_info", ""):
+                lines.append("Быстрая реакция: " + self.quick_info)
+            if getattr(self, "quick_trace", ""):
+                lines.append("Подстановка: " + self.quick_trace)
+            if getattr(self, "bubble_diag", ""):
+                lines.append("Пузырёк: " + self.bubble_diag)
+            if getattr(self, "collect_info", ""):
+                lines.append("Свайп: " + self.collect_info)
+            if getattr(self, "last_error", ""):
+                lines.append("Последняя ошибка: " + self.last_error)
+            lines.append(diag)
+
+
+        rows: List[Any] = [Header(text="Статус")]
+        rows.append(self._wrapped_text("\n".join(lines), "primary"))
+        rows.append(Header(text="Настройка exteraGram"))
+        rows.append(self._wrapped_text(self._swipe_hint(), "secondary"))
+        rows.append(self._link_button("Настройте эту функцию exteraGram для корректной работы плагина"))
+        rows.append(Header(text="Карусель реакций"))
+        rows.append(Input(
+            key="hold_ms",
+            text="Время удержания (мс)",
+            default=str(DEFAULT_HOLD_MS),
+            subtext="Сколько держать палец на реакции (200-3000)",
+        ))
+        rows.append(Switch(
+            key="start_middle",
+            text="Открывать с середины списка",
+            default=True,
+            subtext="Выбирать можно и вверх, и вниз",
+        ))
+        rows.append(Input(
+            key="max_reactions",
+            text="Максимум реакций в карусели (0 — без лимита)",
+            default="0",
+            subtext="Например, 6",
+        ))
+        rows.append(Switch(
+            key="shake",
+            text="Дрожание при удержании",
+            default=True,
+            subtext="Пузырёк дрожит сильнее перед открытием",
+        ))
+        rows.append(Switch(
+            key="open_haptic",
+            text="Вибрация при открытии",
+            default=True,
+            subtext="Сильнее, чем при листании карусели",
+        ))
+        rows.append(Switch(
+            key="debug",
+            text="Отладочные уведомления",
+            default=False,
+            subtext="Всплывающие сообщения и ошибки",
+        ))
+        try:
+            rows.extend(self._reaction_rows())
+        except Exception as e:
+            self.log("reaction rows failed:\n" + traceback.format_exc())
+            rows.append(Header(text="Реакции в карусели"))
+            rows.append(self._wrapped_text("Не удалось построить список: %s" % e, "primary"))
+        return rows
+
+    def _swipe_hint(self):
+        text = ("Плагин работает поверх действий по свайпу exteraGram: пункт «Реакция» "
+                "должен быть включён в их настройках.")
+        try:
+            on = bool(self.SwipeAction.enabled().contains(self.SwipeAction.REACTION))
+            text += " Сейчас он %s." % ("включён" if on else "ВЫКЛЮЧЕН")
+        except Exception:
+            pass
+        return text
+
+    def _link_button(self, text):
+        """Строка-кнопка: по нажатию открывает настройки свайпа в exteraGram."""
+        def handler(*args):
+            self._open_swipe_settings()
+
+        for extra in ({"icon": "msg_settings", "accent": True}, {"accent": True}, {}):
+            try:
+                return Text(text=text, on_click=handler, **extra)
+            except TypeError:
+                continue
+        return self._wrapped_text(text + "\n" + SWIPE_SETTINGS_URL, "secondary")
+
+    def _open_swipe_settings(self):
+        try:
+            self._open_url(SWIPE_SETTINGS_URL)
+        except Exception as e:
+            self.last_error = "открытие ссылки: %s" % _short(e, 200)
+            self.log("open url failed:\n" + traceback.format_exc())
+            self._toast("Не удалось открыть ссылку: %s" % _short(e, 80), force=True)
+
+    def _open_url(self, url):
+        ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+        try:
+            intent_cls = jclass("android.content.Intent")
+            intent = intent_cls(intent_cls.ACTION_VIEW, jclass("android.net.Uri").parse(url))
+            intent.setPackage(ctx.getPackageName())
+            intent.addFlags(jint(0x10000000))
+            ctx.startActivity(intent)
+            return
+        except Exception:
+            self.log("intent open failed:\n" + traceback.format_exc())
+        # запасной путь: встроенный обработчик ссылок Telegram
+        jclass("org.telegram.messenger.browser.Browser").openUrl(ctx, url)
+
+    def _theme_color(self, tone):
+        key_name = ("key_windowBackgroundWhiteBlackText" if tone == "primary"
+                    else "key_windowBackgroundWhiteGrayText")
+        try:
+            theme = jclass("org.telegram.ui.ActionBar.Theme")
+            return int(theme.getColor(getattr(theme, key_name), None))
+        except Exception:
+            return -5592406
+
+    def _wrapped_text(self, text, tone="primary"):
+        try:
+            if Custom is None:
+                raise RuntimeError("ui.settings.Custom недоступен")
+            ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+            tv = jclass("android.widget.TextView")(ctx)
+            tv.setText(str(text))
+            tv.setTextSize(jfloat(14))
+            tv.setTextColor(self._theme_color(tone))
+            pad_h, pad_v = self._dp(21), self._dp(8)
+            tv.setPadding(jint(pad_h), jint(pad_v), jint(pad_h), jint(pad_v))
+            tv.setLayoutParams(jclass("android.view.ViewGroup$LayoutParams")(jint(-1), jint(-2)))
+            return Custom(view=tv)
+        except Exception:
+            self.log("wrapped text failed:\n" + traceback.format_exc())
+            return Text(text=str(text))
+
+    def _reaction_rows(self):
+        items = self._selectable()
+        rows: List[Any] = [Header(text="Реакции в карусели")]
+        if not items:
+            rows.append(self._wrapped_text(
+                "Реакции ещё не загружены: открой любой чат и зайди сюда снова", "secondary"))
+            return rows
+        rows.append(self._wrapped_text(HELP_TEXT, "secondary"))
+
+        titles = {e: t for e, t, _ in items}
+        selected = self._ordered_selected(items)
+        selected_set = set(selected)
+        others = [e for e, _, _ in items if e not in selected_set]
+
+        plugin_ref = weakref.proxy(self)
+        if selected:
+            rows.append(Header(text="Выбрано"))
+            rows.extend(self._switch_row(e, titles[e], plugin_ref) for e in selected)
+        if others:
+            rows.append(Header(text="Остальные"))
+            rows.extend(self._switch_row(e, titles[e], plugin_ref) for e in others)
+        return rows
+
+    def _switch_row(self, emoji, title, plugin_ref):
+        label = ("%s %s" % (emoji, title)).strip()
+        return Switch(
+            key=self._key(emoji),
+            text=label,
+            default=self._default(emoji),
+            on_change=lambda value, e=emoji: plugin_ref._on_toggle(e, value),
+        )
+
+    def _key(self, emoji):
+        return "r_" + "_".join("%x" % ord(c) for c in _norm(emoji))
+
+    def _default(self, emoji):
+        return _norm(emoji) in DEFAULT_SET
+
+    def _is_on(self, emoji):
+        try:
+            return bool(self.get_setting(self._key(emoji), self._default(emoji)))
+        except Exception:
+            return self._default(emoji)
+
+    def _order(self):
+        try:
+            return str(self.get_setting("order", "")).split()
+        except Exception:
+            return []
+
+    def _on_toggle(self, emoji, value):
+        try:
+            norm = _norm(emoji)
+            order = [x for x in self._order() if x != norm]
+            if value:
+                order.append(norm)
+            self._sel_cache = None
+            self.set_setting(self._key(emoji), bool(value))
+            self._save_order(" ".join(order))
+        except Exception:
+            self.log("save order failed:\n" + traceback.format_exc())
+
+    def _save_order(self, text):
+        try:
+            self.set_setting("order", text, reload_settings=True)
+        except TypeError:
+            # На старых версиях SDK параметр reload_settings может не поддерживаться
+            self.set_setting("order", text)
+
+
+    def _ordered_selected(self, items):
+        canon = [e for e, _, _ in items]
+        place = {}
+        for i, e in enumerate(canon):
+            place.setdefault(e, i)  # как canon.index(e): у повторов берётся первое место
+        on = [e for e in canon if self._is_on(e)]
+        pos = {n: i for i, n in enumerate(self._order())}
+        big = len(pos)
+        on.sort(key=lambda e: (pos.get(_norm(e), big), place[e]))
+        return on
+
+    def _max_reactions(self):
+        try:
+            value = int(str(self.get_setting("max_reactions", "0")).strip())
+        except Exception:
+            value = 0
+        return max(0, min(MAX_REACTIONS_LIMIT, value))
+
+    def _hold_ms(self):
+        try:
+            value = int(str(self.get_setting("hold_ms", str(DEFAULT_HOLD_MS))).strip())
+        except Exception:
+            value = DEFAULT_HOLD_MS
+        return max(MIN_HOLD_MS, min(MAX_HOLD_MS, value))
+
+    def _debug(self):
+        try:
+            return bool(self.get_setting("debug", False))
+        except Exception:
+            return False
+
+    def _account(self):
+        return int(self.UserConfig.selectedAccount)
+
+    def _is_premium(self):
+        try:
+            return bool(self.UserConfig.getInstance(self._account()).isPremium())
+        except Exception:
+            return True
+
+    def _all_reactions(self):
+        mdc = self.MediaDataController.getInstance(self._account())
+        for getter in ("getEnabledReactionsList", "getReactionsList"):
+            try:
+                lst = getattr(mdc, getter)()
+            except Exception:
+                continue
+            if lst is None:
+                continue
+            out = []
+            for i in range(int(lst.size())):
+                r = lst.get(i)
+                emoji = str(r.reaction)
+                try:
+                    t = r.title
+                    title = "" if t is None else str(t)
+                except Exception:
+                    title = ""
+                try:
+                    premium = bool(r.premium)
+                except Exception:
+                    premium = False
+                out.append((emoji, title, premium))
+            if out:
+                return out
+        out = []
+        it = mdc.getReactionsMap().keySet().iterator()
+        while it.hasNext():
+            out.append((str(it.next()), "", False))
+        return out
+
+    def _selectable(self):
+        premium = self._is_premium()
+        return [it for it in self._all_reactions() if premium or not it[2]]
+
+    def _reactions_signature(self):
+        """Дёшево узнаём, не изменилось ли то, от чего зависит список для карусели:
+        (аккаунт, премиум, размер списка реакций Telegram, строка порядка из настроек).
+        None - надёжно определить нельзя, тогда список не кэшируем."""
+        try:
+            account = self._account()
+            mdc = self.MediaDataController.getInstance(account)
+            size = 0
+            for getter in ("getEnabledReactionsList", "getReactionsList"):
+                try:
+                    lst = getattr(mdc, getter)()
+                except Exception:
+                    continue
+                if lst is not None and int(lst.size()) > 0:
+                    size = int(lst.size())
+                    break
+            if size == 0:
+                return None
+            return (account, self._is_premium(), size, str(self.get_setting("order", "")))
+        except Exception:
+            return None
+
+    def _settings_items(self):
+        # Вызов ТОЛЬКО в момент открытия, иначе сотни обращений к яве
+        sig = self._reactions_signature()
+        cached = self._sel_cache
+        if sig is not None and cached is not None and cached[0] == sig:
+            return list(cached[1])
+        items = self._selectable()
+        selected = self._ordered_selected(items)
+        if not selected:
+            selected = [e for e, _, _ in items][:8]
+        result = [("e", e) for e in selected]
+        if sig is not None:
+            self._sel_cache = (sig, list(result))
+        return result
+
+    def _is_private_chat(self):
+        """Личный чат, бот, «Избранное»: у них нет ChatFull (chatInfo всегда пуст), а ограничений
+        на реакции нет. Раньше такой чат принимали за «данные ещё не загружены»."""
+        chat = self.chat
+        if chat is None:
+            return False
+        if self.f_current_chat is not None:
+            try:
+                return self.f_current_chat.get(chat) is None
+            except Exception:
+                pass
+        try:
+            return int(chat.getDialogId()) > 0  # у всех юзеров всегда положительный id диалога
+        except Exception:
+            return False
+
+    def _is_discussion_post(self, msg):
+        """Пост канала, автоматически пересланный в чат обсуждения. Только у него реакции задаёт
+        канал; у обычной пересылки из канала они такие же, как у самого чата."""
+        try:
+            return str(msg.isForwardedChannelPost()).lower() == "true"
+        except Exception:
+            pass
+        try:  # запасной вариант
+            owner = msg.messageOwner
+            fwd = owner.fwd_from
+            if fwd is None or owner.from_id is None or fwd.saved_from_peer is None:
+                return False
+            if "Channel" not in str(owner.from_id.getClass().getSimpleName()):
+                return False
+            if "Channel" not in str(fwd.saved_from_peer.getClass().getSimpleName()):
+                return False
+            return (int(fwd.channel_post) != 0
+                    and int(owner.from_id.channel_id) == int(fwd.saved_from_peer.channel_id))
+        except Exception:
+            return False
+
+    def _reaction_source(self):
+        """(ChatFull | None, пояснение, стоит ли повторить позже)."""
+        msg = self.msg
+        if msg is not None and self.MessagesController is not None and self._is_discussion_post(msg):
+            try:
+                fwd = msg.messageOwner.fwd_from
+                peer = None if fwd is None else fwd.from_id
+                if peer is not None and "Channel" in str(peer.getClass().getSimpleName()):
+                    cid = int(peer.channel_id)
+                    mc = self.MessagesController.getInstance(self._account())
+                    full = mc.getChatFull(cid)
+                    if full is not None:
+                        return full, "пост канала", False
+                    try:
+                        mc.loadFullChat(cid, 0, False)
+                    except Exception:
+                        pass
+                    return None, "пост канала, данные канала не загружены (подгружаю)", True
+            except Exception:
+                self.log("reaction source failed:\n" + traceback.format_exc())
+
+        chat = self.chat
+        if chat is None or self.f_chat_info is None:
+            return None, "данные чата недоступны", False
+        info = self.f_chat_info.get(chat)
+        if info is None:
+            return None, "информация о чате не загружена", True
+        return info, "", False
+
+    def _chat_state(self):
+        """('some' | 'all' | 'wait' | 'blind', реакции | None, пояснение).
+
+        some  - у чата свой набор реакций; all - разрешены все;
+        wait  - данные чата ещё не загружены (стоит повторить);
+        blind - прочитать данные чата нельзя совсем."""
+        if self._is_private_chat():
+            return "all", None, "личный чат: ограничений нет"
+        info, src, retry = self._reaction_source()
+        if info is None:
+            return ("wait" if retry else "blind"), None, src
+        prefix = ("%s: " % src) if src else ""
+        ar = info.available_reactions
+        if ar is None:
+            return "all", None, prefix + "все реакции"
+        kind = str(ar.getClass().getSimpleName())
+        if "Some" not in kind:
+            return "all", None, prefix + "все реакции (%s)" % kind
+        lst = ar.reactions
+        out = []
+        custom = 0
+        for i in range(int(lst.size())):
+            r = lst.get(i)
+            rn = str(r.getClass().getSimpleName())
+            if "Custom" in rn:
+                out.append(("c", int(r.document_id), r))
+                custom += 1
+            elif "Emoji" in rn:
+                out.append(("e", str(r.emoticon)))
+        note = prefix + "реакции чата: %d" % len(out)
+        if custom:
+            note += " (кастомных: %d)" % custom
+        return "some", out, note
+
+    def _chat_items(self):
+        """(список | None, пояснение). None - ограничений нет или они неизвестны."""
+        state, items, note = self._chat_state()
+        return (items if state == "some" else None), note
+
+    def _make_visible(self, item):
+        VR = self.VisibleReaction
+        if item[0] == "e":
+            return VR.fromEmojicon(item[1])
+        
+        doc_id, obj = item[1], item[2]
+        errors = []
+
+        attempts = []
+        if obj is not None:
+            attempts.append(("fromTL", lambda: VR.fromTL(obj)))
+            attempts.append(("fromEmojicon(Reaction)", lambda: VR.fromEmojicon(obj)))
+        attempts.append(("fromCustomEmoji(long)", lambda: VR.fromCustomEmoji(jlong(doc_id))))
+        attempts.append(("fromCustomEmoji(int)", lambda: VR.fromCustomEmoji(int(doc_id))))
+
+        for name, fn in attempts:
+            try:
+                res = fn()
+                if res is not None:
+                    return res
+                errors.append("%s: null" % name)
+            except Exception as e:
+                errors.append("%s: %s" % (name, _err_text(e)))
+
+        factories = self._vr_factories()
+        for m, name, ptype in factories:
+            try:
+                pname = str(ptype.getName())
+                if obj is not None and ptype.isInstance(obj):
+                    res = m.invoke(None, obj)
+                elif pname in ("long", "java.lang.Long"):
+                    res = m.invoke(None, jlong(doc_id))
+                elif pname in ("int", "java.lang.Integer"):
+                    res = m.invoke(None, int(doc_id))
+                else:
+                    continue
+                if res is not None:
+                    return res
+            except Exception as e:
+                errors.append("%s*: %s" % (name, _err_text(e)))
+        known = ", ".join("%s(%s)" % (n, str(t.getName()).rsplit(".", 1)[-1]) for _, n, t in factories)
+        raise RuntimeError("кастомная реакция %s: " % doc_id + "; ".join(errors)
+                           + "; фабрики: " + (known or "не найдены"))
+  
+    def _vr_factories(self):
+        if self._vr_factories_cache is not None:
+            return self._vr_factories_cache
+        out = []
+        cls = self.vr_cls
+        if cls is None:
+            return out
+        try:
+            modifier = jclass("java.lang.reflect.Modifier")
+            methods = cls.getDeclaredMethods()
+            for i in range(len(methods)):
+                m = methods[i]
+                try:
+                    if not modifier.isStatic(m.getModifiers()):
+                        continue
+                    if str(m.getReturnType().getName()) != VR_NAME:
+                        continue
+                    params = m.getParameterTypes()
+                    if len(params) != 1:
+                        continue
+                    m.setAccessible(True)
+                    out.append((m, str(m.getName()), params[0]))
+                except Exception:
+                    continue
+        except Exception:
+            self.log("vr factories failed:\n" + traceback.format_exc())
+        self._vr_factories_cache = out
+        return out
+
+    def _toast(self, text, force=False, long=False):
+        if not force and not self._debug():
+            return
+
+        def show():
+            try:
+                ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+                jclass("android.widget.Toast").makeText(ctx, str(text), 1 if long else 0).show()
+            except Exception:
+                self.log("toast failed:\n" + traceback.format_exc())
+
+        run_on_ui_thread(show)
+
+    def _safe(self, fn):
+        def wrapper(param):
+            try:
+                fn(param)
+            except Exception as e:
+                # заполняем только в начале, а дальше считаем повторы,чтобы не засорять лог
+                n = self._err_counts.get(fn.__name__, 0) + 1
+                self._err_counts[fn.__name__] = n
+                if n <= 3 or n % 200 == 0:
+                    self.log("%s failed (x%d):\n%s" % (fn.__name__, n, traceback.format_exc()))
+                self.last_error = "%s: %s%s" % (fn.__name__, _short(e, 300), (" (x%d)" % n) if n > 1 else "")
+                if fn.__name__ not in self._reported:
+                    self._reported.add(fn.__name__)
+                    self._toast(("%s: %s" % (fn.__name__, e))[:120])
+        return wrapper
+
+    def _dp(self, value):
+        return int(self.AU.dp(jfloat(value)))
+
+    def _result(self, param):
+        fn = getattr(param, "getResult", None)
+        if fn is not None:
+            return fn()
+        return getattr(param, "result", None)
+
+    def _install(self, failures):
+        def attempt(name, fn):
+            try:
+                result = fn()
+            except Exception as e:
+                failures.append("%s: %s" % (name, _short(e)))
+                self.log("%s failed:\n%s" % (name, traceback.format_exc()))
+                return None
+            if result is None:
+                failures.append("%s: не найдено" % name)
+            return result
+
+        def optional(name, fn):
+            try:
+                result = fn()
+            except Exception as e:
+                self.notes.append("%s: %s" % (name, _short(e)))
+                self.log("%s failed:\n%s" % (name, traceback.format_exc()))
+                return None
+            if result is None:
+                self.notes.append("%s: не найдено" % name)
+            return result
+
+        self.AU = attempt("jclass AndroidUtilities",
+                          lambda: jclass("org.telegram.messenger.AndroidUtilities"))
+        self.Emoji = attempt("jclass Emoji",
+                             lambda: jclass("org.telegram.messenger.Emoji"))
+        self.UserConfig = attempt("jclass UserConfig",
+                                  lambda: jclass("org.telegram.messenger.UserConfig"))
+        self.MediaDataController = attempt("jclass MediaDataController",
+                                           lambda: jclass("org.telegram.messenger.MediaDataController"))
+        self.SwipeAction = attempt("jclass SwipeAction",
+                                   lambda: jclass("com.exteragram.messenger.utils.chats.SwipeAction"))
+        self.VisibleReaction = attempt(
+            "jclass VisibleReaction",
+            lambda: jclass("org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble$VisibleReaction"),
+        )
+        self.AnimatedEmojiDrawable = optional(
+            "jclass AnimatedEmojiDrawable",
+            lambda: jclass("org.telegram.ui.Components.AnimatedEmojiDrawable"),
+        )
+
+        self.MessagesController = optional(
+            "jclass MessagesController",
+            lambda: jclass("org.telegram.messenger.MessagesController"),
+        )
+
+        def load(name):
+            ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+            return ctx.getClassLoader().loadClass(name)
+
+        self.vr_cls = optional("class VisibleReaction", lambda: load(VR_NAME))
+        
+        def cls_of(name):
+            try:
+                return load(name)
+            except Exception as e:
+                failures.append("class %s: %s" % (name.rsplit(".", 1)[-1], _err_text(e, 60)))
+                self.log("class %s failed:\n%s" % (name, traceback.format_exc()))
+                return None
+
+        helper_cls = cls_of("com.exteragram.messenger.utils.chats.SwipeActionsHelper")
+        chat_cls = cls_of("org.telegram.ui.ChatActivity")
+        action_cls = cls_of("com.exteragram.messenger.utils.chats.SwipeAction")
+        msg_cls = cls_of("org.telegram.messenger.MessageObject")
+        canvas_cls = cls_of("android.graphics.Canvas")
+        list_cls = cls_of("java.util.List")
+
+        if any(c is None for c in (helper_cls, chat_cls, action_cls, msg_cls, canvas_cls, list_cls)):
+            return
+
+        F = JFloat.TYPE
+
+        def field(name):
+            f = helper_cls.getDeclaredField(name)
+            f.setAccessible(True)
+            return f
+
+        def chat_field(name):
+            f = chat_cls.getDeclaredField(name)
+            f.setAccessible(True)
+            return f
+
+        def method(cls, name, *types):
+            m = cls.getDeclaredMethod(name, *types)
+            m.setAccessible(True)
+            return m
+
+        for n in FIELD_NAMES:
+            self.f[n] = attempt("field " + n, lambda n=n: field(n))
+        for n in DRAWABLE_FIELD_NAMES:
+            self.f[n] = optional("field " + n, lambda n=n: field(n))
+
+        m_start = m_update = m_draw = m_perform = m_quick = m_collect = None
+        quick_sig = ""
+        try:
+            m_start = helper_cls.getDeclaredMethod("start", list_cls)
+        except Exception as e:
+            failures.append("method start: %s" % _err_text(e, 60))
+        try:
+            m_update = helper_cls.getDeclaredMethod("update", F, F, F)
+        except Exception as e:
+            failures.append("method update: %s" % _err_text(e, 60))
+        try:
+            m_draw = helper_cls.getDeclaredMethod(
+                "drawBubble", canvas_cls, F, F, F, F, F, F, F, F, JInteger.TYPE, JBoolean.TYPE)
+        except Exception as e:
+            failures.append("method drawBubble: %s" % _err_text(e, 60))
+        try:
+            m_perform = chat_cls.getDeclaredMethod("performSwipeAction", action_cls, msg_cls)
+        except Exception as e:
+            failures.append("method performSwipeAction: %s" % _err_text(e, 60))
+        try:
+            m_quick = chat_cls.getDeclaredMethod("getQuickReaction", msg_cls)  # новые беты
+            quick_sig = "getQuickReaction(MessageObject)"
+        except Exception:
+            try:
+                m_quick = chat_cls.getDeclaredMethod("getQuickReaction")  # старые беты
+                quick_sig = "getQuickReaction()"
+            except Exception:
+                self.quick_info = "метод не найден; " + self._describe_quick_methods(chat_cls)
+                failures.append("метод быстрой реакции не найден (подробности ниже)")
+        try:
+            m_collect = chat_cls.getDeclaredMethod("collectSwipeActions", msg_cls, JBoolean.TYPE)
+        except Exception as e:
+            self.notes.append("method collectSwipeActions: %s" % _err_text(e, 60))
+
+        # Хуки ставим только если нашлось всё обязательное.
+        core_missing = [n for n in FIELD_NAMES if self.f.get(n) is None]
+        for label, found in (("start", m_start), ("update", m_update), ("drawBubble", m_draw),
+                             ("performSwipeAction", m_perform), ("getQuickReaction", m_quick)):
+            if found is None:
+                core_missing.append("метод " + label)
+        if core_missing:
+            failures.append("хуки не установлены, чтобы не ломать свайп; не хватает: "
+                            + ", ".join(core_missing)[:180])
+            return
+
+        try:
+            m_start.setAccessible(True)
+            if self.hook_method(m_start, after=self._safe(self._after_start)) is None:
+                failures.append("hook start: не удалось")
+        except Exception as e:
+            failures.append("hook start: %s" % _err_text(e, 60))
+        try:
+            m_update.setAccessible(True)
+            if self.hook_method(m_update, before=self._safe(self._before_update)) is None:
+                failures.append("hook update: не удалось")
+        except Exception as e:
+            failures.append("hook update: %s" % _err_text(e, 60))
+        try:
+            m_draw.setAccessible(True)
+            if self.hook_method(m_draw, before=self._safe(self._before_draw),
+                                after=self._safe(self._after_draw)) is None:
+                failures.append("hook drawBubble: не удалось")
+        except Exception as e:
+            failures.append("hook drawBubble: %s" % _err_text(e, 60))
+        try:
+            m_perform.setAccessible(True)
+            if self.hook_method(m_perform, before=self._safe(self._before_perform),
+                                after=self._safe(self._after_perform)) is None:
+                failures.append("hook performSwipeAction: не удалось")
+        except Exception as e:
+            failures.append("hook performSwipeAction: %s" % _err_text(e, 60))
+        try:
+            m_quick.setAccessible(True)
+            if self.hook_method(m_quick, after=self._safe(self._after_quick)) is None:
+                failures.append("hook getQuickReaction: не удалось")
+            else:
+                self.quick_info = "хук на " + quick_sig
+        except Exception as e:
+            failures.append("hook getQuickReaction: %s" % _err_text(e, 60))
+
+        # Дальше необязательное: без него плагин работает с реакциями из настроек.
+        self.f_chat_info = optional("field chatInfo", lambda: chat_field("chatInfo"))
+        self.m_can_react = optional(
+            "method canReactToMessage",
+            lambda: method(chat_cls, "canReactToMessage", msg_cls),
+        )
+        self.f_swipe_helper = optional("field swipeActionsHelper",
+                                       lambda: chat_field("swipeActionsHelper"))
+        self.f_tracking = optional("field startedTrackingSlidingView",
+                                   lambda: chat_field("startedTrackingSlidingView"))
+        self.f_current_chat = optional("field currentChat", lambda: chat_field("currentChat"))
+        if m_collect is not None:
+            try:
+                m_collect.setAccessible(True)
+                if self.hook_method(m_collect, before=self._safe(self._before_collect),
+                                    after=self._safe(self._after_collect)) is None:
+                    self.notes.append("hook collectSwipeActions: не удалось")
+            except Exception as e:
+                self.notes.append("hook collectSwipeActions: %s" % _err_text(e, 60))
+
+    def _before_collect(self, param):
+        self.chat = param.thisObject
+        self.msg = param.args[0]
+        self.sub_item = None
+        self.in_collect = True
+
+    def _has_reaction(self, lst):
+        for i in range(int(lst.size())):
+            if int(lst.get(i).actionId) == REACTION_ACTION_ID:
+                return True
+        return False
+
+    def _after_collect(self, param):
+        self.in_collect = False
+        try:
+            lst = self._result(param)
+            if lst is None:
+                return
+            has = self._has_reaction(lst)
+            extra = ""
+            if not has:
+                extra = self._ensure_reaction_item(lst)
+                has = self._has_reaction(lst)
+            self.collect_info = "пункт «Реакция» в карусели: %s (всего действий: %d)%s" % (
+                "есть" if has else "НЕТ", int(lst.size()), ("; " + extra) if extra else "")
+        except Exception as e:
+            self.collect_info = "не удалось обработать список действий: %s" % _short(e, 80)
+            self.last_error = "_after_collect: %s" % _short(e, 300)
+            self.log("after_collect failed:\n" + traceback.format_exc())
+
+    def _ensure_reaction_item(self, lst):
+        SA = self.SwipeAction
+        react = SA.REACTION
+        enabled = SA.enabled()
+        if not enabled.contains(react):
+            return "«Реакция» выключена в настройках свайпа"
+        chat, msg = self.chat, self.msg
+        if chat is None or msg is None or self.m_can_react is None or self.f_swipe_helper is None:
+            return "не хватает данных для добавления"
+        try:
+            if chat.isFeedSearch():
+                return "режим ленты, пункт не добавляем"
+        except Exception:
+            pass
+        if str(self.m_can_react.invoke(chat, msg)).lower() != "true":
+            return "приложение не разрешает реакции на это сообщение"
+        items, note = self._chat_items()
+        if not items:
+            return "подставить нечего: %s" % note
+        item = items[0]
+
+        order = []
+        for i in range(int(enabled.size())):
+            a = enabled.get(i)
+            if int(a.actionId) == REACTION_ACTION_ID or lst.contains(a):
+                order.append(a)
+        lst.clear()
+        for a in order:
+            lst.add(a)
+
+        helper = self.f_swipe_helper.get(chat)
+        if item[0] == "c":
+            helper.setReaction(jint(self._account()), None, jlong(item[1]))
+            what = "кастомная %d" % item[1]
+        else:
+            helper.setReaction(jint(self._account()), item[1], jlong(0))
+            what = "эмодзи %s" % item[1]
+        self.sub_item = item
+        self.quick_trace = "пункт «Реакция» добавлен плагином (%s): %s" % (what, note)
+        return "добавлен плагином: %s" % what
+
+    def _after_start(self, param):
+        self.token += 1
+        self._release_custom()
+        self.state.reset()
+        self.state.helper = param.thisObject
+
+    def _describe_quick_methods(self, chat_cls):
+        """Только для диагностики: какие методы с «quick» есть в ChatActivity (хуки на них не ставятся)."""
+        found = []
+        try:
+            methods = chat_cls.getDeclaredMethods()
+            for i in range(len(methods)):
+                m = methods[i]
+                name = str(m.getName())
+                if "quick" in name.lower():
+                    found.append("%s(%d) -> %s" % (
+                        name, len(m.getParameterTypes()),
+                        str(m.getReturnType().getName()).rsplit(".", 1)[-1]))
+        except Exception as e:
+            return "ошибка поиска: %s" % _short(e, 80)
+        return "в ChatActivity «quick»: " + (", ".join(found)[:200] if found else "ничего")
+
+    def _stop_dwell(self):
+        st = self.state
+        if st.dwelling:
+            st.dwelling = False
+            self.token += 1
+            st.dwell_token += 1
+
+    def _before_update(self, param):
+        st = self.state
+        helper = param.thisObject
+        st.helper = helper
+        if st.active:
+            return
+
+        dx = float(param.args[0])
+        min_dx = self._dp(ARMED_DP) if not st.dwelling else self._dp(25)
+        if abs(dx) < min_dx:
+            self._stop_dwell()
+            return
+
+        sel = helper.getSelected()
+        if sel is not None and int(sel.actionId) == REACTION_ACTION_ID:
+            if not st.dwelling:
+                st.dwelling = True
+                self.token += 1
+                token = self.token
+                hold = self._hold_ms()
+                st.dwell_start = time.monotonic()
+                st.dwell_ms = hold
+                st.dwell_token = token
+
+                plugin_ref = weakref.proxy(self)
+                def create_delayed_fire(t):
+                    def delayed():
+                        try:
+                            inst = plugin_ref
+                            if inst and st.dwelling and st.dwell_token == t:
+                                inst._hold_fired(t)
+                        except ReferenceError:
+                            pass
+                    return delayed
+                
+                run_on_ui_thread(create_delayed_fire(token), hold)
+                if self._flag("shake", True) and not self._shake_broken:
+                    self._start_ticks(helper, token)
+        else:
+            self._stop_dwell()
+
+    def _gesture_active(self):
+        """Палец ещё ведёт свайп? ChatActivity сбрасывает этот флаг при отпускании.
+        Если поле не нашлось, проверить нельзя, считаем, что жест идёт."""
+        if self.f_tracking is None or self.chat is None:
+            return True
+        try:
+            return str(self.f_tracking.get(self.chat)).lower() == "true"
+        except Exception:
+            return True
+
+    def _drop_refs(self):
+        """Не держим ChatActivity, сообщение и helper дольше, чем идёт жест."""
+        self.chat = None
+        self.msg = None
+        self.sub_item = None
+        self.state.helper = None
+
+    def _hold_fired(self, token):
+        try:
+            st = self.state
+            if token != self.token or not st.dwelling or st.dwell_token != token or st.active or st.helper is None:
+                return
+            helper = st.helper
+            sel = helper.getSelected()
+            if sel is None or int(sel.actionId) != REACTION_ACTION_ID:
+                return
+            if not self._gesture_active():
+                # палец уже отпущен (например, на 25-50 dp, где нативное действие не срабатывает)
+                self._stop_dwell()
+                self._drop_refs()
+                return
+            self._enter_mode(helper)
+        except Exception as e:
+            self.log("_hold_fired failed:\n" + traceback.format_exc())
+            self.last_error = "_hold_fired: %s" % _short(e, 300)
+            self._toast(("hold: %s" % e)[:120])
+
+    def _flag(self, key, default):
+        try:
+            return bool(self.get_setting(key, default))
+        except Exception:
+            return default
+
+    def _release_custom(self):
+        st = self.state
+        parent = st.custom_parent
+        keep = None
+        can_tell = False
+        try:
+            f = self.f.get("animatedReaction")
+            if f is not None and st.custom_helper is not None:
+                keep = f.get(st.custom_helper)
+                can_tell = True
+        except Exception:
+            can_tell = False
+        if not can_tell:
+            if st.custom:
+                self.log("release custom: helper drawable unknown, not detaching")
+        else:
+            for d in list(st.custom.values()):
+                try:
+                    if keep is not None and bool(keep.equals(d)):
+                        continue  # drawable самого helper — его не надо трогать
+                    d.removeView(parent)
+                except Exception:
+                    pass
+        st.custom.clear()
+        st.custom_parent = None
+        st.custom_helper = None
+
+    def _enter_mode(self, helper):
+        st = self.state
+
+        try:
+            state, chat_items, note = self._chat_state()
+        except Exception as e:
+            self.log("chat_items failed:\n" + traceback.format_exc())
+            state, chat_items, note = "blind", None, "ошибка чтения реакций чата: %s" % str(e)[:60]
+
+        if state == "wait":
+            # Данные чата ещё грузятся: показывать свой список нельзя, в чате могут быть другие разрешённые реакции, и выбранная просто не отправилась бы.
+            self.last_info = note
+            self._stop_dwell()
+            self._toast("Данные чата ещё загружаются, повтори удержание", force=True)
+            return
+
+        if chat_items is not None:
+            items = chat_items
+            self.last_info = note
+        else:
+            items = self._settings_items()
+            self.last_info = "реакции из настроек (%d); %s" % (len(items), note)
+
+        if len(items) < 1:
+            self.log("no reactions: %s" % self.last_info)
+            self._toast("Нет реакций для карусели: " + self.last_info)
+            self._stop_dwell()
+            return
+
+        cap = self._max_reactions()
+        if cap and len(items) > cap:
+            items = items[:cap]
+        # Откуда начинать: с середины списка, чтобы листать можно было в обе стороны.
+        start = len(items) // 2 if self._flag("start_middle", True) else 0
+        self.last_info += "; в карусели %d, старт с %d-й" % (len(items), start + 1)
+
+        parent = self.f["parent"].get(helper)
+
+        self._release_custom()
+        custom = {}
+        for it in items:
+            if it[0] == "c" and it[1] not in custom and self.AnimatedEmojiDrawable is not None:
+                try:
+                    d = self.AnimatedEmojiDrawable.make(jint(self._account()), jint(0), jlong(it[1]))
+                    d.addView(parent)  # без привязки к экрану кастомная реакция не загружается и не рисуется
+                    custom[it[1]] = d
+                except Exception as e:
+                    self.log("custom drawable failed:\n" + traceback.format_exc())
+                    self.last_info += "; drawable %s: %s" % (it[1], str(e)[:40])
+        st.custom = custom
+        st.custom_parent = parent
+        st.custom_helper = helper
+
+        st.items = items
+        action = self.SwipeAction.REACTION
+
+        # Меняем состояние helper
+        snap = self._snapshot_helper(helper)
+        try:
+            lst = self.f["actions"].get(helper)
+            lst.clear()
+            for _ in items:
+                lst.add(action)
+
+            self.f["selected"].setInt(helper, start)
+            self.f["slot"].setInt(helper, start)
+            self.f["direction"].setInt(helper, 0)  # пересчитать сторону под новый размер
+
+            spring = self.f["positionSpring"].get(helper)
+            spring.cancel()
+            spring.getSpring().setFinalPosition(jfloat(start * POSITION_UNIT))
+            self.f["position"].get(helper).setValue(jfloat(start * POSITION_UNIT))
+        except Exception:
+            self._restore_helper(helper, snap)
+            st.active = False
+            st.items = []
+            self._release_custom()
+            raise
+
+        st.active = True
+        st.dwelling = False
+
+        if self._flag("open_haptic", True):
+            try:
+                parent.performHapticFeedback(0, 2)
+            except Exception:
+                pass
+        parent.invalidate()
+
+        self.log("reaction carousel opened: %r (%s)" % ([i[1] for i in items], self.last_info))
+        self._toast("Карусель реакций: %d" % len(items))
+
+    def _snapshot_helper(self, helper):
+        """Запоминаем то, что _enter_mode меняет в SwipeActionsHelper (каждая часть по возможности)."""
+        snap = {}
+        try:
+            lst = self.f["actions"].get(helper)
+            snap["actions"] = [lst.get(i) for i in range(int(lst.size()))]
+        except Exception:
+            pass
+        for name in ("selected", "slot", "direction"):
+            try:
+                snap[name] = int(self.f[name].getInt(helper))
+            except Exception:
+                pass
+        try:
+            snap["position"] = float(self.f["position"].get(helper).getValue())
+        except Exception:
+            pass
+        try:
+            snap["final"] = float(self.f["positionSpring"].get(helper).getSpring().getFinalPosition())
+        except Exception:
+            pass
+        return snap
+
+    def _restore_helper(self, helper, snap):
+        try:
+            if "actions" in snap:
+                lst = self.f["actions"].get(helper)
+                lst.clear()
+                for a in snap["actions"]:
+                    lst.add(a)
+            for name in ("selected", "slot", "direction"):
+                if name in snap:
+                    self.f[name].setInt(helper, snap[name])
+            if "position" in snap:
+                self.f["position"].get(helper).setValue(jfloat(snap["position"]))
+            if "final" in snap:
+                self.f["positionSpring"].get(helper).getSpring().setFinalPosition(jfloat(snap["final"]))
+        except Exception:
+            self.log("restore helper failed:\n" + traceback.format_exc())
+
+    def _start_ticks(self, helper, token):
+        try:
+            parent = self.f["parent"].get(helper)
+        except Exception:
+            return
+        self._tick(parent, token)
+
+    def _tick(self, parent, token):
+        st = self.state
+        if token != self.token or not st.dwelling or st.active or self._shake_broken:
+            return
+        try:
+            parent.invalidate()
+            self.diag_ticks += 1
+        except Exception:
+            return
+        
+        plugin_ref = weakref.proxy(self)
+        def tick_runnable():
+            try:
+                inst = plugin_ref
+                if inst:
+                    inst._tick(parent, token)
+            except ReferenceError:
+                pass
+        run_on_ui_thread(tick_runnable, SHAKE_TICK_MS)
+
+    def _shake_fail(self, e):
+        self._shake_broken = True
+        self.shake_error = str(e)[:80]
+        self.log("shake failed:\n" + traceback.format_exc())
+
+    def _shake_begin(self, param):
+        st = self.state
+        st.shake_mark = None
+        if self._shake_broken or not st.dwelling or st.active:
+            return
+        canvas = param.args[0]
+        count = None
+        try:
+            helper = param.thisObject
+            if int(param.args[9]) != int(self.f["slot"].getInt(helper)):
+                return
+            elapsed = (time.monotonic() - st.dwell_start) * 1000.0
+            if elapsed < SHAKE_DELAY_MS:
+                return
+            span = max(1.0, st.dwell_ms - SHAKE_DELAY_MS)
+            k = max(0.0, min(1.0, (elapsed - SHAKE_DELAY_MS) / span))
+            power = 0.12 + 0.88 * k * k
+            amp = self._dp(SHAKE_MAX_DP) * power
+            deg = SHAKE_MAX_DEG * power
+            horizon = span / 1000.0
+            u = min((elapsed - SHAKE_DELAY_MS) / 1000.0, horizon)
+            phase = 2.0 * math.pi * (
+                SHAKE_FREQ_START * u
+                + (SHAKE_FREQ_END - SHAKE_FREQ_START) * u * u / (2.0 * horizon)
+            )
+            dx = amp * math.sin(phase)
+            dy = amp * 0.6 * math.sin(phase * 1.3 + 1.0)
+            angle = deg * math.sin(phase * 0.8 + 0.5)
+            cx = float(param.args[1])
+            cy = float(param.args[2])
+
+            count = int(canvas.save())
+            canvas.translate(jfloat(dx), jfloat(dy))
+            canvas.rotate(jfloat(angle), jfloat(cx), jfloat(cy))
+            st.shake_mark = count
+            self.diag_frames += 1
+            self.diag_peak = max(self.diag_peak, amp)
+        except Exception as e:
+            self._shake_fail(e)
+            if count is not None:
+                try:
+                    canvas.restoreToCount(count)
+                except Exception:
+                    pass
+
+    def _shake_end(self, param):
+        st = self.state
+        count = st.shake_mark
+        if count is None:
+            return
+        st.shake_mark = None
+        try:
+            param.args[0].restoreToCount(count)
+        except Exception as e:
+            self._shake_fail(e)
+
+    def _sub_draw_begin(self, param):
+        item = self.sub_item
+        if item is None or self.AnimatedEmojiDrawable is None:
+            return
+        st = self.state
+        try:
+            helper = param.thisObject
+            idx = int(param.args[9])
+            lst = self.f["actions"].get(helper)
+            n = int(lst.size())
+            if n == 0:
+                return
+            action = lst.get(idx % n)
+            if action is None or int(action.actionId) != REACTION_ACTION_ID:
+                return
+            image = self.f["reactionImage"].get(helper)
+            drawable = self.f["reactionDrawable"].get(helper)
+            if not st.diag_done:
+                st.diag_done = True
+                what = ("кастомная %d" % item[1]) if item[0] == "c" else ("эмодзи " + str(item[1]))
+                self.bubble_diag = "подставлена %s; у helper: image=%s, drawable=%s%s" % (
+                    what,
+                    "есть" if image is not None else "нет",
+                    "есть" if drawable is not None else "нет",
+                    "; рисуем сами" if item[0] == "c" else "",
+                )
+            if item[0] != "c":
+                return
+            own = self._sub_drawable(helper, item[1])
+            st.saved = (image, drawable)
+            self.f["reactionImage"].set(helper, None)
+            self.f["reactionDrawable"].set(helper, own)
+        except Exception as e:
+            self.sub_item = None
+            self.bubble_diag += "; ошибка: %s" % _short(e, 60)
+            self.log("sub draw failed:\n" + traceback.format_exc())
+
+    def _sub_drawable(self, helper, doc):
+        st = self.state
+        d = st.custom.get(doc)
+        if d is None:
+            parent = self.f["parent"].get(helper)
+            d = self.AnimatedEmojiDrawable.make(jint(self._account()), jint(0), jlong(doc))
+            d.addView(parent)  # заодно возвращает привязку, если родной код её потерял
+            st.custom[doc] = d
+            st.custom_parent = parent
+            st.custom_helper = helper
+        return d
+
+    def _drawable(self, emoji):
+        d = self.emoji_cache.get(emoji)
+        if d is None:
+            d = self.Emoji.getEmojiDrawable(emoji)
+            if d is not None:
+                self.emoji_cache[emoji] = d
+        return d
+
+    def _before_draw(self, param):
+        st = self.state
+        self._shake_begin(param)
+        if not st.active or not st.items:
+            if not st.active:
+                self._sub_draw_begin(param)
+            return
+        helper = param.thisObject
+        
+        try:
+            idx = int(param.args[9])
+            alpha_val = float(param.args[4])
+        except Exception:
+            return
+
+        prev_alpha = st.slot_alphas.get(idx, alpha_val)
+        st.slot_alphas[idx] = alpha_val
+
+        if alpha_val < prev_alpha and alpha_val < 0.7:
+            return
+
+        item = st.items[idx % len(st.items)]  # в зацикленной карусели индексы выходят за 0..N-1
+        
+        if item[0] == "e":
+            drawable = self._drawable(item[1])
+        else:
+            drawable = st.custom.get(item[1])
+            
+        if drawable is None:
+            return
+
+        try:
+            orig_drawable = self.f["reactionDrawable"].get(helper)
+            if orig_drawable is not None:
+                bounds = orig_drawable.getBounds()
+                if bounds is not None:
+                    drawable.setBounds(bounds)
+            else:
+                sz = self._dp(28)
+                drawable.setBounds(-sz//2, -sz//2, sz//2, sz//2)
+        except Exception:
+            pass
+
+        try:
+            if hasattr(drawable, "setAlpha"):
+                try:
+                    drawable.setAlpha(int(max(0.0, min(1.0, alpha_val)) * 255))
+                except Exception:
+                    drawable.setAlpha(alpha_val)
+        except Exception:
+            pass
+
+        st.saved = (
+            self.f["reactionImage"].get(helper),
+            self.f["reactionDrawable"].get(helper),
+        )
+        self.f["reactionImage"].set(helper, None)
+        self.f["reactionDrawable"].set(helper, drawable)
+    
+    def _after_draw(self, param):
+        st = self.state
+        self._shake_end(param)
+        if st.saved is None:
+            return
+        helper = param.thisObject
+        image, drawable = st.saved
+        self.f["reactionImage"].set(helper, image)
+        self.f["reactionDrawable"].set(helper, drawable)
+        st.saved = None
+
+    def _before_perform(self, param):
+        st = self.state
+        st.in_perform = True
+
+    def _after_perform(self, param):
+        st = self.state
+        st.in_perform = False
+        st.active = False
+        st.dwelling = False
+        self.token += 1
+        self._release_custom()
+        self._drop_refs()  # заодно кадры анимации закрытия не привяжут реакцию заново
+
+    def _after_quick(self, param):
+        st = self.state
+
+        if st.active and st.in_perform and st.helper is not None and st.items:
+            idx = int(self.f["selected"].getInt(st.helper))
+            item = st.items[idx % len(st.items)]
+            try:
+                param.setResult(self._make_visible(item))
+            except Exception as e:
+                self._release_failed(e)
+            return
+
+        if not (self.in_collect or st.in_perform):
+            return
+        self._remember_message(param)
+        if self._result(param) is not None:
+            if self.in_collect:
+                self.quick_trace = "приложение вернуло быструю реакцию само, подмена не нужна"
+            return
+        if self.chat is None:
+            self.chat = param.thisObject
+        items, note = self._chat_items()
+        if items:
+            what = ("кастомная %d" % items[0][1]) if items[0][0] == "c" else ("эмодзи %s" % items[0][1])
+            self.quick_trace = "быстрой реакции нет, пробую взять первую (%s): %s" % (what, note)
+            try:
+                param.setResult(self._make_visible(items[0]))
+            except Exception as e:
+                if not st.in_perform:
+                    raise
+                self._release_failed(e)
+                return
+            self.sub_item = items[0]
+            self.quick_trace = "быстрой реакции нет, взята первая реакция: %s" % note
+        else:
+            self.quick_trace = "быстрой реакции нет, подставить нечего: %s" % note
+
+    def _release_failed(self, e):
+        """Реакцию выбрали, а отправить не вышло: молча терять её нельзя."""
+        self.last_error = "отправка реакции: %s" % _short(e, 200)
+        self.log("send reaction failed:\n" + traceback.format_exc())
+        self._toast("Не удалось отправить реакцию: %s" % _short(e, 80), force=True)
+
+    def _remember_message(self, param):
+        try:
+            args = param.args
+            if len(args) >= 1 and args[0] is not None:
+                if "MessageObject" in str(args[0].getClass().getSimpleName()):
+                    self.msg = args[0]
+        except Exception:
+            pass
