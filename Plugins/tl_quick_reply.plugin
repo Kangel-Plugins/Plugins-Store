@@ -1,0 +1,776 @@
+import math
+import traceback
+
+from base_plugin import AppEvent, BasePlugin, MenuItemData, MenuItemType
+from android_utils import R, run_on_ui_thread
+from client_utils import get_last_fragment
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, EditText as SettingEditText, Switch, Text
+from java import dynamic_proxy, jclass
+from android.view import View, ViewGroup, MotionEvent, Gravity, HapticFeedbackConstants
+from android.widget import FrameLayout, LinearLayout, TextView, ImageView, ScrollView, EditText as AndroidEditText
+from android.text import InputType, TextUtils
+from android.view.animation import DecelerateInterpolator
+from android.graphics.drawable import GradientDrawable
+from org.telegram.ui.ActionBar import Theme
+from org.telegram.messenger import LocaleController
+
+__id__ = "tl_quick_reply"
+__name__ = "TL Quick Reply"
+__description__ = "Шесть ответов, которые можно выбрать жестом рядом с полем ввода. / Choose one of six saved replies with a gesture beside the message field."
+__author__ = "@Toolgool"
+__version__ = "1.0.0"
+__icon__ = "TLplugins/9"
+__app_version__ = ">=13.1.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["chats", "tools"]
+
+TAG_PREFIX = "tl_quick_reply:"
+MAX_REPLIES = 6
+MAX_REPLY_LENGTH = 4096
+
+class TouchListener(dynamic_proxy(View.OnTouchListener)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def onTouch(self, view, event):
+        return self.callback(view, event)
+
+class QuickReplyPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.active = True
+        self.russian = self.read_language()
+        # A per-load tag prevents a button left behind by a hot reload from
+        # being mistaken for the current instance's live button.
+        self.button_tag = TAG_PREFIX + str(id(self))
+        self.buttons = []
+        self.overlay = None
+        self.cells = []
+        self.cell_bounds = []
+        self.selected = -1
+        self.gesture = None
+        self.touch_start = None
+        self.dragged = False
+        self.host_origin = None
+        self.editor_builder = None
+
+        self.add_menu_item(MenuItemData(
+            menu_type=MenuItemType.CHAT_ACTION_MENU,
+            text=self.tr("Редактировать быстрые ответы", "Edit quick replies"),
+            icon="msg_edit",
+            on_click=self.open_editor
+        ))
+
+        try:
+            chat_class = jclass("org.telegram.ui.ChatActivity")
+            methods = list(chat_class.getDeclaredMethods()) + list(chat_class.getMethods())
+            seen_methods = set()
+            for method in methods:
+                method_name = str(method.getName())
+                if method_name not in ("createView", "onResume"):
+                    continue
+                signature = str(method.toGenericString())
+                if signature in seen_methods:
+                    continue
+                seen_methods.add(signature)
+                try:
+                    if method_name == "createView":
+                        self.hook_method(method, after=self.on_chat_created)
+                    else:
+                        self.hook_method(method, after=self.on_chat_resumed)
+                except Exception:
+                    self.log_exception("Could not hook ChatActivity." + method_name)
+        except Exception:
+            self.log_exception("Could not hook ChatActivity lifecycle methods")
+
+        self.attach_current()
+
+    def on_app_event(self, event_type):
+        if self.active and event_type == AppEvent.RESUME:
+            self.attach_current()
+
+    def on_plugin_unload(self):
+        self.active = False
+        run_on_ui_thread(self.cleanup)
+
+    def log_exception(self, context):
+        self.logger.error("%s\n%s", context, traceback.format_exc())
+
+    def read_language(self):
+        try:
+            locale = LocaleController.getInstance().getCurrentLocale()
+            if locale is None:
+                return False
+            language = str(locale.getLanguage()).replace("_", "-").split("-")[0].lower()
+            return language == "ru"
+        except Exception:
+            self.log_exception("Could not read the current Telegram locale")
+            return False
+
+    def tr(self, russian, english):
+        return russian if self.russian else english
+
+    def defaults(self):
+        if self.russian:
+            return ["Привет!", "Спасибо!", "Хорошо", "Позже отвечу", "Да", "Нет"]
+        return ["Hi!", "Thanks!", "Okay", "I'll reply later", "Yes", "No"]
+
+    def replies(self):
+        defaults = self.defaults()
+        return [str(self.get_setting("reply_" + str(i), defaults[i]) or "")[:MAX_REPLY_LENGTH]
+                for i in range(MAX_REPLIES)]
+
+    def create_settings(self):
+        replies = self.replies()
+        return [
+            Header(text=self.tr("TL Quick Reply · 1.0.0", "TL Quick Reply · 1.0.0")),
+            Text(text=self.tr(
+                "Нажмите и удерживайте значок рядом со скрепкой, затем проведите к ответу. Короткий тап ничего не отправляет.",
+                "Press and hold the icon beside the attachment button, then drag to a reply. A short tap never sends a message."
+            )),
+            Header(text=self.tr("Поведение", "Behavior")),
+            Switch(key="send_now", text=self.tr("Отправлять выбранный ответ сразу",
+                                                "Send the selected reply immediately"), default=False),
+            Switch(key="animations", text=self.tr("Анимации", "Animations"), default=True),
+            Switch(key="haptics", text=self.tr("Тактильный отклик", "Haptic feedback"), default=True),
+            Header(text=self.tr("Шесть быстрых ответов", "Six quick replies"))
+        ] + [
+            SettingEditText(
+                key="reply_" + str(i),
+                hint=self.tr("Ответ", "Reply") + " " + str(i + 1),
+                default=replies[i],
+                multiline=True,
+                max_length=MAX_REPLY_LENGTH
+            ) for i in range(MAX_REPLIES)
+        ] + [
+            Header(text=self.tr("О плагине", "About")),
+            Text(text=self.tr(
+                "Ответ выбирается вручную. Плагин не ищет ключевые слова в набираемом сообщении.",
+                "Replies are selected manually. The plugin does not scan your draft for keywords."
+            ))
+        ]
+
+    def field(self, instance, name):
+        cls = instance.getClass()
+        while cls is not None:
+            try:
+                field = cls.getDeclaredField(name)
+                field.setAccessible(True)
+                return field.get(instance)
+            except Exception:
+                cls = cls.getSuperclass()
+        raise AttributeError("ChatActivity field not found: " + name)
+
+    def on_chat_created(self, hook_param):
+        if not self.active:
+            return
+        fragment = hook_param.thisObject
+        run_on_ui_thread(lambda: self.refresh_chat(fragment), 80)
+
+    def on_chat_resumed(self, hook_param):
+        if not self.active:
+            return
+        fragment = hook_param.thisObject
+        self.schedule_attach(fragment)
+
+    def refresh_chat(self, fragment):
+        self.gesture = None
+        self.touch_start = None
+        self.dragged = False
+        self.close_menu(False)
+        self.schedule_attach(fragment)
+
+    def schedule_attach(self, fragment):
+        # ChatActivity creates/rebuilds its composer around lifecycle callbacks.
+        # Retry after layout construction so the button is attached to the live row.
+        for delay in (0, 180, 520, 1100):
+            run_on_ui_thread(lambda current=fragment: self.attach(current), delay)
+
+    def attach_current(self):
+        if not self.active:
+            return
+        try:
+            fragment = get_last_fragment()
+            self.schedule_attach(fragment)
+        except Exception:
+            self.log_exception("Could not attach to the current chat")
+
+    def dp(self, context, value):
+        density = context.getResources().getDisplayMetrics().density
+        return int(value * density + 0.5)
+
+    def signed(self, color):
+        value = int(color) & 0xffffffff
+        return value if value < 0x80000000 else value - 0x100000000
+
+    def color(self, key):
+        return int(Theme.getColor(getattr(Theme, key)))
+
+    def rounded(self, fill, radius, stroke=None, stroke_width=0):
+        shape = GradientDrawable()
+        shape.setColor(self.signed(fill))
+        shape.setCornerRadius(float(radius))
+        if stroke is not None and stroke_width > 0:
+            shape.setStroke(int(stroke_width), self.signed(stroke))
+        return shape
+
+    def attach(self, fragment):
+        if not self.active or fragment is None:
+            return
+        try:
+            if str(fragment.getClass().getName()) != "org.telegram.ui.ChatActivity":
+                return
+            composer = self.field(fragment, "chatActivityEnterView")
+            if composer is None:
+                return
+            attach_layout = self.field(composer, "attachLayout")
+            if attach_layout is None or not isinstance(attach_layout, ViewGroup):
+                raise TypeError("Unsupported attachment row")
+            if not isinstance(attach_layout, LinearLayout):
+                raise TypeError("Attachment row is not a LinearLayout")
+
+            existing_button = None
+            for child_index in range(int(attach_layout.getChildCount()) - 1, -1, -1):
+                child = attach_layout.getChildAt(child_index)
+                child_tag = str(child.getTag() or "")
+                if child_tag.startswith(TAG_PREFIX):
+                    if child_tag == self.button_tag and existing_button is None:
+                        existing_button = child
+                    else:
+                        # Remove remnants from a previous hot-loaded instance.
+                        child.setOnTouchListener(None)
+                        child.setTag(None)
+                        attach_layout.removeView(child)
+
+            if existing_button is not None:
+                listener = TouchListener(
+                    lambda view, event: self.on_touch(fragment, composer, view, event)
+                )
+                existing_button.setOnTouchListener(listener)
+                self.buttons.append((attach_layout, existing_button, listener))
+                self.prune_buttons()
+                return True
+
+            context = attach_layout.getContext()
+            button = ImageView(context)
+            button.setTag(self.button_tag)
+            button.setScaleType(ImageView.ScaleType.CENTER_INSIDE)
+            padding = self.dp(context, 10)
+            button.setPadding(padding, padding, padding, padding)
+            drawable_id = context.getResources().getIdentifier(
+                "msg_reply", "drawable", context.getPackageName()
+            )
+            if not drawable_id:
+                drawable_id = context.getResources().getIdentifier(
+                    "ic_menu_edit", "drawable", "android"
+                )
+            if drawable_id:
+                button.setImageResource(drawable_id)
+            button.setColorFilter(self.color("key_chat_messagePanelIcons"))
+            button.setContentDescription(self.tr("Быстрые ответы", "Quick replies"))
+            button.setFocusable(True)
+            button.setClickable(True)
+            listener = TouchListener(
+                lambda view, event: self.on_touch(fragment, composer, view, event)
+            )
+            button.setOnTouchListener(listener)
+            attach_layout.addView(
+                button, 0, LinearLayout.LayoutParams(self.dp(context, 44), self.dp(context, 48))
+            )
+            self.buttons.append((attach_layout, button, listener))
+            self.prune_buttons()
+            return True
+        except Exception:
+            self.log_exception("Could not attach the quick reply button")
+            return False
+
+    def prune_buttons(self):
+        retained = []
+        for entry in self.buttons:
+            parent, button, listener = entry
+            try:
+                if button.getParent() is not parent:
+                    button.setOnTouchListener(None)
+                    continue
+                duplicate_index = next(
+                    (index for index, existing in enumerate(retained)
+                     if existing[1] is button), None
+                )
+                if duplicate_index is None:
+                    retained.append(entry)
+                else:
+                    # Keep the newest callback after a lifecycle rebind.
+                    retained[duplicate_index] = entry
+            except Exception:
+                button.setOnTouchListener(None)
+        while len(retained) > 12:
+            parent, button, listener = retained.pop(0)
+            try:
+                button.setOnTouchListener(None)
+                button.setTag(None)
+                if button.getParent() is parent:
+                    parent.removeView(button)
+            except Exception:
+                self.log_exception("Could not prune an old attachment button")
+        self.buttons = retained
+
+    def close_menu(self, animated=False):
+        current = self.overlay
+        cells = self.cells
+        self.overlay = None
+        self.host_origin = None
+        self.cells = []
+        self.cell_bounds = []
+        self.selected = -1
+        if current is None:
+            return
+        host, panel = current
+        try:
+            panel.animate().cancel()
+            if animated and self.active and self.get_setting("animations", True):
+                # Finish staggered chip entrances before fading the menu out.
+                for cell in cells:
+                    cell.animate().cancel()
+                    cell.setAlpha(1.0)
+                panel.setAlpha(1.0)
+                panel.animate().alpha(0.0).setDuration(90).setInterpolator(
+                    DecelerateInterpolator()
+                ).withEndAction(R(lambda: self.remove_panel(host, panel))).start()
+            else:
+                self.remove_panel(host, panel)
+        except Exception:
+            self.log_exception("Could not close the quick reply menu")
+            self.remove_panel(host, panel)
+
+    def remove_panel(self, host, panel):
+        try:
+            if panel.getParent() is host:
+                host.removeView(panel)
+        except Exception:
+            self.log_exception("Could not remove the quick reply menu")
+
+    def on_touch(self, fragment, composer, button, event):
+        action = int(event.getActionMasked())
+        if not self.active:
+            self.release_parent(button)
+            return True
+        try:
+            if action == MotionEvent.ACTION_DOWN:
+                self.close_menu(False)
+                button.animate().cancel()
+                button.animate().scaleX(0.92).scaleY(0.92).setDuration(80).start()
+                parent = button.getParent()
+                if parent is not None:
+                    parent.requestDisallowInterceptTouchEvent(True)
+                self.gesture = (
+                    fragment, composer, int(fragment.getDialogId()),
+                    int(fragment.getCurrentAccount())
+                )
+                self.touch_start = (float(event.getRawX()), float(event.getRawY()))
+                self.dragged = False
+                if not self.open_radial_menu(fragment, button):
+                    self.show_fallback(fragment, composer, self.gesture)
+                    self.gesture = None
+            elif action == MotionEvent.ACTION_MOVE:
+                if self.gesture is not None:
+                    if self.touch_start is not None:
+                        dx = float(event.getRawX()) - self.touch_start[0]
+                        dy = float(event.getRawY()) - self.touch_start[1]
+                        if math.hypot(dx, dy) >= self.dp(button.getContext(), 14):
+                            self.dragged = True
+                    self.select_cell(event)
+            elif action == MotionEvent.ACTION_UP:
+                button.animate().cancel()
+                button.animate().scaleX(1.0).scaleY(1.0).setDuration(90).start()
+                chosen = self.select_cell(event) if self.overlay is not None else -1
+                gesture = self.gesture
+                dragged = self.dragged
+                self.gesture = None
+                self.touch_start = None
+                self.dragged = False
+                self.close_menu(True)
+                if gesture is not None and 0 <= chosen < MAX_REPLIES:
+                    self.insert_reply(gesture, chosen)
+                elif gesture is not None and not dragged:
+                    self.show_fallback(gesture[0], gesture[1], gesture)
+                self.release_parent(button)
+            elif action in (MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN,
+                            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_OUTSIDE):
+                button.animate().cancel()
+                button.animate().scaleX(1.0).scaleY(1.0).setDuration(90).start()
+                self.gesture = None
+                self.touch_start = None
+                self.dragged = False
+                self.close_menu(True)
+                self.release_parent(button)
+        except Exception:
+            self.gesture = None
+            self.touch_start = None
+            self.dragged = False
+            self.close_menu(False)
+            self.log_exception("Quick reply gesture failed")
+            BulletinHelper.show_error(self.tr(
+                "Не удалось открыть быстрые ответы.", "Could not open quick replies."
+            ))
+            self.release_parent(button)
+        return True
+
+    def release_parent(self, button):
+        parent = button.getParent()
+        if parent is not None:
+            parent.requestDisallowInterceptTouchEvent(False)
+
+    def open_radial_menu(self, fragment, button):
+        activity = fragment.getParentActivity()
+        if activity is None or activity.isFinishing():
+            return False
+        host = activity.findViewById(16908290)
+        if host is None:
+            return False
+        width, height = int(host.getWidth()), int(host.getHeight())
+        if width <= 0 or height <= 0:
+            return False
+
+        context = activity
+        density = context.getResources().getDisplayMetrics().density
+        dp = lambda value: self.dp(context, value)
+        radius = int(min(dp(138), (width - dp(24)) / 2, (height - dp(88)) / 2))
+        if width < dp(240) or radius < dp(112):
+            return False
+
+        from java import jarray, jint
+        host_location = jarray(jint)(2)
+        button_location = jarray(jint)(2)
+        host.getLocationOnScreen(host_location)
+        button.getLocationOnScreen(button_location)
+        anchor_x = int(button_location[0] - host_location[0] + button.getWidth() / 2)
+        anchor_y = int(button_location[1] - host_location[1] + button.getHeight() / 2)
+        cx = max(radius + dp(12), min(width - radius - dp(12), anchor_x))
+        cy = max(radius + dp(18), min(height - radius - dp(18), anchor_y - radius - dp(14)))
+
+        panel = FrameLayout(context)
+        panel.setBackgroundColor(self.signed(0x5c000000))
+        panel.setClickable(False)
+        panel.setFocusable(False)
+        host.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        self.overlay = (host, panel)
+        self.host_origin = (int(host_location[0]), int(host_location[1]))
+
+        surface = self.color("key_windowBackgroundWhite")
+        foreground = self.color("key_windowBackgroundWhiteBlackText")
+        accent = self.color("key_windowBackgroundWhiteBlueText")
+        ring = View(context)
+        ring.setBackground(self.rounded(
+            surface, radius, (accent & 0x00ffffff) | 0x44000000, dp(1)
+        ))
+        ring_size = radius * 2
+        ring_params = FrameLayout.LayoutParams(ring_size, ring_size)
+        ring_params.leftMargin = int(cx - radius)
+        ring_params.topMargin = int(cy - radius)
+        panel.addView(ring, ring_params)
+
+        self.snapshot = self.replies()
+        self.cells = []
+        self.cell_bounds = []
+        self.selected = -1
+        animations = bool(self.get_setting("animations", True))
+        chip_width = min(dp(96), int(radius * 0.66))
+        chip_height = min(dp(48), int(radius * 0.38))
+        chip_radius = dp(16)
+        orbit = radius * 0.76
+
+        for index, reply in enumerate(self.snapshot):
+            angle = -math.pi / 2 + index * math.pi / 3
+            center_x = cx + orbit * math.cos(angle)
+            center_y = cy + orbit * math.sin(angle)
+            cell = TextView(context)
+            cell.setGravity(Gravity.CENTER)
+            cell.setTextSize(12)
+            cell.setMaxLines(2)
+            cell.setEllipsize(TextUtils.TruncateAt.END)
+            cell.setPadding(dp(5), dp(3), dp(5), dp(3))
+            cell.setText(reply if reply.strip() else self.tr("Пусто", "Empty"))
+            cell.setTextColor(self.signed(foreground))
+            cell.setBackground(self.rounded(
+                surface, chip_radius, (foreground & 0x00ffffff) | 0x22000000, dp(1)
+            ))
+            left, top = int(center_x - chip_width / 2), int(center_y - chip_height / 2)
+            params = FrameLayout.LayoutParams(chip_width, chip_height)
+            params.leftMargin, params.topMargin = left, top
+            panel.addView(cell, params)
+            cell.setAlpha(0.0 if animations else 1.0)
+            cell.setScaleX(0.88 if animations else 1.0)
+            cell.setScaleY(0.88 if animations else 1.0)
+            if animations:
+                cell.animate().alpha(1.0).scaleX(1.0).scaleY(1.0).setStartDelay(
+                    index * 18
+                ).setDuration(160).setInterpolator(DecelerateInterpolator()).start()
+            self.cells.append(cell)
+            self.cell_bounds.append((left, top, chip_width, chip_height))
+
+        center_view = TextView(context)
+        center_view.setGravity(Gravity.CENTER)
+        center_view.setTextSize(12)
+        center_view.setMaxLines(3)
+        center_view.setEllipsize(TextUtils.TruncateAt.END)
+        center_view.setPadding(dp(5), dp(3), dp(5), dp(3))
+        center_view.setText(self.tr("Отмена", "Cancel"))
+        center_view.setTextColor(self.signed(accent))
+        core = int(radius * 0.58)
+        center_view.setBackground(self.rounded(
+            surface, core / 2, (accent & 0x00ffffff) | 0x66000000, dp(1)
+        ))
+        center_params = FrameLayout.LayoutParams(core, core)
+        center_params.leftMargin, center_params.topMargin = int(cx - core / 2), int(cy - core / 2)
+        panel.addView(center_view, center_params)
+        self.preview = center_view
+
+        hint = TextView(context)
+        hint.setGravity(Gravity.CENTER)
+        hint.setTextSize(13)
+        hint.setTextColor(self.signed(0xffffffff))
+        hint.setText(self.tr("Проведите к ответу", "Drag to a reply"))
+        hint_params = FrameLayout.LayoutParams(-1, dp(28))
+        hint_params.topMargin = max(0, int(cy - radius - dp(32)))
+        panel.addView(hint, hint_params)
+        self.hint = hint
+
+        # Keep the touch surface at full opacity. Individual chips animate in;
+        # a separate panel fade could be canceled by a fast selection midway.
+        panel.setAlpha(1.0)
+        return True
+
+    def select_cell(self, event):
+        if self.overlay is None:
+            return -1
+        if self.host_origin is None:
+            return -1
+        x = float(event.getRawX() - self.host_origin[0])
+        y = float(event.getRawY() - self.host_origin[1])
+        chosen = -1
+        for index, (left, top, width, height) in enumerate(self.cell_bounds):
+            if (left <= x <= left + width and top <= y <= top + height
+                    and self.snapshot[index].strip()):
+                chosen = index
+                break
+        if chosen != self.selected:
+            foreground = self.color("key_windowBackgroundWhiteBlackText")
+            accent = self.color("key_windowBackgroundWhiteBlueText")
+            surface = self.color("key_windowBackgroundWhite")
+            for index, cell in enumerate(self.cells):
+                selected = index == chosen
+                # A fast drag can cancel a delayed entrance before it finishes.
+                # Restore opacity before applying the selection animation.
+                cell.animate().cancel()
+                cell.setAlpha(1.0)
+                fill = accent if selected else surface
+                stroke = (accent & 0x00ffffff) | (0x99000000 if selected else 0x22000000)
+                cell.setBackground(self.rounded(
+                    fill, self.dp(cell.getContext(), 16), stroke, self.dp(cell.getContext(), 1)
+                ))
+                cell.setTextColor(self.signed(surface if selected else foreground))
+                scale = 1.05 if selected else 1.0
+                duration = 110 if self.get_setting("animations", True) else 0
+                cell.animate().scaleX(scale).scaleY(scale).setDuration(duration).start()
+            self.preview.setText(
+                self.snapshot[chosen] if chosen >= 0 else self.tr("Отмена", "Cancel")
+            )
+            self.preview.setTextColor(self.signed(
+                self.color("key_windowBackgroundWhiteBlueText") if chosen >= 0
+                else self.color("key_windowBackgroundWhiteBlackText")
+            ))
+            self.hint.setText(self.tr("Отпустите для выбора", "Release to select")
+                              if chosen >= 0 else self.tr("Проведите к ответу", "Drag to a reply"))
+            if chosen >= 0 and self.get_setting("haptics", True):
+                self.cells[chosen].performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            self.selected = chosen
+        return chosen
+
+    def show_fallback(self, fragment, composer, gesture):
+        activity = fragment.getParentActivity()
+        if activity is None or activity.isFinishing():
+            return
+        replies = self.replies()
+        visible = [(i, value) for i, value in enumerate(replies) if value.strip()]
+        builder = AlertDialogBuilder(activity)
+        builder.set_title(self.tr("Быстрые ответы", "Quick replies"))
+        if visible:
+            builder.set_items(
+                [value.replace("\n", " ") for _, value in visible],
+                lambda dialog, index: self.insert_reply(gesture, visible[index][0])
+            )
+        else:
+            builder.set_message(self.tr(
+                "Сначала добавьте ответы в настройках плагина.",
+                "Add replies in the plugin settings first."
+            ))
+        builder.set_negative_button(self.tr("Закрыть", "Close"), lambda dialog, which: dialog.dismiss())
+        builder.show()
+
+    def insert_reply(self, gesture, index):
+        fragment, composer, dialog_id, account = gesture
+        replies = self.replies()
+        if index < 0 or index >= len(replies) or not replies[index].strip():
+            return
+        try:
+            if int(fragment.getDialogId()) != dialog_id:
+                return
+            if int(fragment.getCurrentAccount()) != account:
+                return
+            activity = fragment.getParentActivity()
+            if activity is None or activity.isFinishing():
+                return
+            edit_field = composer.getEditField()
+            if edit_field is None:
+                BulletinHelper.show_error(self.tr(
+                    "Поле ввода недоступно.", "The message field is unavailable."
+                ))
+                return
+
+            existing = str(edit_field.getText())
+            empty_draft = not existing.strip()
+            if empty_draft:
+                edit_field.setText(replies[index])
+            else:
+                separator = "" if existing[-1:].isspace() else " "
+                edit_field.append(separator + replies[index])
+
+            if empty_draft and self.get_setting("send_now", False):
+                composer.sendMessage()
+        except Exception:
+            self.log_exception("Could not insert the selected reply")
+            BulletinHelper.show_error(self.tr(
+                "Не удалось вставить ответ.", "Could not insert the reply."
+            ))
+
+    def open_editor(self, context=None):
+        if not self.active:
+            return
+        run_on_ui_thread(lambda: self.show_editor(context), 300)
+
+    def show_editor(self, menu_context=None):
+        if not self.active:
+            return
+        try:
+            fragment = None
+            if isinstance(menu_context, dict):
+                fragment = menu_context.get("fragment")
+            if fragment is None:
+                fragment = get_last_fragment()
+            activity = fragment.getParentActivity() if fragment is not None else None
+            if activity is None and isinstance(menu_context, dict):
+                activity = menu_context.get("context")
+            if activity is None or activity.isFinishing():
+                raise RuntimeError("No active screen")
+
+            dp = lambda value: self.dp(activity, value)
+            scroll = ScrollView(activity)
+            scroll.setFillViewport(False)
+            layout = LinearLayout(activity)
+            layout.setOrientation(LinearLayout.VERTICAL)
+            layout.setPadding(dp(20), dp(10), dp(20), dp(12))
+            scroll.addView(layout, FrameLayout.LayoutParams(-1, -2))
+            fields = []
+            foreground = self.color("key_windowBackgroundWhiteBlackText")
+            accent = self.color("key_windowBackgroundWhiteBlueText")
+            surface = self.color("key_windowBackgroundWhite")
+
+            intro = TextView(activity)
+            intro.setText(self.tr(
+                "Удерживайте кнопку у скрепки и проведите к ответу. Пустые строки не показываются в меню.",
+                "Hold the button beside the attachment icon and drag to a reply. Empty entries are hidden from the menu."
+            ))
+            intro.setTextSize(14)
+            intro.setTextColor(self.signed(foreground))
+            intro.setPadding(0, dp(4), 0, dp(12))
+            layout.addView(intro, LinearLayout.LayoutParams(-1, -2))
+
+            for index, reply in enumerate(self.replies()):
+                heading = TextView(activity)
+                heading.setText(self.tr("Ответ", "Reply") + " " + str(index + 1))
+                heading.setTextSize(13)
+                heading.setTextColor(self.signed(accent))
+                heading.setPadding(dp(2), dp(8), dp(2), dp(5))
+                layout.addView(heading, LinearLayout.LayoutParams(-1, -2))
+
+                field = AndroidEditText(activity)
+                field.setText(reply)
+                field.setHint(self.tr("Введите текст ответа", "Enter reply text"))
+                field.setTextSize(15)
+                field.setTextColor(self.signed(foreground))
+                field.setHintTextColor(self.signed(foreground & 0x66ffffff))
+                field.setGravity(Gravity.TOP | Gravity.START)
+                field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                                   | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
+                field.setSingleLine(False)
+                field.setMinLines(2)
+                field.setMaxLines(5)
+                field.setPadding(dp(12), dp(10), dp(12), dp(10))
+                field.setBackground(self.rounded(
+                    surface, dp(14), (foreground & 0x00ffffff) | 0x33000000, dp(1)
+                ))
+                layout.addView(field, LinearLayout.LayoutParams(-1, -2))
+                fields.append(field)
+
+            builder = AlertDialogBuilder(activity)
+            builder.set_title("TL Quick Reply")
+            builder.set_view(scroll)
+            builder.set_positive_button(
+                self.tr("Сохранить", "Save"),
+                lambda dialog, which: self.save_replies(dialog, fields)
+            )
+            builder.set_negative_button(
+                self.tr("Отмена", "Cancel"), lambda dialog, which: dialog.dismiss()
+            )
+            builder.set_on_dismiss_listener(lambda dialog: self.clear_editor(builder))
+            self.editor_builder = builder
+            builder.show()
+        except Exception:
+            self.log_exception("Could not open the reply editor")
+            BulletinHelper.show_error(self.tr(
+                "Не удалось открыть редактор ответов.", "Could not open the reply editor."
+            ))
+
+    def save_replies(self, dialog, fields):
+        try:
+            for index, field in enumerate(fields):
+                value = str(field.getText())[:MAX_REPLY_LENGTH]
+                self.set_setting("reply_" + str(index), value)
+            dialog.dismiss()
+        except Exception:
+            self.log_exception("Could not save quick replies")
+            BulletinHelper.show_error(self.tr(
+                "Не удалось сохранить ответы.", "Could not save the replies."
+            ))
+
+    def clear_editor(self, builder):
+        if self.editor_builder is builder:
+            self.editor_builder = None
+
+    def cleanup(self):
+        self.gesture = None
+        self.touch_start = None
+        self.dragged = False
+        self.host_origin = None
+        self.close_menu(False)
+        builder = self.editor_builder
+        self.editor_builder = None
+        if builder is not None:
+            try:
+                builder.dismiss()
+            except Exception:
+                self.log_exception("Could not dismiss the reply editor")
+
+        for parent, button, listener in self.buttons:
+            try:
+                button.setOnTouchListener(None)
+                button.setTag(None)
+                parent.requestDisallowInterceptTouchEvent(False)
+                if button.getParent() is parent:
+                    parent.removeView(button)
+            except Exception:
+                self.log_exception("Could not remove an attachment button")
+        self.buttons = []
+
