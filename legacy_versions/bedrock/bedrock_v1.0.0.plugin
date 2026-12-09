@@ -1,0 +1,1397 @@
+"""
+Bedrock - мелочи, на которых держится плагин.
+
+Кэш с TTL, кулдауны, планировщик, настройки, команды и защита от падений.
+Зависимостей нет, из сети ничего не тянет, в чужие классы не лезет.
+
+Ставится как обычная библиотека, подключается через `import bedrock`.
+Писал под себя, но если пригодится - пользуйтесь.
+
+TODO: палитру команд хочу показать в UI, а не только списком в настройках
+TODO: миграции настроек по номеру версии схемы
+"""
+
+import asyncio
+import inspect
+import itertools
+import json
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+__id__ = "bedrock"
+__name__ = "Bedrock"
+__description__ = (
+    "Мини-библиотека для плагинов: кэш с TTL, кулдауны, рейт-лимиты, планировщик, "
+    "async-мост, безопасные настройки, реестр команд, guard'ы и диагностика."
+)
+__author__ = "@aaXnet"
+__version__ = "1.0.0"
+__icon__ = "Kotoktoli_by_fStikBot/0"
+__min_version__ = "13.1.1"
+__sdk_version__ = ">=1.4.4.3"
+__requirements__ = ""
+__category__ = ["libraries"]
+
+try:
+    from base_plugin import BasePlugin, HookResult, HookStrategy
+    HAVE_SDK = True
+except ImportError:
+    BasePlugin = object
+    HookResult = None
+    HookStrategy = None
+    HAVE_SDK = False
+
+_HAS_SDK = HAVE_SDK
+
+
+def _try_import(path):
+    try:
+        return __import__(path, fromlist=["*"])
+    except Exception:
+        return None
+
+
+_android_utils = _try_import("android_utils")
+_file_utils = _try_import("file_utils")
+_plugin_settings = _try_import("plugin_settings")
+_ui_settings = _try_import("ui.settings")
+_bulletin = _try_import("ui.bulletin")
+
+
+class Log:
+    """Логгер с префиксом. В приложении пишет в лог клиента, иначе в stdout."""
+
+    LEVELS = {"debug": 10, "info": 20, "warn": 30, "error": 40, "off": 100}
+
+    def __init__(self, name="bedrock", level="info"):
+        self.name = name
+        self.level = level
+
+    def set_level(self, level):
+        self.level = level if level in self.LEVELS else "info"
+
+    def _emit(self, level, msg, args, tb=False):
+        if self.LEVELS[level] < self.LEVELS.get(self.level, 20):
+            return
+
+        if args:
+            try:
+                text = msg.format(*args)
+            except Exception:
+                text = msg + " " + " ".join(str(a) for a in args)
+        else:
+            text = msg
+
+        line = "[{}] [{}] {}".format(level.upper(), self.name, text)
+        if tb:
+            line += "\n" + traceback.format_exc().rstrip()
+
+        if _android_utils is not None:
+            try:
+                _android_utils.log(line)
+                return
+            except Exception:
+                pass
+        print(line)
+
+    def d(self, msg, *args):
+        self._emit("debug", msg, args)
+
+    def i(self, msg, *args):
+        self._emit("info", msg, args)
+
+    def w(self, msg, *args):
+        self._emit("warn", msg, args)
+
+    def e(self, msg, *args):
+        self._emit("error", msg, args)
+
+    def exc(self, msg, *args):
+        self._emit("error", msg, args, True)
+
+    def debug(self, msg, *args, exc_info=False):
+        self._emit("debug", msg, args, exc_info)
+
+    def info(self, msg, *args, exc_info=False):
+        self._emit("info", msg, args, exc_info)
+
+    def warn(self, msg, *args, exc_info=False):
+        self._emit("warn", msg, args, exc_info)
+
+    def error(self, msg, *args, exc_info=False):
+        self._emit("error", msg, args, exc_info)
+
+    def exception(self, msg, *args):
+        self._emit("error", msg, args, True)
+
+
+_errors = []
+_errors_lock = threading.Lock()
+
+
+def record_error(where, exc):
+    """Складываем ошибку в кольцевой буфер, потом её видно в диагностике."""
+    with _errors_lock:
+        _errors.append((time.time(), "{}: {}: {}".format(where, type(exc).__name__, exc)))
+        del _errors[:-50]
+
+
+def recent_errors(limit=10):
+    with _errors_lock:
+        return [msg for _, msg in _errors[-limit:]]
+
+
+def guard(logger=None, default=None, where=None):
+    """
+    Оборачивает функцию так, чтобы её падение не роняло клиент.
+    Всё, что улетело в исключение, уходит в лог и в буфер ошибок.
+
+        @guard(log, default=None)
+        def on_something(x): ...
+    """
+    def decorator(func):
+        name = where or getattr(func, "__name__", "callable")
+
+        if asyncio.iscoroutinefunction(func):
+            async def awrapper(*a, **kw):
+                try:
+                    return await func(*a, **kw)
+                except Exception as exc:
+                    record_error(name, exc)
+                    if logger:
+                        logger.exc("упало в '{}'", name)
+                    return default
+            return awrapper
+
+        def wrapper(*a, **kw):
+            try:
+                return func(*a, **kw)
+            except Exception as exc:
+                record_error(name, exc)
+                if logger:
+                    logger.exc("упало в '{}'", name)
+                return default
+
+        return wrapper
+    return decorator
+
+
+def safe_call(func, *args, default=None, logger=None, **kwargs):
+    """Вызвать и не подавиться ошибкой. По сути guard, но без декоратора."""
+    try:
+        return func(*args, **kwargs)
+    except Exception as exc:
+        record_error(getattr(func, "__name__", "callable"), exc)
+        if logger:
+            logger.exc("упало в '{}'", getattr(func, "__name__", "callable"))
+        return default
+
+
+def cache_dir():
+    """Каталог кэша: спрашиваем у file_utils, дальше фолбэки."""
+    path = None
+    if _file_utils is not None and hasattr(_file_utils, "get_cache_dir"):
+        path = safe_call(_file_utils.get_cache_dir)
+    if not path:
+        base = None
+        if _file_utils is not None and hasattr(_file_utils, "get_plugins_dir"):
+            base = safe_call(_file_utils.get_plugins_dir)
+        path = os.path.join(base or os.environ.get("TMPDIR") or "/tmp", "cache")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except Exception:
+        path = os.environ.get("TMPDIR") or "/tmp"
+    return path
+
+
+_missing = object()
+
+
+class Settings:
+    """
+    Настройки плагина. Пишем в plugin_settings, дублируем в json рядом с кэшем -
+    так значения не теряются на старых сборках, где plugin_settings капризничает.
+    Из описания настроек же собирается экран в настройках плагина.
+    """
+
+    def __init__(self, plugin_id, logger=None):
+        self.plugin_id = plugin_id
+        self.log = logger or Log(plugin_id + ".settings")
+        self._schema = {}
+        self._values = {}
+        self._callbacks = {}
+        self._lock = threading.RLock()
+        self._path = os.path.join(cache_dir(), "bedrock_settings_{}.json".format(plugin_id))
+        self._disk = self._read_disk()
+
+    def _read_disk(self):
+        try:
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_disk(self):
+        try:
+            with open(self._path, "w", encoding="utf-8") as f:
+                json.dump(self._values, f, ensure_ascii=False)
+        except Exception as exc:
+            record_error("settings.write", exc)
+
+    def _backend_get(self, key, default):
+        if _plugin_settings is not None and hasattr(_plugin_settings, "get_setting"):
+            value = safe_call(_plugin_settings.get_setting, self.plugin_id, key, _missing)
+            if value is not _missing and value is not None:
+                return value
+        if key in self._disk:
+            return self._disk[key]
+        return default
+
+    def _backend_set(self, key, value):
+        if _plugin_settings is not None and hasattr(_plugin_settings, "set_setting"):
+            safe_call(_plugin_settings.set_setting, self.plugin_id, key, value)
+        self._values[key] = value
+        self._disk[key] = value
+        self._write_disk()
+
+    def register(self, key, default, kind="text", title=None, subtext=None,
+                 icon=None, options=None):
+        with self._lock:
+            self._schema[key] = {
+                "default": default,
+                "kind": kind,
+                "title": title or key,
+                "subtext": subtext,
+                "icon": icon,
+                "options": options or [],
+            }
+            if key not in self._values:
+                self._values[key] = self._backend_get(key, default)
+        return self
+
+    def get(self, key, default=_missing):
+        with self._lock:
+            if key in self._values:
+                return self._values[key]
+            spec = self._schema.get(key)
+            fallback = default if default is not _missing else (spec or {}).get("default")
+            value = self._backend_get(key, fallback)
+            self._values[key] = value
+            return value
+
+    def set(self, key, value, notify=True):
+        with self._lock:
+            self._backend_set(key, value)
+            callbacks = list(self._callbacks.get(key, ()))
+        if notify:
+            for cb in callbacks:
+                safe_call(cb, value, logger=self.log)
+
+    def toggle(self, key):
+        value = not bool(self.get(key))
+        self.set(key, value)
+        return value
+
+    def on_change(self, key, callback):
+        self._callbacks.setdefault(key, []).append(callback)
+        return callback
+
+    def all(self):
+        with self._lock:
+            return {k: self.get(k) for k in self._schema}
+
+    def schema(self):
+        return dict(self._schema)
+
+    def as_dict(self):
+        return {"plugin_id": self.plugin_id, "values": self.all()}
+
+    def build_entries(self):
+        """Собирает список компонентов ui.settings по описанию настроек."""
+        if _ui_settings is None:
+            return []
+
+        entries = []
+        for key, spec in self._schema.items():
+            kwargs = {"key": key, "default": spec["default"], "text": spec["title"]}
+            if spec.get("subtext"):
+                kwargs["subtext"] = spec["subtext"]
+            if spec.get("icon"):
+                kwargs["icon"] = spec["icon"]
+            try:
+                if spec["kind"] == "switch":
+                    entries.append(_ui_settings.Switch(**kwargs))
+                elif spec["kind"] == "selector":
+                    entries.append(_ui_settings.Selector(items=list(spec["options"]), **kwargs))
+                elif spec["kind"] == "header":
+                    entries.append(_ui_settings.Header(text=spec["title"]))
+                elif spec["kind"] == "divider":
+                    entries.append(_ui_settings.Divider())
+                else:
+                    entries.append(_ui_settings.Input(**kwargs))
+            except Exception as exc:
+                # бывает, что в сборке нет какого-то контрола - пропускаем, не падаем
+                record_error("settings.entry." + key, exc)
+        return entries
+
+
+class Store:
+    """
+    key-value с TTL. Бэкенды: memory (по умолчанию), file и sqlite.
+    file - когда данные должны пережить перезапуск, sqlite - когда записей много.
+    Это кэш, не сейф: значения лежат открытым текстом.
+    """
+
+    BACKENDS = ("memory", "file", "sqlite")
+
+    def __init__(self, name="store", backend="auto", default_ttl=None):
+        self.name = name
+        self.default_ttl = default_ttl
+        self.backend = backend if backend in self.BACKENDS else "memory"
+        self._lock = threading.RLock()
+        self._mem = {}
+        self._conn = None
+        self._path = None
+
+        if backend == "auto":
+            self.backend = "memory"
+
+        if self.backend == "file":
+            self._path = os.path.join(cache_dir(), "bedrock_{}.json".format(name))
+            if not self._load_file():
+                self.backend = "memory"
+        elif self.backend == "sqlite":
+            if not self._open_sqlite():
+                # sqlite почему-то не взлетел, переезжаем на файл
+                self.backend = "file"
+                self._path = os.path.join(cache_dir(), "bedrock_{}.json".format(name))
+                self._load_file()
+
+    def _open_sqlite(self):
+        try:
+            import sqlite3
+
+            self._path = os.path.join(cache_dir(), "bedrock_{}.db".format(self.name))
+            self._conn = sqlite3.connect(self._path, check_same_thread=False)
+            self._conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, exp REAL)")
+            self._conn.commit()
+            return True
+        except Exception as exc:
+            record_error("store.sqlite", exc)
+            self._conn = None
+            return False
+
+    def _load_file(self):
+        try:
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for key, item in data.items():
+                self._mem[key] = (item.get("v"), item.get("exp"))
+            return True
+        except FileNotFoundError:
+            return True
+        except Exception as exc:
+            record_error("store.file", exc)
+            return False
+
+    def _flush_file(self):
+        if self.backend != "file" or not self._path:
+            return
+        try:
+            payload = {k: {"v": v, "exp": exp} for k, (v, exp) in self._mem.items()}
+            with open(self._path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+        except Exception as exc:
+            record_error("store.flush", exc)
+
+    def set(self, key, value, ttl=None):
+        ttl = self.default_ttl if ttl is None else ttl
+        exp = (time.time() + ttl) if ttl else None
+
+        with self._lock:
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO kv (k, v, exp) VALUES (?, ?, ?)",
+                        (key, json.dumps(value, ensure_ascii=False), exp),
+                    )
+                    self._conn.commit()
+                    return
+                except Exception as exc:
+                    record_error("store.sqlite.set", exc)
+
+            self._mem[key] = (value, exp)
+            self._flush_file()
+
+    def get(self, key, default=None):
+        with self._lock:
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    row = self._conn.execute("SELECT v, exp FROM kv WHERE k = ?", (key,)).fetchone()
+                except Exception as exc:
+                    record_error("store.sqlite.get", exc)
+                    row = None
+                if row is None:
+                    return default
+                value, exp = json.loads(row[0]), row[1]
+                if exp and exp < time.time():
+                    self.delete(key)
+                    return default
+                return value
+
+            item = self._mem.get(key)
+            if item is None:
+                return default
+            value, exp = item
+            if exp and exp < time.time():
+                self._mem.pop(key, None)
+                self._flush_file()
+                return default
+            return value
+
+    def has(self, key):
+        marker = object()
+        return self.get(key, marker) is not marker
+
+    def delete(self, key):
+        with self._lock:
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    self._conn.execute("DELETE FROM kv WHERE k = ?", (key,))
+                    self._conn.commit()
+                    return
+                except Exception as exc:
+                    record_error("store.sqlite.delete", exc)
+            self._mem.pop(key, None)
+            self._flush_file()
+
+    def clear(self):
+        with self._lock:
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    self._conn.execute("DELETE FROM kv")
+                    self._conn.commit()
+                    return
+                except Exception as exc:
+                    record_error("store.sqlite.clear", exc)
+            self._mem.clear()
+            self._flush_file()
+
+    def purge_expired(self):
+        now = time.time()
+
+        with self._lock:
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    cur = self._conn.execute("DELETE FROM kv WHERE exp IS NOT NULL AND exp < ?", (now,))
+                    self._conn.commit()
+                    return cur.rowcount or 0
+                except Exception as exc:
+                    record_error("store.sqlite.purge", exc)
+                    return 0
+
+            dead = [k for k, (_, exp) in self._mem.items() if exp and exp < now]
+            for key in dead:
+                self._mem.pop(key, None)
+            if dead:
+                self._flush_file()
+            return len(dead)
+
+    def stats(self):
+        with self._lock:
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    total = self._conn.execute("SELECT COUNT(*) FROM kv").fetchone()[0]
+                except Exception:
+                    total = 0
+            else:
+                total = len(self._mem)
+            return {"name": self.name, "backend": self.backend, "keys": total}
+
+    def get_or_set(self, key, factory, ttl=None):
+        marker = object()
+        value = self.get(key, marker)
+        if value is marker:
+            value = factory()
+            self.set(key, value, ttl)
+        return value
+
+    def close(self):
+        if self._conn is not None:
+            safe_call(self._conn.close)
+
+
+def cached(store, ttl=60.0, key=None):
+    """
+    Мемоизация в Store. Работает и с обычными функциями, и с async.
+
+        @cached(kit.store("api"), ttl=300)
+        def profile(uid): ...
+    """
+    def decorator(func):
+        def make_key(args, kwargs):
+            if key:
+                return key(*args, **kwargs)
+            parts = [getattr(func, "__module__", ""), getattr(func, "__name__", "fn")]
+            parts += [repr(a) for a in args]
+            parts += ["{}={!r}".format(k, v) for k, v in sorted(kwargs.items())]
+            return ":".join(parts)
+
+        if asyncio.iscoroutinefunction(func):
+            async def awrap(*args, **kwargs):
+                k = make_key(args, kwargs)
+                value = store.get(k, _missing)
+                if value is not _missing:
+                    return value
+                value = await func(*args, **kwargs)
+                store.set(k, value, ttl)
+                return value
+            return awrap
+
+        def wrap(*args, **kwargs):
+            k = make_key(args, kwargs)
+            value = store.get(k, _missing)
+            if value is not _missing:
+                return value
+            value = func(*args, **kwargs)
+            store.set(k, value, ttl)
+            return value
+        return wrap
+    return decorator
+
+
+def once(store, key, ttl=None):
+    """Первый вызов - True, дальше False. Для одноразовых подсказок и миграций."""
+    if store.has(key):
+        return False
+    store.set(key, True, ttl)
+    return True
+
+
+class Cooldown:
+    """
+    Не чаще раза в N секунд на каждый ключ.
+
+        if not cd.hit("cmd:%s" % uid, 3):
+            return "подожди"
+    """
+
+    def __init__(self, store=None):
+        self._store = store or Store("cooldown", backend="memory")
+        self._lock = threading.RLock()
+
+    def left(self, key, seconds):
+        last = self._store.get("cd:" + key) or 0
+        return max(0.0, seconds - (time.time() - last))
+
+    def hit(self, key, seconds):
+        with self._lock:
+            if self.left(key, seconds) > 0:
+                return False
+            self._store.set("cd:" + key, time.time(), ttl=max(seconds * 3, 60))
+            return True
+
+    def reset(self, key):
+        self._store.delete("cd:" + key)
+
+    def peek(self, key, seconds):
+        return self.left(key, seconds) <= 0
+
+
+class RateLimiter:
+    """Скользящее окно: не больше limit событий за window секунд."""
+
+    def __init__(self, limit=10, window=60.0):
+        self.limit = max(1, int(limit))
+        self.window = float(window)
+        self._hits = {}
+        self._lock = threading.RLock()
+
+    def allow(self, key="default"):
+        now = time.time()
+        with self._lock:
+            hits = [t for t in self._hits.get(key, ()) if now - t < self.window]
+            if len(hits) >= self.limit:
+                self._hits[key] = hits
+                return False
+            hits.append(now)
+            self._hits[key] = hits
+            return True
+
+    def count(self, key="default"):
+        now = time.time()
+        with self._lock:
+            hits = [t for t in self._hits.get(key, ()) if now - t < self.window]
+            self._hits[key] = hits
+            return len(hits)
+
+    def wait_time(self, key="default"):
+        with self._lock:
+            hits = self._hits.get(key) or []
+            if len(hits) < self.limit:
+                return 0.0
+            return max(0.0, self.window - (time.time() - hits[0]))
+
+    def reset(self, key=None):
+        with self._lock:
+            if key is None:
+                self._hits.clear()
+            else:
+                self._hits.pop(key, None)
+
+
+class Throttle:
+    """Тупо: не чаще одного раза в interval секунд."""
+
+    def __init__(self, interval=1.0):
+        self.interval = float(interval)
+        self._last = {}
+        self._lock = threading.RLock()
+
+    def ready(self, key="default"):
+        now = time.time()
+        with self._lock:
+            if now - self._last.get(key, 0) < self.interval:
+                return False
+            self._last[key] = now
+            return True
+
+
+class Retry:
+    """Повторы с растущей паузой."""
+
+    def __init__(self, attempts=3, delay=0.5, factor=2.0, max_delay=10.0,
+                 exceptions=(Exception,), logger=None):
+        self.attempts = max(1, int(attempts))
+        self.delay = float(delay)
+        self.factor = float(factor)
+        self.max_delay = float(max_delay)
+        self.exceptions = exceptions
+        self.log = logger
+
+    def run(self, func, *args, **kwargs):
+        pause = self.delay
+        last = None
+        for n in range(1, self.attempts + 1):
+            try:
+                return func(*args, **kwargs)
+            except self.exceptions as exc:
+                last = exc
+                if self.log:
+                    self.log.warn("попытка {}/{} не удалась: {}", n, self.attempts, exc)
+                if n < self.attempts:
+                    time.sleep(pause)
+                    pause = min(pause * self.factor, self.max_delay)
+        raise last
+
+    async def run_async(self, factory):
+        pause = self.delay
+        last = None
+        for n in range(1, self.attempts + 1):
+            try:
+                return await factory()
+            except self.exceptions as exc:
+                last = exc
+                if n < self.attempts:
+                    await asyncio.sleep(pause)
+                    pause = min(pause * self.factor, self.max_delay)
+        raise last
+
+
+class _Job:
+    def __init__(self, when, seq, fn, interval=None, name=""):
+        self.when = when
+        self.seq = seq
+        self.fn = fn
+        self.interval = interval
+        self.name = name
+
+    def __lt__(self, other):
+        return (self.when, self.seq) < (other.when, other.seq)
+
+
+class Scheduler:
+    """
+    Один поток на все периодические задачи. Падение одной задачки
+    не останавливает остальные - просто пишем в лог и живём дальше.
+    """
+
+    def __init__(self, logger=None):
+        self.log = logger or Log("bedrock.scheduler")
+        self._jobs = []
+        self._seq = itertools.count()
+        self._cv = threading.Condition()
+        self._thread = None
+        self._running = False
+
+    def every(self, seconds, fn, name=""):
+        job = _Job(time.time() + seconds, next(self._seq), fn, float(seconds),
+                   name or getattr(fn, "__name__", "job"))
+        with self._cv:
+            self._jobs.append(job)
+            self._cv.notify()
+        return job
+
+    def after(self, seconds, fn, name=""):
+        job = _Job(time.time() + seconds, next(self._seq), fn, None,
+                   name or getattr(fn, "__name__", "job"))
+        with self._cv:
+            self._jobs.append(job)
+            self._cv.notify()
+        return job
+
+    def cancel(self, job):
+        with self._cv:
+            if job in self._jobs:
+                self._jobs.remove(job)
+
+    def start(self):
+        with self._cv:
+            if self._running:
+                return self
+            self._running = True
+            self._thread = threading.Thread(target=self._loop, name="bedrock-scheduler", daemon=True)
+            self._thread.start()
+        return self
+
+    def _loop(self):
+        while True:
+            with self._cv:
+                if not self._running:
+                    return
+                if not self._jobs:
+                    self._cv.wait(1.0)
+                    continue
+                job = min(self._jobs)
+                wait = job.when - time.time()
+                if wait > 0:
+                    self._cv.wait(min(wait, 1.0))
+                    continue
+                if job.interval is None:
+                    self._jobs.remove(job)
+                else:
+                    job.when = time.time() + job.interval
+
+            try:
+                job.fn()
+            except Exception as exc:
+                record_error("scheduler." + job.name, exc)
+                self.log.exc("задача '{}' упала", job.name)
+
+    def stop(self):
+        with self._cv:
+            self._running = False
+            self._jobs.clear()
+            self._cv.notify_all()
+
+    stop_all = stop
+
+    def jobs(self):
+        with self._cv:
+            return [j.name + " (каждые {}с)".format(j.interval) if j.interval else j.name
+                    for j in self._jobs]
+
+
+class AsyncBridge:
+    """
+    Свой поток с event loop, чтобы корутины не тормозили интерфейс.
+    Если стоит zwylib - берём его async_manager, второй loop нам не нужен.
+    """
+
+    def __init__(self, logger=None):
+        self.log = logger or Log("bedrock.async")
+        self._loop = None
+        self._thread = None
+        self._lock = threading.RLock()
+        self._zwylib = _try_import("zwylib")
+
+    @property
+    def loop(self):
+        manager = getattr(self._zwylib, "async_manager", None) if self._zwylib else None
+        if manager is not None and getattr(manager, "loop", None) is not None:
+            return manager.loop
+        self._ensure()
+        return self._loop
+
+    def _ensure(self):
+        with self._lock:
+            if self._loop is not None and self._loop.is_running():
+                return
+            self._loop = asyncio.new_event_loop()
+            self._thread = threading.Thread(target=self._run_loop, name="bedrock-async", daemon=True)
+            self._thread.start()
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def run(self, coro):
+        loop = self.loop
+        if loop is None:
+            coro.close()
+            raise RuntimeError("нет event loop")
+        return asyncio.run_coroutine_threadsafe(coro, loop)
+
+    def spawn(self, coro, done=None):
+        try:
+            future = self.run(coro)
+        except Exception as exc:
+            record_error("async.spawn", exc)
+            self.log.exc("не смог запустить корутину")
+            return None
+
+        def report(fut):
+            try:
+                result = fut.result()
+            except Exception as exc:
+                record_error("async.task", exc)
+                self.log.exc("корутина завершилась ошибкой")
+                return
+            if done:
+                safe_call(done, result, logger=self.log)
+
+        future.add_done_callback(report)
+        return future
+
+    def call_on_loop(self, fn, *args):
+        loop = self.loop
+        if loop is None:
+            return safe_call(fn, *args, logger=self.log)
+        loop.call_soon_threadsafe(lambda: safe_call(fn, *args, logger=self.log))
+
+    def stop(self):
+        with self._lock:
+            if self._loop is not None and self._thread is not None and self._thread.is_alive():
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._thread.join(timeout=2)
+                self._loop = None
+                self._thread = None
+
+
+def post_ui(fn, *args, delay=0):
+    """В UI-поток. Если SDK нет - просто вызываем."""
+    if _android_utils is not None and hasattr(_android_utils, "run_on_ui_thread"):
+        try:
+            return _android_utils.run_on_ui_thread(lambda: safe_call(fn, *args), delay=delay)
+        except TypeError:
+            return _android_utils.run_on_ui_thread(lambda: safe_call(fn, *args))
+        except Exception as exc:
+            record_error("ui.post", exc)
+    return safe_call(fn, *args)
+
+
+class Command:
+    def __init__(self, name, handler, plugin_id, aliases=None, help="", cooldown=0.0, hidden=False):
+        self.name = name
+        self.handler = handler
+        self.plugin_id = plugin_id
+        self.aliases = list(aliases or [])
+        self.help = help
+        self.cooldown = cooldown
+        self.hidden = hidden
+
+    @property
+    def names(self):
+        return [self.name] + self.aliases
+
+    def __repr__(self):
+        return "<Command {}>".format(self.name)
+
+
+class Dispatcher:
+    """
+    Реестр команд плагина. Свой префикс, свои алиасы, свои кулдауны -
+    ничего общего с чужими библиотеками команд, пересечений не будет.
+
+        dp = Dispatcher("my_plugin", prefix="!")
+
+        @dp.command("ping", help="проверка связи")
+        def ping():
+            return "pong"
+    """
+
+    def __init__(self, plugin_id, prefix=".", logger=None):
+        self.plugin_id = plugin_id
+        self.prefix = prefix or "."
+        self.log = logger or Log(plugin_id + ".cmds")
+        self.commands = {}
+        self.cooldown = Cooldown()
+        self._lock = threading.RLock()
+
+    def command(self, name, aliases=None, help="", cooldown=0.0, hidden=False):
+        def decorator(func):
+            cmd = Command(name, func, self.plugin_id, aliases, help, cooldown, hidden)
+            self.register(cmd)
+            return cmd
+        return decorator
+
+    def register(self, cmd):
+        with self._lock:
+            for alias in cmd.names:
+                owner = self.commands.get(alias)
+                if owner is not None and owner is not cmd:
+                    raise ValueError("команда '{}' уже занята в '{}'".format(alias, self.plugin_id))
+            for alias in cmd.names:
+                self.commands[alias] = cmd
+
+    def unregister(self, name):
+        with self._lock:
+            cmd = self.commands.get(name)
+            if cmd is None:
+                return
+            for alias in cmd.names:
+                self.commands.pop(alias, None)
+
+    def clear(self):
+        with self._lock:
+            self.commands.clear()
+
+    def parse(self, text):
+        if not text or not text.startswith(self.prefix):
+            return None
+        body = text[len(self.prefix):].strip()
+        if not body:
+            return None
+        head, _, rest = body.partition(" ")
+        cmd = self.commands.get(head.lower())
+        if cmd is None:
+            return None
+        return cmd, rest.strip()
+
+    def handle_text(self, text):
+        parsed = self.parse(text)
+        if parsed is None:
+            return None
+
+        cmd, rest = parsed
+        if cmd.cooldown:
+            key = "{}:{}".format(self.plugin_id, cmd.name)
+            if not self.cooldown.hit(key, cmd.cooldown):
+                return "Слишком часто. Подожди ещё {:.1f} с.".format(self.cooldown.left(key, cmd.cooldown))
+
+        try:
+            # обработчик может принимать аргументы, а может и нет - пробуем оба варианта
+            result = cmd.handler(rest) if rest else cmd.handler()
+        except TypeError:
+            try:
+                result = cmd.handler(rest)
+            except Exception as exc:
+                record_error("cmd." + cmd.name, exc)
+                self.log.exc("команда '{}' упала", cmd.name)
+                return "Ошибка в команде «{}»".format(cmd.name)
+        except Exception as exc:
+            record_error("cmd." + cmd.name, exc)
+            self.log.exc("команда '{}' упала", cmd.name)
+            return "Ошибка в команде «{}»".format(cmd.name)
+
+        return result if isinstance(result, str) else None
+
+    def palette(self, query=""):
+        query = (query or "").lower()
+        items = []
+        for name, cmd in sorted(self.commands.items()):
+            if cmd.hidden or name != cmd.name:
+                continue
+            if query and query not in name.lower() and query not in cmd.help.lower():
+                continue
+            items.append((self.prefix + name, cmd.help))
+        return items
+
+    def conflicts(self, other):
+        mine = {n for n, c in self.commands.items() if c.plugin_id == self.plugin_id}
+        theirs = {n for n, c in other.commands.items() if c.plugin_id == other.plugin_id}
+        return sorted(mine & theirs)
+
+
+class _Registry:
+    def __init__(self):
+        self._items = {}
+        self._lock = threading.RLock()
+
+    def add(self, dispatcher):
+        with self._lock:
+            self._items[dispatcher.plugin_id] = dispatcher
+
+    def remove(self, plugin_id):
+        with self._lock:
+            self._items.pop(plugin_id, None)
+
+    def all(self):
+        with self._lock:
+            return list(self._items.values())
+
+    def palette(self, query=""):
+        out = []
+        for dp in self.all():
+            for name, help_text in dp.palette(query):
+                out.append((name, help_text, dp.plugin_id))
+        return out
+
+    def conflicts(self):
+        """Кто с кем не поделил имя команды."""
+        found = []
+        items = self.all()
+        for i, left in enumerate(items):
+            for right in items[i + 1:]:
+                for name in left.conflicts(right):
+                    found.append((name, left.plugin_id, right.plugin_id))
+        return found
+
+
+REGISTRY = _Registry()
+
+
+class HookGuard:
+    """
+    Все хуки плагина в одном месте: снимаются разом при выгрузке,
+    и ничего не импортируется из Xposed до того, как оно реально понадобится.
+    """
+
+    def __init__(self, plugin_id, logger=None):
+        self.plugin_id = plugin_id
+        self.log = logger or Log(plugin_id + ".hooks")
+        self._unhooks = []
+        self._lock = threading.RLock()
+
+    def add(self, unhook):
+        if unhook is not None:
+            with self._lock:
+                self._unhooks.append(unhook)
+        return unhook
+
+    def track(self, fn, *args, **kwargs):
+        return self.add(safe_call(fn, *args, **kwargs, logger=self.log))
+
+    def _helper(self):
+        mod = _try_import("zwylib")
+        if mod is None:
+            self.log.warn("хуки недоступны: нет zwylib.HookUtils")
+            return None
+        return mod
+
+    def before(self, member, callback, **kwargs):
+        mod = self._helper()
+        return self.track(mod.HookUtils.hook_before, member, callback, **kwargs) if mod else None
+
+    def after(self, member, callback, **kwargs):
+        mod = self._helper()
+        return self.track(mod.HookUtils.hook_after, member, callback, **kwargs) if mod else None
+
+    def replace(self, member, callback, **kwargs):
+        mod = self._helper()
+        return self.track(mod.HookUtils.hook_replace, member, callback, **kwargs) if mod else None
+
+    def unhook_all(self):
+        with self._lock:
+            unhooks, self._unhooks = self._unhooks, []
+        for unhook in unhooks:
+            safe_call(getattr(unhook, "unhook", lambda: None))
+        if unhooks:
+            self.log.d("снято хуков: {}", len(unhooks))
+
+    def count(self):
+        with self._lock:
+            return len(self._unhooks)
+
+
+def truncate(text, limit=120, ellipsis="…"):
+    text = "" if text is None else str(text)
+    return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + ellipsis
+
+
+def human_bytes(size):
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if abs(size) < 1024.0:
+            return "%.0f %s" % (size, unit) if unit == "Б" else "%.1f %s" % (size, unit)
+        size /= 1024.0
+    return "%.1f ПБ" % size
+
+
+def human_duration(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return "%d с" % seconds
+    if seconds < 3600:
+        return "%d мин %d с" % (seconds // 60, seconds % 60)
+    return "%d ч %d мин" % (seconds // 3600, seconds % 3600 // 60)
+
+
+def plural_ru(number, one, few, many):
+    number = abs(int(number))
+    if number % 10 == 1 and number % 100 != 11:
+        return one
+    if 2 <= number % 10 <= 4 and not 12 <= number % 100 <= 14:
+        return few
+    return many
+
+
+def split_args(text):
+    """Разбор аргументов с кавычками: a "b c" d -> ['a', 'b c', 'd']"""
+    try:
+        import shlex
+        return shlex.split(text or "")
+    except Exception:
+        return (text or "").split()
+
+
+def version_tuple(value):
+    parts = []
+    for chunk in re.split(r"[.\-_+ ]", str(value or "")):
+        m = re.match(r"^(\d+)", chunk)
+        if m:
+            parts.append(int(m.group(1)))
+    return tuple(parts) or (0,)
+
+
+def version_at_least(current, required):
+    """Сравнение версий без packaging, чтобы не тащить зависимость."""
+    left, right = list(version_tuple(current)), list(version_tuple(required))
+    length = max(len(left), len(right))
+    left += [0] * (length - len(left))
+    right += [0] * (length - len(right))
+    return tuple(left) >= tuple(right)
+
+
+class Stopwatch:
+    """with Stopwatch() as sw: ... потом sw.ms"""
+
+    def __init__(self):
+        self.started = 0.0
+        self.ms = 0.0
+
+    def __enter__(self):
+        self.started = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.ms = (time.perf_counter() - self.started) * 1000
+        return False
+
+
+_stores = {}
+_stores_lock = threading.RLock()
+
+_STORES = _stores
+_STORES_LOCK = _stores_lock
+
+
+def diagnostics(logger=None):
+    """Снимок состояния: что в кэше, какие команды, что падало."""
+    return {
+        "version": __version__,
+        "sdk_available": _HAS_SDK,
+        "python": sys.version.split()[0],
+        "cache_dir": cache_dir(),
+        "stores": [store.stats() for store in _stores.values()],
+        "dispatchers": {dp.plugin_id: len(dp.commands) for dp in REGISTRY.all()},
+        "conflicts": REGISTRY.conflicts(),
+        "recent_errors": recent_errors(),
+    }
+
+
+def diagnostics_text():
+    info = diagnostics()
+    sdk = "есть" if info["sdk_available"] else "нет"
+
+    lines = [
+        "Bedrock {} · SDK: {} · Python {}".format(info["version"], sdk, info["python"]),
+        "Кэш: " + info["cache_dir"],
+    ]
+    if info["stores"]:
+        lines.append("Хранилища: " + ", ".join(
+            "{}({}, {})".format(s["name"], s["backend"], s["keys"]) for s in info["stores"]))
+    if info["dispatchers"]:
+        lines.append("Команды: " + ", ".join("{}: {}".format(k, v) for k, v in info["dispatchers"].items()))
+
+    for name, left, right in info["conflicts"]:
+        lines.append("⚠️ Конфликт команды '{}': {} ↔ {}".format(name, left, right))
+
+    if info["recent_errors"]:
+        lines.append("Последние ошибки:")
+        for err in info["recent_errors"][-5:]:
+            lines.append("  · " + truncate(err, 160))
+
+    return "\n".join(lines)
+
+
+def notify(text, kind="info"):
+    """Бюллетень клиента. Если бюллетеней нет - просто лог."""
+    helper = getattr(_bulletin, "BulletinHelper", None) if _bulletin is not None else None
+    if helper is not None:
+        names = {"info": "show_info", "error": "show_error", "success": "show_success"}
+        fn = getattr(helper, names.get(kind, "show_info"), None) or getattr(helper, "show_info", None)
+        if fn is not None:
+            safe_call(fn, text)
+            return
+    Log("bedrock.notify").info(text)
+
+
+class Kit:
+    """
+    Всё хозяйство одного плагина в одном объекте.
+
+        kit = bedrock.kit(__id__, prefix=".")
+        kit.settings.register("notify", True, kind="switch", title="Уведомления")
+
+        @kit.command("ping", help="проверка связи")
+        def ping():
+            return "pong"
+    """
+
+    def __init__(self, plugin_id, prefix="."):
+        self.plugin_id = plugin_id
+        self.log = Log(plugin_id)
+        self.settings = Settings(plugin_id, self.log)
+        self.cooldown = Cooldown()
+        self.rate_limit = RateLimiter()
+        self.scheduler = Scheduler(self.log)
+        self.async_bridge = AsyncBridge(self.log)
+        self.hooks = HookGuard(plugin_id, self.log)
+        self.dispatcher = Dispatcher(plugin_id, prefix, self.log)
+        self._stores = {}
+        self._installed = False
+
+    def store(self, name="cache", backend="memory", default_ttl=None):
+        key = self.plugin_id + ":" + name
+        with _stores_lock:
+            if key not in self._stores:
+                store = Store("{}_{}".format(self.plugin_id, name), backend, default_ttl)
+                self._stores[key] = store
+                _stores[key] = store
+            return self._stores[key]
+
+    def command(self, name, aliases=None, help="", cooldown=0.0, hidden=False):
+        def decorator(func):
+            cmd = self.dispatcher.command(name, aliases, help, cooldown, hidden)(func)
+            REGISTRY.add(self.dispatcher)
+            return cmd
+        return decorator
+
+    def install(self):
+        """Из on_plugin_load. Второй раз ничего не делает."""
+        if self._installed:
+            return self
+        self._installed = True
+        if self.dispatcher.commands:
+            REGISTRY.add(self.dispatcher)
+        self.scheduler.start()
+        self.log.d("Bedrock установлен для '{}'", self.plugin_id)
+        return self
+
+    def shutdown(self):
+        """Из on_plugin_unload: хуки, задачи, реестр, хранилища."""
+        self.hooks.unhook_all()
+        self.scheduler.stop()
+        self.async_bridge.stop()
+        self.dispatcher.clear()
+        REGISTRY.remove(self.plugin_id)
+        for store in self._stores.values():
+            store.close()
+        self._stores.clear()
+        self._installed = False
+        self.log.d("Bedrock выгружен для '{}'", self.plugin_id)
+
+    def send_hook(self, account, params):
+        """Готовый on_send_message_hook: разобрал команду, заменил текст, вернул результат."""
+        text = getattr(params, "message", None)
+        if not isinstance(text, str):
+            return HookResult() if _HAS_SDK else None
+
+        reply = self.dispatcher.handle_text(text)
+        if reply is None:
+            return HookResult() if _HAS_SDK else None
+
+        if _HAS_SDK:
+            params.message = reply
+            return HookResult(strategy=HookStrategy.MODIFY_FINAL, params=params)
+        return reply
+
+    def diagnostics(self):
+        return diagnostics_text()
+
+
+_kits = {}
+_kits_lock = threading.RLock()
+
+_KITS = _kits
+_KITS_LOCK = _kits_lock
+
+
+def kit(plugin_id=None, prefix="."):
+    """Комплект для плагина. Без id - пробуем понять по стеку, из какого файла звали."""
+    if plugin_id is None:
+        plugin_id = _plugin_id_from_stack() or "unnamed"
+    with _kits_lock:
+        if plugin_id not in _kits:
+            _kits[plugin_id] = Kit(plugin_id, prefix)
+        return _kits[plugin_id]
+
+
+def _plugin_id_from_stack():
+    """Имя файла, откуда пришли, без каталогов. Хитрее не надо."""
+    try:
+        for frame in inspect.stack()[2:12]:
+            base = os.path.basename(frame.filename)
+            if base.startswith("<") or base in ("Bedrock.plugin", "bedrock.py"):
+                continue
+            return os.path.splitext(base)[0]
+    except Exception as exc:
+        record_error("kit.stack", exc)
+    return None
+
+
+class Bedrock(BasePlugin):
+    """Сам плагин: включается один раз, показывает диагностику в настройках."""
+
+    def on_plugin_load(self):
+        self.log = Log("bedrock")
+        self.log.i("Bedrock {} загружен", __version__)
+        if not _HAS_SDK:
+            self.log.warn("SDK не найден, работает только голое ядро")
+
+    def on_plugin_unload(self):
+        for instance in list(_kits.values()):
+            safe_call(instance.shutdown)
+        _kits.clear()
+        with _stores_lock:
+            _stores.clear()
+        Log("bedrock").i("Bedrock выгружен")
+
+    def create_settings(self):
+        if _ui_settings is None:
+            return []
+
+        entries = []
+        try:
+            entries.append(_ui_settings.Header(text="Bedrock"))
+            entries.append(_ui_settings.Text(
+                text="Диагностика",
+                subtext=truncate(diagnostics_text(), 200),
+                icon="msg_info",
+            ))
+            if _HAS_SDK and hasattr(_ui_settings, "Custom"):
+                entries.append(_ui_settings.Divider())
+            entries.append(_ui_settings.Text(
+                text="Скопировать полный отчёт",
+                icon="msg_copy",
+                on_click=lambda _: copy_report_to_clipboard(),
+            ))
+        except Exception as exc:
+            record_error("plugin.settings", exc)
+        return entries
+
+
+def copy_report_to_clipboard():
+    report = diagnostics_text()
+    if _android_utils is not None and hasattr(_android_utils, "copy_to_clipboard"):
+        safe_call(_android_utils.copy_to_clipboard, report)
+        notify("Отчёт скопирован", "success")
+        return True
+    Log("bedrock").info(report)
+    return False

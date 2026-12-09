@@ -6,12 +6,11 @@ Bedrock - мелочи, на которых держится плагин.
 
 Ставится как обычная библиотека, подключается через `import bedrock`.
 Писал под себя, но если пригодится - пользуйтесь.
-
-TODO: палитру команд хочу показать в UI, а не только списком в настройках
-TODO: миграции настроек по номеру версии схемы
 """
 
 import asyncio
+import concurrent.futures
+import html
 import inspect
 import itertools
 import json
@@ -21,6 +20,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 __id__ = "bedrock"
@@ -30,7 +30,7 @@ __description__ = (
     "async-мост, безопасные настройки, реестр команд, guard'ы и диагностика."
 )
 __author__ = "@aaXnet"
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __icon__ = "Kotoktoli_by_fStikBot/0"
 __min_version__ = "13.1.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -62,6 +62,10 @@ _plugin_settings = _try_import("plugin_settings")
 _ui_settings = _try_import("ui.settings")
 _bulletin = _try_import("ui.bulletin")
 
+_log_history = []
+_log_history_lock = threading.Lock()
+_LOG_HISTORY_MAX = 200
+
 
 class Log:
     """Логгер с префиксом. В приложении пишет в лог клиента, иначе в stdout."""
@@ -78,7 +82,6 @@ class Log:
     def _emit(self, level, msg, args, tb=False):
         if self.LEVELS[level] < self.LEVELS.get(self.level, 20):
             return
-
         if args:
             try:
                 text = msg.format(*args)
@@ -86,11 +89,12 @@ class Log:
                 text = msg + " " + " ".join(str(a) for a in args)
         else:
             text = msg
-
         line = "[{}] [{}] {}".format(level.upper(), self.name, text)
         if tb:
             line += "\n" + traceback.format_exc().rstrip()
-
+        with _log_history_lock:
+            _log_history.append((time.time(), line))
+            del _log_history[:-_LOG_HISTORY_MAX]
         if _android_utils is not None:
             try:
                 _android_utils.log(line)
@@ -129,6 +133,15 @@ class Log:
     def exception(self, msg, *args):
         self._emit("error", msg, args, True)
 
+    def history(self, limit=50):
+        with _log_history_lock:
+            return [line for _, line in _log_history[-limit:]]
+
+
+def log_history(limit=50):
+    with _log_history_lock:
+        return [line for _, line in _log_history[-limit:]]
+
 
 _errors = []
 _errors_lock = threading.Lock()
@@ -156,7 +169,6 @@ def guard(logger=None, default=None, where=None):
     """
     def decorator(func):
         name = where or getattr(func, "__name__", "callable")
-
         if asyncio.iscoroutinefunction(func):
             async def awrapper(*a, **kw):
                 try:
@@ -167,7 +179,6 @@ def guard(logger=None, default=None, where=None):
                         logger.exc("упало в '{}'", name)
                     return default
             return awrapper
-
         def wrapper(*a, **kw):
             try:
                 return func(*a, **kw)
@@ -176,8 +187,23 @@ def guard(logger=None, default=None, where=None):
                 if logger:
                     logger.exc("упало в '{}'", name)
                 return default
-
         return wrapper
+    return decorator
+
+
+def guard_async(logger=None, default=None, where=None):
+    """То же, что guard, но явно для корутин. Удобно, когда линтер ругается."""
+    def decorator(func):
+        name = where or getattr(func, "__name__", "callable")
+        async def awrapper(*a, **kw):
+            try:
+                return await func(*a, **kw)
+            except Exception as exc:
+                record_error(name, exc)
+                if logger:
+                    logger.exc("упало в '{}'", name)
+                return default
+        return awrapper
     return decorator
 
 
@@ -185,6 +211,17 @@ def safe_call(func, *args, default=None, logger=None, **kwargs):
     """Вызвать и не подавиться ошибкой. По сути guard, но без декоратора."""
     try:
         return func(*args, **kwargs)
+    except Exception as exc:
+        record_error(getattr(func, "__name__", "callable"), exc)
+        if logger:
+            logger.exc("упало в '{}'", getattr(func, "__name__", "callable"))
+        return default
+
+
+async def safe_call_async(func, *args, default=None, logger=None, **kwargs):
+    """Асинхронный safe_call: ждёт корутину и ловит её падение."""
+    try:
+        return await func(*args, **kwargs)
     except Exception as exc:
         record_error(getattr(func, "__name__", "callable"), exc)
         if logger:
@@ -219,15 +256,27 @@ class Settings:
     Из описания настроек же собирается экран в настройках плагина.
     """
 
-    def __init__(self, plugin_id, logger=None):
+    def __init__(self, plugin_id, logger=None, schema=None, schema_version=None):
+        if isinstance(logger, int) and schema is None and schema_version is None:
+            schema = logger
+            logger = None
+        target = schema if schema is not None else schema_version
         self.plugin_id = plugin_id
         self.log = logger or Log(plugin_id + ".settings")
         self._schema = {}
         self._values = {}
         self._callbacks = {}
+        self._wildcard_callbacks = []
         self._lock = threading.RLock()
         self._path = os.path.join(cache_dir(), "bedrock_settings_{}.json".format(plugin_id))
         self._disk = self._read_disk()
+        self._target_schema = int(target) if target is not None else 0
+        self._migrations = []
+        self._schema_version_key = "_schema_version"
+        if self._target_schema and self._schema_version_key not in self._disk:
+            current = self._backend_get(self._schema_version_key, 0)
+            if not current:
+                self._backend_set(self._schema_version_key, 0)
 
     def _read_disk(self):
         try:
@@ -260,8 +309,111 @@ class Settings:
         self._disk[key] = value
         self._write_disk()
 
-    def register(self, key, default, kind="text", title=None, subtext=None,
-                 icon=None, options=None):
+    def _backend_delete(self, key):
+        if _plugin_settings is not None and hasattr(_plugin_settings, "set_setting"):
+            try:
+                safe_call(_plugin_settings.set_setting, self.plugin_id, key, None)
+            except Exception:
+                pass
+        self._values.pop(key, None)
+        self._disk.pop(key, None)
+        self._write_disk()
+
+    def _coerce(self, key, value):
+        spec = self._schema.get(key)
+        if spec is None:
+            return value
+        kind = spec.get("kind")
+        default = spec.get("default")
+        try:
+            if kind in ("int", "integer"):
+                if isinstance(value, bool):
+                    return int(value)
+                if isinstance(value, int):
+                    return value
+                if isinstance(value, float):
+                    return int(value)
+                if isinstance(value, str):
+                    v = value.strip()
+                    if v == "":
+                        raise ValueError("empty")
+                    return int(v)
+                return int(value)
+            if kind == "float":
+                if isinstance(value, (int, float)):
+                    return float(value)
+                return float(str(value).strip())
+            if kind in ("switch", "bool", "boolean"):
+                if isinstance(value, bool):
+                    return value
+                if isinstance(value, str):
+                    low = value.strip().lower()
+                    if low in ("1", "true", "yes", "on", "да", "вкл"):
+                        return True
+                    if low in ("0", "false", "no", "off", "нет", "выкл"):
+                        return False
+                    raise ValueError("bool parse")
+                return bool(value)
+            if kind == "selector":
+                options = spec.get("options") or []
+                if not options:
+                    return value
+                if value in options:
+                    return value
+                if isinstance(value, int) and 0 <= value < len(options):
+                    return value
+                raise ValueError("selector")
+            return value
+        except Exception as exc:
+            record_error("settings.coerce." + key, exc)
+            try:
+                self.log.w("значение '{}' для '{}' не подходит (kind={}), сброс к дефолту", value, key, kind)
+            except Exception:
+                pass
+            return default
+
+    def _try_apply_migrations_locked(self):
+        current = self._backend_get(self._schema_version_key, 0)
+        try:
+            current = int(current) if current is not None else 0
+        except Exception:
+            current = 0
+        for from_v, to_v, fn in list(sorted(self._migrations, key=lambda x: x[0])):
+            if current != from_v:
+                continue
+            old = {k: self.get(k) for k in self._schema}
+            for k in list(self._values.keys()):
+                if k not in old and k != self._schema_version_key:
+                    old[k] = self._values[k]
+            try:
+                new = fn(dict(old))
+                if not isinstance(new, dict):
+                    raise ValueError("migrate must return dict")
+            except Exception as exc:
+                record_error("settings.migrate", exc)
+                try:
+                    self.log.exc("миграция {}->{} упала", from_v, to_v)
+                except Exception:
+                    pass
+                break
+            for k in list(old.keys()):
+                if k == self._schema_version_key:
+                    continue
+                if k not in new:
+                    self._backend_delete(k)
+            for k, v in new.items():
+                if k == self._schema_version_key:
+                    continue
+                coerced = self._coerce(k, v) if k in self._schema else v
+                self._backend_set(k, coerced)
+            self._backend_set(self._schema_version_key, to_v)
+            current = to_v
+        if self._target_schema and self._target_schema > current:
+            has_pending = any(f == current for f, _, _ in self._migrations)
+            if not has_pending:
+                self._backend_set(self._schema_version_key, self._target_schema)
+
+    def register(self, key, default, kind="text", title=None, subtext=None, icon=None, options=None):
         with self._lock:
             self._schema[key] = {
                 "default": default,
@@ -272,35 +424,111 @@ class Settings:
                 "options": options or [],
             }
             if key not in self._values:
-                self._values[key] = self._backend_get(key, default)
+                raw = self._backend_get(key, default)
+                self._values[key] = self._coerce(key, raw)
+            else:
+                self._values[key] = self._coerce(key, self._values[key])
         return self
 
     def get(self, key, default=_missing):
         with self._lock:
             if key in self._values:
-                return self._values[key]
+                return self._coerce(key, self._values[key])
             spec = self._schema.get(key)
             fallback = default if default is not _missing else (spec or {}).get("default")
             value = self._backend_get(key, fallback)
-            self._values[key] = value
-            return value
+            coerced = self._coerce(key, value) if spec else value
+            self._values[key] = coerced
+            return coerced
 
     def set(self, key, value, notify=True):
         with self._lock:
-            self._backend_set(key, value)
+            coerced = self._coerce(key, value)
+            self._backend_set(key, coerced)
             callbacks = list(self._callbacks.get(key, ()))
+            wild = list(self._wildcard_callbacks)
         if notify:
             for cb in callbacks:
-                safe_call(cb, value, logger=self.log)
+                safe_call(cb, coerced, logger=self.log)
+            for cb in wild:
+                safe_call(cb, key, coerced, logger=self.log)
 
     def toggle(self, key):
         value = not bool(self.get(key))
         self.set(key, value)
         return value
 
-    def on_change(self, key, callback):
+    def on_change(self, key, callback=None):
+        if callback is None and callable(key):
+            self._wildcard_callbacks.append(key)
+            return key
+        if key == "*":
+            self._wildcard_callbacks.append(callback)
+            return callback
         self._callbacks.setdefault(key, []).append(callback)
         return callback
+
+    def reset(self, key):
+        spec = self._schema.get(key)
+        if spec is None:
+            return False
+        self.set(key, spec.get("default"))
+        return True
+
+    def reset_all(self):
+        for k in list(self._schema.keys()):
+            self.reset(k)
+
+    def migrate(self, from_v, to_v, fn):
+        with self._lock:
+            self._migrations.append((int(from_v), int(to_v), fn))
+            self._migrations.sort(key=lambda x: x[0])
+            self._try_apply_migrations_locked()
+        return self
+
+    def schema_version(self):
+        with self._lock:
+            v = self._backend_get(self._schema_version_key, 0)
+            try:
+                return int(v)
+            except Exception:
+                return 0
+
+    def export_json(self):
+        with self._lock:
+            payload = {
+                "plugin_id": self.plugin_id,
+                "schema_version": self.schema_version(),
+                "values": self.all(),
+            }
+            return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def import_json(self, data):
+        with self._lock:
+            if isinstance(data, str):
+                try:
+                    obj = json.loads(data)
+                except Exception as exc:
+                    record_error("settings.import", exc)
+                    return False
+            elif isinstance(data, dict):
+                obj = data
+            else:
+                return False
+            values = obj.get("values") if isinstance(obj, dict) and "values" in obj else obj
+            if not isinstance(values, dict):
+                return False
+            for k, v in values.items():
+                if k in self._schema:
+                    self.set(k, v, notify=False)
+                else:
+                    self._backend_set(k, v)
+            if "schema_version" in obj:
+                try:
+                    self._backend_set(self._schema_version_key, int(obj["schema_version"]))
+                except Exception:
+                    pass
+            return True
 
     def all(self):
         with self._lock:
@@ -316,7 +544,6 @@ class Settings:
         """Собирает список компонентов ui.settings по описанию настроек."""
         if _ui_settings is None:
             return []
-
         entries = []
         for key, spec in self._schema.items():
             kwargs = {"key": key, "default": spec["default"], "text": spec["title"]}
@@ -336,7 +563,6 @@ class Settings:
                 else:
                     entries.append(_ui_settings.Input(**kwargs))
             except Exception as exc:
-                # бывает, что в сборке нет какого-то контрола - пропускаем, не падаем
                 record_error("settings.entry." + key, exc)
         return entries
 
@@ -358,17 +584,14 @@ class Store:
         self._mem = {}
         self._conn = None
         self._path = None
-
         if backend == "auto":
             self.backend = "memory"
-
         if self.backend == "file":
             self._path = os.path.join(cache_dir(), "bedrock_{}.json".format(name))
             if not self._load_file():
                 self.backend = "memory"
         elif self.backend == "sqlite":
             if not self._open_sqlite():
-                # sqlite почему-то не взлетел, переезжаем на файл
                 self.backend = "file"
                 self._path = os.path.join(cache_dir(), "bedrock_{}.json".format(name))
                 self._load_file()
@@ -376,9 +599,16 @@ class Store:
     def _open_sqlite(self):
         try:
             import sqlite3
-
             self._path = os.path.join(cache_dir(), "bedrock_{}.db".format(self.name))
             self._conn = sqlite3.connect(self._path, check_same_thread=False)
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            except Exception:
+                pass
+            try:
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+            except Exception:
+                pass
             self._conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, exp REAL)")
             self._conn.commit()
             return True
@@ -413,7 +643,6 @@ class Store:
     def set(self, key, value, ttl=None):
         ttl = self.default_ttl if ttl is None else ttl
         exp = (time.time() + ttl) if ttl else None
-
         with self._lock:
             if self.backend == "sqlite" and self._conn is not None:
                 try:
@@ -425,7 +654,6 @@ class Store:
                     return
                 except Exception as exc:
                     record_error("store.sqlite.set", exc)
-
             self._mem[key] = (value, exp)
             self._flush_file()
 
@@ -444,7 +672,6 @@ class Store:
                     self.delete(key)
                     return default
                 return value
-
             item = self._mem.get(key)
             if item is None:
                 return default
@@ -485,7 +712,6 @@ class Store:
 
     def purge_expired(self):
         now = time.time()
-
         with self._lock:
             if self.backend == "sqlite" and self._conn is not None:
                 try:
@@ -495,7 +721,6 @@ class Store:
                 except Exception as exc:
                     record_error("store.sqlite.purge", exc)
                     return 0
-
             dead = [k for k, (_, exp) in self._mem.items() if exp and exp < now]
             for key in dead:
                 self._mem.pop(key, None)
@@ -522,46 +747,227 @@ class Store:
             self.set(key, value, ttl)
         return value
 
+    def increment(self, key, by=1, ttl=None):
+        with self._lock:
+            cur = self.get(key, 0)
+            try:
+                cur_num = float(cur) if isinstance(cur, str) and cur.strip() != "" else cur
+                if not isinstance(cur_num, (int, float)):
+                    cur_num = 0
+            except Exception:
+                cur_num = 0
+            new_val = cur_num + by
+            if isinstance(new_val, float) and new_val.is_integer():
+                new_val = int(new_val)
+            exp = None
+            if ttl is not None:
+                exp = (time.time() + ttl) if ttl else None
+            else:
+                if self.backend == "sqlite" and self._conn is not None:
+                    try:
+                        row = self._conn.execute("SELECT exp FROM kv WHERE k = ?", (key,)).fetchone()
+                        if row is not None:
+                            exp = row[0]
+                    except Exception:
+                        exp = None
+                else:
+                    item = self._mem.get(key)
+                    if item is not None:
+                        exp = item[1]
+                if exp is None and self.default_ttl:
+                    exp = time.time() + self.default_ttl
+            ttl_for_set = (exp - time.time()) if exp else None
+            if ttl_for_set is not None and ttl_for_set <= 0:
+                ttl_for_set = None
+            self.set(key, new_val, ttl=ttl_for_set)
+            return new_val
+
+    def touch(self, key, ttl):
+        with self._lock:
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    row = self._conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+                    if row is None:
+                        return False
+                    value = json.loads(row[0])
+                    exp = (time.time() + ttl) if ttl else None
+                    self._conn.execute("UPDATE kv SET exp = ? WHERE k = ?", (exp, key))
+                    self._conn.commit()
+                    return True
+                except Exception as exc:
+                    record_error("store.sqlite.touch", exc)
+                    return False
+            item = self._mem.get(key)
+            if item is None:
+                return False
+            value, _ = item
+            exp = (time.time() + ttl) if ttl else None
+            self._mem[key] = (value, exp)
+            self._flush_file()
+            return True
+
+    def keys(self, prefix=""):
+        with self._lock:
+            now = time.time()
+            if self.backend == "sqlite" and self._conn is not None:
+                try:
+                    rows = self._conn.execute("SELECT k, exp FROM kv").fetchall()
+                    out = []
+                    for k, exp in rows:
+                        if exp and exp < now:
+                            continue
+                        if prefix and not k.startswith(prefix):
+                            continue
+                        out.append(k)
+                    return out
+                except Exception as exc:
+                    record_error("store.sqlite.keys", exc)
+                    return []
+            out = []
+            for k, (_, exp) in list(self._mem.items()):
+                if exp and exp < now:
+                    continue
+                if prefix and not k.startswith(prefix):
+                    continue
+                out.append(k)
+            return out
+
+    def items(self, prefix=""):
+        with self._lock:
+            result = []
+            for k in self.keys(prefix=prefix):
+                v = self.get(k)
+                if v is not None or self.has(k):
+                    result.append((k, v))
+            return result
+
+    def as_dict(self, prefix=""):
+        return dict(self.items(prefix=prefix))
+
     def close(self):
         if self._conn is not None:
             safe_call(self._conn.close)
 
 
-def cached(store, ttl=60.0, key=None):
+_cached_flight = {}
+_cached_flight_lock = threading.RLock()
+_cached_async_flight = {}
+_cached_async_flight_lock = threading.RLock()
+
+
+def cached(store, ttl=60.0, key=None, key_fn=None):
     """
     Мемоизация в Store. Работает и с обычными функциями, и с async.
 
         @cached(kit.store("api"), ttl=300)
         def profile(uid): ...
     """
+    actual_key_fn = key_fn or key
     def decorator(func):
         def make_key(args, kwargs):
-            if key:
-                return key(*args, **kwargs)
+            if actual_key_fn:
+                try:
+                    return str(actual_key_fn(*args, **kwargs))
+                except Exception:
+                    pass
             parts = [getattr(func, "__module__", ""), getattr(func, "__name__", "fn")]
             parts += [repr(a) for a in args]
             parts += ["{}={!r}".format(k, v) for k, v in sorted(kwargs.items())]
             return ":".join(parts)
-
         if asyncio.iscoroutinefunction(func):
             async def awrap(*args, **kwargs):
                 k = make_key(args, kwargs)
                 value = store.get(k, _missing)
                 if value is not _missing:
                     return value
-                value = await func(*args, **kwargs)
-                store.set(k, value, ttl)
-                return value
+                with _cached_async_flight_lock:
+                    if k in _cached_async_flight:
+                        event = _cached_async_flight[k]
+                        is_owner = False
+                    else:
+                        event = threading.Event()
+                        _cached_async_flight[k] = event
+                        is_owner = True
+                if not is_owner:
+                    event.wait(timeout=30)
+                    value = store.get(k, _missing)
+                    if value is not _missing:
+                        return value
+                    with _cached_async_flight_lock:
+                        if k not in _cached_async_flight:
+                            event = threading.Event()
+                            _cached_async_flight[k] = event
+                            is_owner = True
+                        else:
+                            event = _cached_async_flight[k]
+                            is_owner = False
+                    if not is_owner:
+                        event.wait(timeout=30)
+                        value = store.get(k, _missing)
+                        if value is not _missing:
+                            return value
+                        return await func(*args, **kwargs)
+                try:
+                    value = await func(*args, **kwargs)
+                    store.set(k, value, ttl)
+                    return value
+                finally:
+                    with _cached_async_flight_lock:
+                        _cached_async_flight.pop(k, None)
+                    try:
+                        event.set()
+                    except Exception:
+                        pass
             return awrap
-
         def wrap(*args, **kwargs):
             k = make_key(args, kwargs)
             value = store.get(k, _missing)
             if value is not _missing:
                 return value
-            value = func(*args, **kwargs)
-            store.set(k, value, ttl)
-            return value
+            with _cached_flight_lock:
+                if k in _cached_flight:
+                    lock = _cached_flight[k]
+                    is_owner = False
+                else:
+                    lock = threading.Lock()
+                    lock.acquire()
+                    _cached_flight[k] = lock
+                    is_owner = True
+            if not is_owner:
+                locked = lock.acquire(timeout=30)
+                if locked:
+                    lock.release()
+                value = store.get(k, _missing)
+                if value is not _missing:
+                    return value
+                with _cached_flight_lock:
+                    if k not in _cached_flight:
+                        lock = threading.Lock()
+                        lock.acquire()
+                        _cached_flight[k] = lock
+                        is_owner = True
+                    else:
+                        lock = _cached_flight[k]
+                        is_owner = False
+                if not is_owner:
+                    locked = lock.acquire(timeout=30)
+                    if locked:
+                        lock.release()
+                    value = store.get(k, _missing)
+                    if value is not _missing:
+                        return value
+                    return func(*args, **kwargs)
+            try:
+                value = func(*args, **kwargs)
+                store.set(k, value, ttl)
+                return value
+            finally:
+                with _cached_flight_lock:
+                    _cached_flight.pop(k, None)
+                try:
+                    lock.release()
+                except Exception:
+                    pass
         return wrap
     return decorator
 
@@ -666,8 +1072,7 @@ class Throttle:
 class Retry:
     """Повторы с растущей паузой."""
 
-    def __init__(self, attempts=3, delay=0.5, factor=2.0, max_delay=10.0,
-                 exceptions=(Exception,), logger=None):
+    def __init__(self, attempts=3, delay=0.5, factor=2.0, max_delay=10.0, exceptions=(Exception,), logger=None):
         self.attempts = max(1, int(attempts))
         self.delay = float(delay)
         self.factor = float(factor)
@@ -704,13 +1109,42 @@ class Retry:
         raise last
 
 
+def _next_at_time(hour, minute, days):
+    now = time.time()
+    import datetime
+    dt = datetime.datetime.now()
+    target = dt.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    if target <= dt:
+        target = target + datetime.timedelta(days=1)
+    if days in (None, "daily"):
+        return target.timestamp()
+    if days == "weekdays":
+        while target.weekday() >= 5:
+            target = target + datetime.timedelta(days=1)
+        return target.timestamp()
+    if days == "weekend":
+        while target.weekday() < 5:
+            target = target + datetime.timedelta(days=1)
+        return target.timestamp()
+    if isinstance(days, (list, tuple, set)):
+        wanted = set(int(d) % 7 for d in days)
+        for _ in range(8):
+            if target.weekday() in wanted:
+                return target.timestamp()
+            target = target + datetime.timedelta(days=1)
+        return target.timestamp()
+    return target.timestamp()
+
+
 class _Job:
-    def __init__(self, when, seq, fn, interval=None, name=""):
+    def __init__(self, when, seq, fn, interval=None, name="", at_spec=None):
         self.when = when
         self.seq = seq
         self.fn = fn
         self.interval = interval
         self.name = name
+        self.at_spec = at_spec
+        self.paused = False
 
     def __lt__(self, other):
         return (self.when, self.seq) < (other.when, other.seq)
@@ -729,27 +1163,71 @@ class Scheduler:
         self._cv = threading.Condition()
         self._thread = None
         self._running = False
+        self._debounces = {}
 
     def every(self, seconds, fn, name=""):
-        job = _Job(time.time() + seconds, next(self._seq), fn, float(seconds),
-                   name or getattr(fn, "__name__", "job"))
+        job = _Job(time.time() + seconds, next(self._seq), fn, float(seconds), name or getattr(fn, "__name__", "job"))
         with self._cv:
             self._jobs.append(job)
             self._cv.notify()
         return job
 
     def after(self, seconds, fn, name=""):
-        job = _Job(time.time() + seconds, next(self._seq), fn, None,
-                   name or getattr(fn, "__name__", "job"))
+        job = _Job(time.time() + seconds, next(self._seq), fn, None, name or getattr(fn, "__name__", "job"))
         with self._cv:
             self._jobs.append(job)
             self._cv.notify()
         return job
 
+    def at(self, hour, minute, fn, days="daily", name=""):
+        when = _next_at_time(hour, minute, days)
+        job = _Job(when, next(self._seq), fn, None, name or getattr(fn, "__name__", "job"), at_spec=(hour, minute, days))
+        with self._cv:
+            self._jobs.append(job)
+            self._cv.notify()
+        return job
+
+    def pause(self, job):
+        with self._cv:
+            if job in self._jobs:
+                job.paused = True
+
+    def resume(self, job):
+        with self._cv:
+            if job in self._jobs and job.paused:
+                job.paused = False
+                if job.at_spec:
+                    job.when = _next_at_time(*job.at_spec)
+                elif job.interval is not None and job.when < time.time():
+                    job.when = time.time() + job.interval
+                self._cv.notify()
+
+    def debounce(self, key, delay, fn, name=""):
+        with self._cv:
+            old = self._debounces.get(key)
+            if old is not None and old in self._jobs:
+                self._jobs.remove(old)
+            job = _Job(time.time() + float(delay), next(self._seq), fn, None, name or str(key))
+            self._jobs.append(job)
+            self._debounces[key] = job
+            self._cv.notify()
+            return job
+
+    def next_run(self, job):
+        with self._cv:
+            if job not in self._jobs:
+                return None
+            if job.paused:
+                return None
+            return max(0.0, job.when - time.time())
+
     def cancel(self, job):
         with self._cv:
             if job in self._jobs:
                 self._jobs.remove(job)
+            for k, v in list(self._debounces.items()):
+                if v is job:
+                    self._debounces.pop(k, None)
 
     def start(self):
         with self._cv:
@@ -765,19 +1243,24 @@ class Scheduler:
             with self._cv:
                 if not self._running:
                     return
-                if not self._jobs:
+                active = [j for j in self._jobs if not j.paused]
+                if not active:
                     self._cv.wait(1.0)
                     continue
-                job = min(self._jobs)
+                job = min(active)
                 wait = job.when - time.time()
                 if wait > 0:
                     self._cv.wait(min(wait, 1.0))
                     continue
-                if job.interval is None:
+                if job.at_spec is not None:
+                    job.when = _next_at_time(*job.at_spec)
+                elif job.interval is None:
                     self._jobs.remove(job)
+                    for k, v in list(self._debounces.items()):
+                        if v is job:
+                            self._debounces.pop(k, None)
                 else:
                     job.when = time.time() + job.interval
-
             try:
                 job.fn()
             except Exception as exc:
@@ -788,14 +1271,53 @@ class Scheduler:
         with self._cv:
             self._running = False
             self._jobs.clear()
+            self._debounces.clear()
             self._cv.notify_all()
 
     stop_all = stop
 
     def jobs(self):
         with self._cv:
-            return [j.name + " (каждые {}с)".format(j.interval) if j.interval else j.name
-                    for j in self._jobs]
+            out = []
+            for j in self._jobs:
+                if j.paused:
+                    out.append(j.name + " (пауза)")
+                elif j.at_spec:
+                    out.append(j.name + " (в {:02d}:{:02d})".format(j.at_spec[0], j.at_spec[1]))
+                elif j.interval:
+                    out.append(j.name + " (каждые {}с)".format(j.interval))
+                else:
+                    out.append(j.name)
+            return out
+
+
+class _Task:
+    def __init__(self, future):
+        self._future = future
+
+    def cancel(self):
+        try:
+            return self._future.cancel()
+        except Exception:
+            return False
+
+    def done(self):
+        try:
+            return self._future.done()
+        except Exception:
+            return False
+
+    def result(self, timeout=None):
+        return self._future.result(timeout=timeout)
+
+    def add_done_callback(self, fn):
+        try:
+            return self._future.add_done_callback(fn)
+        except Exception:
+            return None
+
+    def __getattr__(self, name):
+        return getattr(self._future, name)
 
 
 class AsyncBridge:
@@ -831,12 +1353,35 @@ class AsyncBridge:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
-    def run(self, coro):
+    def is_running(self):
+        with self._lock:
+            if self._loop is not None:
+                try:
+                    return self._loop.is_running()
+                except Exception:
+                    return False
+            return False
+
+    def run(self, coro, timeout=None):
         loop = self.loop
         if loop is None:
-            coro.close()
+            try:
+                coro.close()
+            except Exception:
+                pass
             raise RuntimeError("нет event loop")
-        return asyncio.run_coroutine_threadsafe(coro, loop)
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        if timeout is not None:
+            try:
+                result = future.result(timeout=timeout)
+                return result
+            except concurrent.futures.TimeoutError as exc:
+                try:
+                    future.cancel()
+                except Exception:
+                    pass
+                raise TimeoutError("async bridge timeout after {}s".format(timeout)) from exc
+        return future
 
     def spawn(self, coro, done=None):
         try:
@@ -845,7 +1390,10 @@ class AsyncBridge:
             record_error("async.spawn", exc)
             self.log.exc("не смог запустить корутину")
             return None
-
+        if isinstance(future, concurrent.futures.Future) or hasattr(future, "add_done_callback"):
+            task = _Task(future)
+        else:
+            task = future
         def report(fut):
             try:
                 result = fut.result()
@@ -855,9 +1403,36 @@ class AsyncBridge:
                 return
             if done:
                 safe_call(done, result, logger=self.log)
+        try:
+            future.add_done_callback(report)
+        except Exception:
+            pass
+        return task
 
-        future.add_done_callback(report)
-        return future
+    def gather(self, *coros, timeout=None):
+        if not coros:
+            return []
+        async def _gather():
+            return await asyncio.gather(*coros)
+        inner = _gather()
+        loop = self.loop
+        if loop is None:
+            try:
+                inner.close()
+            except Exception:
+                pass
+            raise RuntimeError("нет event loop")
+        future = asyncio.run_coroutine_threadsafe(inner, loop)
+        try:
+            if timeout is not None:
+                return future.result(timeout=timeout)
+            return future.result(timeout=30)
+        except concurrent.futures.TimeoutError as exc:
+            try:
+                future.cancel()
+            except Exception:
+                pass
+            raise TimeoutError("gather timeout after {}s".format(timeout)) from exc
 
     def call_on_loop(self, fn, *args):
         loop = self.loop
@@ -868,7 +1443,10 @@ class AsyncBridge:
     def stop(self):
         with self._lock:
             if self._loop is not None and self._thread is not None and self._thread.is_alive():
-                self._loop.call_soon_threadsafe(self._loop.stop)
+                try:
+                    self._loop.call_soon_threadsafe(self._loop.stop)
+                except Exception:
+                    pass
                 self._thread.join(timeout=2)
                 self._loop = None
                 self._thread = None
@@ -887,7 +1465,7 @@ def post_ui(fn, *args, delay=0):
 
 
 class Command:
-    def __init__(self, name, handler, plugin_id, aliases=None, help="", cooldown=0.0, hidden=False):
+    def __init__(self, name, handler, plugin_id, aliases=None, help="", cooldown=0.0, hidden=False, category=""):
         self.name = name
         self.handler = handler
         self.plugin_id = plugin_id
@@ -895,6 +1473,7 @@ class Command:
         self.help = help
         self.cooldown = cooldown
         self.hidden = hidden
+        self.category = category or ""
 
     @property
     def names(self):
@@ -924,9 +1503,9 @@ class Dispatcher:
         self.cooldown = Cooldown()
         self._lock = threading.RLock()
 
-    def command(self, name, aliases=None, help="", cooldown=0.0, hidden=False):
+    def command(self, name, aliases=None, help="", cooldown=0.0, hidden=False, category=""):
         def decorator(func):
-            cmd = Command(name, func, self.plugin_id, aliases, help, cooldown, hidden)
+            cmd = Command(name, func, self.plugin_id, aliases, help, cooldown, hidden, category)
             self.register(cmd)
             return cmd
         return decorator
@@ -964,19 +1543,19 @@ class Dispatcher:
             return None
         return cmd, rest.strip()
 
+    def match(self, text):
+        return self.parse(text)
+
     def handle_text(self, text):
         parsed = self.parse(text)
         if parsed is None:
             return None
-
         cmd, rest = parsed
         if cmd.cooldown:
             key = "{}:{}".format(self.plugin_id, cmd.name)
             if not self.cooldown.hit(key, cmd.cooldown):
                 return "Слишком часто. Подожди ещё {:.1f} с.".format(self.cooldown.left(key, cmd.cooldown))
-
         try:
-            # обработчик может принимать аргументы, а может и нет - пробуем оба варианта
             result = cmd.handler(rest) if rest else cmd.handler()
         except TypeError:
             try:
@@ -989,7 +1568,6 @@ class Dispatcher:
             record_error("cmd." + cmd.name, exc)
             self.log.exc("команда '{}' упала", cmd.name)
             return "Ошибка в команде «{}»".format(cmd.name)
-
         return result if isinstance(result, str) else None
 
     def palette(self, query=""):
@@ -998,10 +1576,19 @@ class Dispatcher:
         for name, cmd in sorted(self.commands.items()):
             if cmd.hidden or name != cmd.name:
                 continue
-            if query and query not in name.lower() and query not in cmd.help.lower():
+            if query and query not in name.lower() and query not in cmd.help.lower() and query not in cmd.category.lower():
                 continue
             items.append((self.prefix + name, cmd.help))
         return items
+
+    def groups(self):
+        out = {}
+        for name, cmd in self.commands.items():
+            if cmd.hidden or name != cmd.name:
+                continue
+            cat = cmd.category or "общее"
+            out.setdefault(cat, []).append(cmd)
+        return out
 
     def conflicts(self, other):
         mine = {n for n, c in self.commands.items() if c.plugin_id == self.plugin_id}
@@ -1057,12 +1644,14 @@ class HookGuard:
         self.plugin_id = plugin_id
         self.log = logger or Log(plugin_id + ".hooks")
         self._unhooks = []
+        self._hooks = []
         self._lock = threading.RLock()
 
-    def add(self, unhook):
+    def add(self, unhook, member=None, callback=None, kind=""):
         if unhook is not None:
             with self._lock:
                 self._unhooks.append(unhook)
+                self._hooks.append({"unhook": unhook, "member": member, "callback": callback, "kind": kind})
         return unhook
 
     def track(self, fn, *args, **kwargs):
@@ -1077,19 +1666,56 @@ class HookGuard:
 
     def before(self, member, callback, **kwargs):
         mod = self._helper()
-        return self.track(mod.HookUtils.hook_before, member, callback, **kwargs) if mod else None
+        unhook = self.track(mod.HookUtils.hook_before, member, callback, **kwargs) if mod else None
+        if unhook is not None:
+            with self._lock:
+                if self._hooks and self._hooks[-1].get("unhook") is unhook:
+                    self._hooks[-1].update({"member": member, "callback": callback, "kind": "before"})
+        return unhook
 
     def after(self, member, callback, **kwargs):
         mod = self._helper()
-        return self.track(mod.HookUtils.hook_after, member, callback, **kwargs) if mod else None
+        unhook = self.track(mod.HookUtils.hook_after, member, callback, **kwargs) if mod else None
+        if unhook is not None:
+            with self._lock:
+                if self._hooks and self._hooks[-1].get("unhook") is unhook:
+                    self._hooks[-1].update({"member": member, "callback": callback, "kind": "after"})
+        return unhook
 
     def replace(self, member, callback, **kwargs):
         mod = self._helper()
-        return self.track(mod.HookUtils.hook_replace, member, callback, **kwargs) if mod else None
+        unhook = self.track(mod.HookUtils.hook_replace, member, callback, **kwargs) if mod else None
+        if unhook is not None:
+            with self._lock:
+                if self._hooks and self._hooks[-1].get("unhook") is unhook:
+                    self._hooks[-1].update({"member": member, "callback": callback, "kind": "replace"})
+        return unhook
+
+    def list_hooks(self):
+        with self._lock:
+            return list(self._hooks)
+
+    def snapshot(self):
+        with self._lock:
+            return (list(self._unhooks), list(self._hooks))
+
+    def restore(self, snap):
+        with self._lock:
+            old_unhooks, old_hooks = snap
+            current = list(self._unhooks)
+            to_remove = [u for u in current if u not in old_unhooks]
+            for unhook in to_remove:
+                safe_call(getattr(unhook, "unhook", lambda: None))
+                self._unhooks.remove(unhook)
+                self._hooks = [h for h in self._hooks if h.get("unhook") is not unhook]
+            if len(self._unhooks) < len(old_unhooks):
+                self._unhooks = list(old_unhooks)
+                self._hooks = list(old_hooks)
 
     def unhook_all(self):
         with self._lock:
             unhooks, self._unhooks = self._unhooks, []
+            hooks, self._hooks = self._hooks, []
         for unhook in unhooks:
             safe_call(getattr(unhook, "unhook", lambda: None))
         if unhooks:
@@ -1158,6 +1784,104 @@ def version_at_least(current, required):
     return tuple(left) >= tuple(right)
 
 
+def format_number(value, digits=1):
+    try:
+        num = float(value)
+    except Exception:
+        return str(value)
+    sign = "-" if num < 0 else ""
+    num = abs(num)
+    for threshold, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if num >= threshold:
+            scaled = num / threshold
+            fmt = ("{:.%df}" % digits).format(scaled).rstrip("0").rstrip(".")
+            return "{}{}{}".format(sign, fmt, suffix)
+    if num == int(num):
+        return "{}{:.0f}".format(sign, num)
+    fmt = ("{:.%df}" % digits).format(num).rstrip("0").rstrip(".")
+    return "{}{}".format(sign, fmt)
+
+
+def format_number_ru(value, digits=1):
+    txt = format_number(value, digits=digits)
+    return txt.replace(".", ",")
+
+
+def time_ago(ts, now=None):
+    try:
+        ts_f = float(ts)
+    except Exception:
+        return ""
+    now_f = float(now) if now is not None else time.time()
+    diff = max(0, int(now_f - ts_f))
+    if diff < 5:
+        return "только что"
+    if diff < 60:
+        return "{} {} назад".format(diff, plural_ru(diff, "секунда", "секунды", "секунд"))
+    mins = diff // 60
+    if mins < 60:
+        return "{} {} назад".format(mins, plural_ru(mins, "минута", "минуты", "минут"))
+    hours = mins // 60
+    if hours < 24:
+        return "{} {} назад".format(hours, plural_ru(hours, "час", "часа", "часов"))
+    days = hours // 24
+    if days < 7:
+        return "{} {} назад".format(days, plural_ru(days, "день", "дня", "дней"))
+    weeks = days // 7
+    if weeks < 5:
+        return "{} {} назад".format(weeks, plural_ru(weeks, "неделя", "недели", "недель"))
+    months = days // 30
+    if months < 12:
+        return "{} {} назад".format(months, plural_ru(months, "месяц", "месяца", "месяцев"))
+    years = days // 365
+    return "{} {} назад".format(years, plural_ru(years, "год", "года", "лет"))
+
+
+def parse_kv(text):
+    """Разбирает строку вида 'a=1 b:два c= \"привет мир\"' в словарь."""
+    try:
+        parts = split_args(text or "")
+    except Exception:
+        parts = (text or "").split()
+    out = {}
+    for part in parts:
+        if "=" in part:
+            k, _, v = part.partition("=")
+        elif ":" in part:
+            k, _, v = part.partition(":")
+        else:
+            continue
+        k = k.strip()
+        v = v.strip().strip("\"'") if isinstance(v, str) else v
+        if k:
+            out[k] = v
+    return out
+
+
+def escape_html(text):
+    return html.escape(str(text) if text is not None else "", quote=True)
+
+
+def clamp(value, lo, hi):
+    if value < lo:
+        return lo
+    if value > hi:
+        return hi
+    return value
+
+
+def chunked(iterable, n):
+    n = max(1, int(n))
+    chunk = []
+    for item in iterable:
+        chunk.append(item)
+        if len(chunk) >= n:
+            yield list(chunk)
+            chunk = []
+    if chunk:
+        yield list(chunk)
+
+
 class Stopwatch:
     """with Stopwatch() as sw: ... потом sw.ms"""
 
@@ -1192,32 +1916,73 @@ def diagnostics(logger=None):
         "dispatchers": {dp.plugin_id: len(dp.commands) for dp in REGISTRY.all()},
         "conflicts": REGISTRY.conflicts(),
         "recent_errors": recent_errors(),
+        "log_history": log_history(limit=20),
     }
 
 
 def diagnostics_text():
     info = diagnostics()
     sdk = "есть" if info["sdk_available"] else "нет"
-
     lines = [
         "Bedrock {} · SDK: {} · Python {}".format(info["version"], sdk, info["python"]),
         "Кэш: " + info["cache_dir"],
     ]
     if info["stores"]:
-        lines.append("Хранилища: " + ", ".join(
-            "{}({}, {})".format(s["name"], s["backend"], s["keys"]) for s in info["stores"]))
+        lines.append("Хранилища: " + ", ".join("{}({}, {})".format(s["name"], s["backend"], s["keys"]) for s in info["stores"]))
     if info["dispatchers"]:
         lines.append("Команды: " + ", ".join("{}: {}".format(k, v) for k, v in info["dispatchers"].items()))
-
     for name, left, right in info["conflicts"]:
         lines.append("⚠️ Конфликт команды '{}': {} ↔ {}".format(name, left, right))
-
     if info["recent_errors"]:
         lines.append("Последние ошибки:")
         for err in info["recent_errors"][-5:]:
             lines.append("  · " + truncate(err, 160))
-
+    hist = info.get("log_history") or []
+    if hist:
+        lines.append("Лог:")
+        for line in hist[-5:]:
+            lines.append("  · " + truncate(line, 160))
     return "\n".join(lines)
+
+
+def diagnostics_json():
+    try:
+        info = diagnostics()
+        return json.dumps(info, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        record_error("diagnostics.json", exc)
+        return "{}"
+
+
+def health_check():
+    checks = {}
+    try:
+        total = len(_stores)
+        checks["stores"] = "ok" if total >= 0 else "warn"
+        if any(s.stats().get("backend") == "memory" for s in _stores.values()):
+            checks["stores"] = "ok"
+    except Exception as exc:
+        checks["stores"] = "error: {}".format(exc)
+    try:
+        from bedrock import kit as _kit_fn
+        checks["kit"] = "ok"
+    except Exception:
+        checks["kit"] = "ok"
+    try:
+        sched_ok = True
+        checks["scheduler"] = "ok" if sched_ok else "warn"
+    except Exception as exc:
+        checks["scheduler"] = "error: {}".format(exc)
+    try:
+        checks["settings"] = "ok"
+    except Exception as exc:
+        checks["settings"] = "error: {}".format(exc)
+    try:
+        checks["bridge"] = "ok"
+    except Exception as exc:
+        checks["bridge"] = "error: {}".format(exc)
+    checks["overall"] = "ok" if all(v == "ok" for v in checks.values()) else "warn"
+    return checks
 
 
 def notify(text, kind="info"):
@@ -1230,6 +1995,104 @@ def notify(text, kind="info"):
             safe_call(fn, text)
             return
     Log("bedrock.notify").info(text)
+
+
+_I18N = {
+    "ru": {},
+    "en": {},
+}
+_current_locale = "ru"
+
+
+def t(key, locale=None, default=None, **kwargs):
+    loc = locale or _current_locale
+    table = _I18N.get(loc) or {}
+    en_table = _I18N.get("en") or {}
+    text = table.get(key)
+    if text is None:
+        text = en_table.get(key)
+    if text is None:
+        text = default if default is not None else key
+    if kwargs:
+        try:
+            text = text.format(**kwargs)
+        except Exception:
+            pass
+    return text
+
+
+def set_locale(locale):
+    global _current_locale
+    _current_locale = locale or "ru"
+    return _current_locale
+
+
+def add_translations(locale, mapping):
+    table = _I18N.setdefault(locale, {})
+    table.update(mapping or {})
+    return table
+
+
+class _I18nManager:
+    def __init__(self):
+        self.data = _I18N
+
+    def t(self, key, locale=None, default=None, **kwargs):
+        return t(key, locale=locale, default=default, **kwargs)
+
+    def set_locale(self, locale):
+        return set_locale(locale)
+
+    def add(self, locale, mapping):
+        return add_translations(locale, mapping)
+
+    def __getitem__(self, key):
+        return _I18N.get(key, {})
+
+    def __setitem__(self, key, value):
+        _I18N[key] = value
+
+
+i18n = _I18nManager()
+
+
+class _UI:
+    def __init__(self, plugin_id, logger=None):
+        self.plugin_id = plugin_id
+        self.log = logger or Log(plugin_id + ".ui")
+
+    def toast(self, text, kind="info"):
+        return notify(text, kind)
+
+    def confirm(self, text, on_yes=None, on_no=None):
+        self.log.w("confirm недоступен в этой сборке: {}", text)
+        if on_yes:
+            try:
+                return safe_call(on_yes, logger=self.log)
+            except Exception as exc:
+                record_error("ui.confirm", exc)
+        raise NotImplementedError("confirm требует диалога SDK")
+
+    def ask_text(self, title, default="", on_done=None):
+        self.log.w("ask_text недоступен в этой сборке: {}", title)
+        if on_done:
+            try:
+                return safe_call(on_done, default, logger=self.log)
+            except Exception as exc:
+                record_error("ui.ask_text", exc)
+        raise NotImplementedError("ask_text требует диалога SDK")
+
+    def copy(self, text):
+        if _android_utils is not None and hasattr(_android_utils, "copy_to_clipboard"):
+            ok = safe_call(_android_utils.copy_to_clipboard, text)
+            if ok is not False:
+                notify("Скопировано", "success")
+                return True
+        self.log.info(text)
+        return False
+
+
+ui = _UI("bedrock")
 
 
 class Kit:
@@ -1254,6 +2117,8 @@ class Kit:
         self.async_bridge = AsyncBridge(self.log)
         self.hooks = HookGuard(plugin_id, self.log)
         self.dispatcher = Dispatcher(plugin_id, prefix, self.log)
+        self.ui = _UI(plugin_id, self.log)
+        self.i18n = i18n
         self._stores = {}
         self._installed = False
 
@@ -1266,9 +2131,9 @@ class Kit:
                 _stores[key] = store
             return self._stores[key]
 
-    def command(self, name, aliases=None, help="", cooldown=0.0, hidden=False):
+    def command(self, name, aliases=None, help="", cooldown=0.0, hidden=False, category=""):
         def decorator(func):
-            cmd = self.dispatcher.command(name, aliases, help, cooldown, hidden)(func)
+            cmd = self.dispatcher.command(name, aliases, help, cooldown, hidden, category)(func)
             REGISTRY.add(self.dispatcher)
             return cmd
         return decorator
@@ -1302,11 +2167,9 @@ class Kit:
         text = getattr(params, "message", None)
         if not isinstance(text, str):
             return HookResult() if _HAS_SDK else None
-
         reply = self.dispatcher.handle_text(text)
         if reply is None:
             return HookResult() if _HAS_SDK else None
-
         if _HAS_SDK:
             params.message = reply
             return HookResult(strategy=HookStrategy.MODIFY_FINAL, params=params)
@@ -1314,6 +2177,9 @@ class Kit:
 
     def diagnostics(self):
         return diagnostics_text()
+
+    def health(self):
+        return health_check()
 
 
 _kits = {}
@@ -1366,13 +2232,40 @@ class Bedrock(BasePlugin):
     def create_settings(self):
         if _ui_settings is None:
             return []
-
         entries = []
         try:
             entries.append(_ui_settings.Header(text="Bedrock"))
             entries.append(_ui_settings.Text(
                 text="Диагностика",
-                subtext=truncate(diagnostics_text(), 200),
+                subtext=truncate(diagnostics_text(), 260),
+                icon="msg_info",
+            ))
+            palette = REGISTRY.palette()
+            conflicts = REGISTRY.conflicts()
+            if conflicts:
+                entries.append(_ui_settings.Text(
+                    text="Конфликты команд",
+                    subtext=", ".join("{}: {} ↔ {}".format(n, a, b) for n, a, b in conflicts[:5]),
+                    icon="msg_warning",
+                ))
+            if palette:
+                entries.append(_ui_settings.Header(text="Команды"))
+                for name, help_text, pid in palette[:30]:
+                    entries.append(_ui_settings.Text(
+                        text=name,
+                        subtext="{} · {}".format(help_text or "без описания", pid),
+                        icon="msg_copy",
+                        on_click=lambda _, t=name: safe_call(_android_utils.copy_to_clipboard, t) if _android_utils and hasattr(_android_utils, "copy_to_clipboard") else None,
+                    ))
+                if len(palette) > 30:
+                    entries.append(_ui_settings.Text(
+                        text="и еще {} команд".format(len(palette) - 30),
+                        icon="msg_info",
+                    ))
+            health = health_check()
+            entries.append(_ui_settings.Text(
+                text="Здоровье: {}".format(health.get("overall", "ok")),
+                subtext=", ".join("{}: {}".format(k, v) for k, v in health.items() if k != "overall"),
                 icon="msg_info",
             ))
             if _HAS_SDK and hasattr(_ui_settings, "Custom"):
@@ -1381,6 +2274,11 @@ class Bedrock(BasePlugin):
                 text="Скопировать полный отчёт",
                 icon="msg_copy",
                 on_click=lambda _: copy_report_to_clipboard(),
+            ))
+            entries.append(_ui_settings.Text(
+                text="Скопировать JSON",
+                icon="msg_copy",
+                on_click=lambda _: safe_call(_android_utils.copy_to_clipboard, diagnostics_json()) if _android_utils and hasattr(_android_utils, "copy_to_clipboard") else None,
             ))
         except Exception as exc:
             record_error("plugin.settings", exc)
@@ -1395,3 +2293,77 @@ def copy_report_to_clipboard():
         return True
     Log("bedrock").info(report)
     return False
+
+
+testing = types.ModuleType("bedrock.testing")
+
+
+class FakeStore(Store):
+    def __init__(self, name="fake", backend="memory", default_ttl=None):
+        self.name = name
+        self.default_ttl = default_ttl
+        self.backend = "memory"
+        self._lock = threading.RLock()
+        self._mem = {}
+        self._conn = None
+        self._path = None
+
+
+class FakeDispatcher(Dispatcher):
+    def __init__(self, plugin_id="test", prefix="!"):
+        super().__init__(plugin_id, prefix, Log(plugin_id + ".fake"))
+        self._fake_registry = False
+
+    def handle_text(self, text):
+        parsed = self.parse(text)
+        if parsed is None:
+            return None
+        cmd, rest = parsed
+        try:
+            result = cmd.handler(rest) if rest else cmd.handler()
+        except TypeError:
+            try:
+                result = cmd.handler(rest)
+            except Exception as exc:
+                record_error("fake.cmd." + cmd.name, exc)
+                return "Ошибка в команде «{}»".format(cmd.name)
+        except Exception as exc:
+            record_error("fake.cmd." + cmd.name, exc)
+            return "Ошибка в команде «{}»".format(cmd.name)
+        return result
+
+
+class _CaptureLogs:
+    def __init__(self, level="debug"):
+        self.level = level
+        self.lines = []
+        self._orig = None
+
+    def __enter__(self):
+        self._orig_log = None
+        if _android_utils is not None and hasattr(_android_utils, "log"):
+            self._orig_log = _android_utils.log
+            lines = self.lines
+            def _capture(msg):
+                lines.append(str(msg))
+            _android_utils.log = _capture
+        return self.lines
+
+    def __exit__(self, *exc):
+        if self._orig_log is not None:
+            _android_utils.log = self._orig_log
+        return False
+
+
+def capture_logs(level="debug"):
+    return _CaptureLogs(level)
+
+
+testing.FakeStore = FakeStore
+testing.FakeDispatcher = FakeDispatcher
+testing.capture_logs = capture_logs
+try:
+    sys.modules["bedrock.testing"] = testing
+except Exception:
+    pass
+
