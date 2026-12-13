@@ -1,0 +1,823 @@
+from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
+from functools import partial
+import ast
+import codecs
+import os
+import re
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, HookResult, HookStrategy, MenuItemData, MenuItemType, MethodHook
+from client_utils import get_last_fragment
+from hook_utils import get_private_field
+from java import dynamic_proxy, jarray, jclass, jint
+from ui.bulletin import BulletinHelper
+
+
+__id__ = "xkdiff"
+__name__ = "xkDiff"
+__description__ = (
+    "Сравнивает два скачанных текстовых файла. В меню первого файла выберите "
+    "«Выбрать для сравнения», в меню второго — «Сравнить с выбранным». "
+    "Если выделены два файла, нажмите «Сравнить файлы». "
+    "Через ответ на файл: .xdiff old для первого, .xdiff для второго."
+)
+__author__ = "@xokeza, @exteraDiff"
+__icon__ = "xkplugg/2"
+__version__ = "1.2.0"
+__app_version__ = ">=13.1.1"
+__category__ = ["tools", "chats"]
+
+
+EXTENSIONS = (".plugin", ".txt", ".py", ".json")
+MAX_BYTES = 512 * 1024
+MAX_LINES = 6000
+ROWS_PER_PAGE = 120
+META_FIELDS = ("__id__", "__version__", "__app_version__", "__min_version__")
+REPLY_COMMANDS = {".xdiff old": "select", ".xdiff": "compare"}
+CHAT_CLASS = "org.telegram.ui.ChatActivity"
+
+LABELS = {
+    "select": ("Выбрать для сравнения", "Select for comparison"),
+    "compare": ("Сравнить с выбранным", "Compare with selected"),
+    "title": ("Сравнение файлов", "Compare files"),
+    "old": ("Старый файл", "Original file"),
+    "new": ("Новый файл", "New file"),
+    "back": ("Назад", "Back"),
+    "previous": ("Предыдущее изменение", "Previous change"),
+    "next": ("Следующее изменение", "Next change"),
+    "progress": ("Изменение {0} из {1}", "Change {0} of {1}"),
+    "part": (" · часть {0}/{1}", " · part {0}/{1}"),
+    "removed": ("Удалено строк: {0}", "Removed lines: {0}"),
+    "added": ("Добавлено строк: {0}", "Added lines: {0}"),
+    "same": ("Текст файлов совпадает", "The files contain the same text"),
+    "missing_ref": ("Сначала выберите первый файл", "Select the first file"),
+    "same_file": ("Выберите другой файл", "Select a different file"),
+    "unsupported": ("Выберите файл .plugin, .txt, .py или .json", "Choose a .plugin, .txt, .py or .json file"),
+    "reply": ("Введите команду в ответ на файл", "Reply to a file with the command"),
+    "download": ("Сначала скачайте «{0}» в чате", "Download “{0}” in the chat first"),
+    "big": ("Файл «{0}» превышает лимит 512 КиБ или 6000 строк", "“{0}” exceeds 512 KiB or 6000 lines"),
+    "encoding": ("Файл «{0}» должен быть текстом в UTF-8 или UTF-16 с BOM", "“{0}” must be UTF-8 text or UTF-16 with BOM"),
+    "selected": ("Выбран «{0}». Откройте меню второго файла", "Selected “{0}”. Open the second file’s menu"),
+    "busy": ("xkDiff обрабатывает файлы", "xkDiff is processing files"),
+    "error": ("xkDiff не смог открыть файл или сравнение", "xkDiff could not open the file or comparison"),
+    "no_end": ("Без перевода строки в конце файла", "No newline at end of file"),
+    "version": ("Версия", "Version"),
+    "minimum": ("Версия клиента", "Client version"),
+}
+
+
+def read_text(path):
+    with open(path, "rb") as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise OverflowError()
+    encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    data = raw.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+    if "\0" in data:
+        raise UnicodeError("NUL in text file")
+    lines = data.split("\n")
+    if data.endswith("\n"):
+        lines.pop()
+    elif data == "":
+        lines.clear()
+    if len(lines) > MAX_LINES:
+        raise OverflowError()
+    # The flag lets an added or removed final newline appear as a normal change.
+    return data, [(line, index < len(lines) - 1 or data.endswith("\n")) for index, line in enumerate(lines)]
+
+
+def metadata(name, source):
+    if not name.lower().endswith(".plugin"):
+        return {}
+    values = {}
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return values
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, (str, int, float)):
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id in META_FIELDS:
+                values[target.id] = str(node.value.value)[:160]
+    return values
+
+
+def changes(old_lines, new_lines):
+    added = removed = 0
+    hunks = []
+    matcher = SequenceMatcher(None, old_lines, new_lines)
+    for group in matcher.get_grouped_opcodes(3):
+        rows = []
+        for tag, a, b, c, d in group:
+            if tag == "equal":
+                rows.extend((" ", i + 1, line) for i, line in enumerate(old_lines[a:b], a))
+                continue
+            rows.extend(("-", i + 1, line) for i, line in enumerate(old_lines[a:b], a))
+            rows.extend(("+", i + 1, line) for i, line in enumerate(new_lines[c:d], c))
+            removed += b - a
+            added += d - c
+        old_start, old_end = group[0][1], group[-1][2]
+        new_start, new_end = group[0][3], group[-1][4]
+        old_count, new_count = old_end - old_start, new_end - new_start
+        header = "@@ -{},{} +{},{} @@".format(
+            old_start + bool(old_count), old_count, new_start + bool(new_count), new_count
+        )
+        hunks.append((header, rows))
+    return hunks, added, removed
+
+
+def language():
+    locale = jclass("org.telegram.messenger.LocaleController").getInstance().getCurrentLocale()
+    return int(str(locale.getLanguage()) != "ru") if locale is not None else 1
+
+
+def label(key, lang, *values):
+    return LABELS[key][lang].format(*values)
+
+
+class ClickListener(dynamic_proxy(jclass("android.view.View$OnClickListener"))):
+    def __init__(self, action):
+        super().__init__()
+        self.action = action
+
+    def onClick(self, view):
+        self.action()
+
+
+class FileProblem(Exception):
+    def __init__(self, key, name):
+        super().__init__(key, name)
+
+
+def attachment(context):
+    message = context.get("message")
+    if message is None or message.getDocument() is None:
+        return None
+    document = message.getDocument()
+    loader_class = jclass("org.telegram.messenger.FileLoader")
+    name = str(loader_class.getDocumentFileName(document) or "")
+    if not name.lower().endswith(EXTENSIONS):
+        return None
+    account = context.get("account")
+    if account is None:
+        account = message.currentAccount
+    key = (int(account), int(message.getDialogId()), int(message.getId()))
+    return key, name, message.messageOwner, document
+
+
+def selected_attachments(chat):
+    selected = get_private_field(chat, "selectedMessagesIds")
+    if selected is None:
+        return []
+    if hasattr(selected, "values"):
+        if selected.size() != 2:
+            return []
+        messages = list(selected.values().toArray())
+    else:
+        # Some Telegram bases use one SparseArray per source chat.
+        buckets = [selected] if hasattr(selected, "valueAt") else [
+            bucket for bucket in selected if bucket is not None
+        ]
+        if sum(bucket.size() for bucket in buckets) != 2:
+            return []
+        messages = [bucket.valueAt(index) for bucket in buckets for index in range(bucket.size())]
+    items = [attachment({"message": message}) for message in messages]
+    if any(item is None for item in items) or items[0][0] == items[1][0]:
+        return []
+    return sorted(items, key=lambda item: (int(item[2].date), item[0][2], item[0][1]))
+
+
+def load_attachment(item):
+    key, name, owner, document = item
+    if int(document.size) > MAX_BYTES:
+        raise FileProblem("big", name)
+    loader = jclass("org.telegram.messenger.FileLoader").getInstance(key[0])
+    candidates = [str(owner.attachPath or "")]
+    for resolve in (
+        lambda: loader.getPathToMessage(owner),
+        lambda: loader.getPathToAttach(document),
+        lambda: loader.getPathToAttach(document, True),
+    ):
+        try:
+            file = resolve()
+            if file is not None:
+                candidates.append(str(file.getAbsolutePath()))
+        except Exception:
+            # The available FileLoader overloads can vary across clients.
+            continue
+    for path in dict.fromkeys(candidates):
+        if not os.path.isfile(path):
+            continue
+        try:
+            if int(document.size) > 0 and os.path.getsize(path) < int(document.size):
+                continue
+            source, lines = read_text(path)
+        except OSError:
+            continue
+        except UnicodeError:
+            raise FileProblem("encoding", name) from None
+        except OverflowError:
+            raise FileProblem("big", name) from None
+        return key, name, lines, metadata(name, source)
+    raise FileProblem("download", name)
+
+
+def compare_files(first, second):
+    hunks, added, removed = changes(first[2], second[2])
+    return first, second, hunks, added, removed
+
+
+def compare_selected(items):
+    first, second = [load_attachment(item) for item in items]
+    first_meta, second_meta = first[3], second[3]
+    plugin_id = first_meta.get("__id__")
+    if plugin_id and plugin_id == second_meta.get("__id__"):
+        old = first_meta.get("__version__", "")
+        new = second_meta.get("__version__", "")
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", old) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", new):
+            old_parts = tuple(int(part) for part in old.split("."))
+            new_parts = tuple(int(part) for part in new.split("."))
+            if old_parts > new_parts:
+                first, second = second, first
+    return compare_files(first, second)
+
+
+class SelectionHook(MethodHook):
+    def __init__(self, plugin, clear=False):
+        self.plugin = plugin
+        self.clear = clear
+
+    def after_hooked_method(self, param):
+        if self.clear:
+            self.plugin.remove_selection_button(param.thisObject)
+        else:
+            self.plugin.refresh_selection_button(param.thisObject)
+
+
+def blend_color(base, overlay, amount):
+    rgb = 0
+    for shift in (16, 8, 0):
+        first = (base >> shift) & 255
+        second = (overlay >> shift) & 255
+        rgb |= round(first + (second - first) * amount) << shift
+    return rgb - 0x1000000  # Opaque Android ARGB as a signed Java int.
+
+
+def tinted_alpha(color, alpha):
+    value = (alpha << 24) | (color & 0xFFFFFF)
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
+class DiffStyle:
+    def __init__(self, activity):
+        self.density = float(activity.getResources().getDisplayMetrics().density)
+        self.theme = jclass("org.telegram.ui.ActionBar.Theme")
+        self.parse = jclass("android.graphics.Color").parseColor
+        self.surface = self.theme_color("key_windowBackgroundWhite", "#19202d")
+        self.foreground = self.theme_color("key_windowBackgroundWhiteBlackText", "#f0f3fa")
+        red, green, blue = (self.surface >> 16) & 255, (self.surface >> 8) & 255, self.surface & 255
+        self.dark = 299 * red + 587 * green + 114 * blue < 128000
+        accent = self.theme_color("key_windowBackgroundWhiteBlueText", "#aebcff" if self.dark else "#365399")
+        self.accent = blend_color(accent, self.foreground, 0.12 if self.dark else 0.16)
+        self.background = blend_color(self.surface, self.parse("#000000") if self.dark else accent, 0.24 if self.dark else 0.05)
+        self.muted = blend_color(self.foreground, self.surface, 0.34)
+        self.outline = blend_color(self.surface, self.foreground, 0.12)
+        self.tint = blend_color(self.surface, self.accent, 0.15 if self.dark else 0.10)
+        self.red = self.parse("#ff9aab" if self.dark else "#a1243e")
+        self.green = self.parse("#93e2b9" if self.dark else "#146949")
+        self.removed_bg = blend_color(self.surface, self.red, 0.15 if self.dark else 0.10)
+        self.added_bg = blend_color(self.surface, self.green, 0.15 if self.dark else 0.10)
+        try:
+            self.motion = bool(jclass("android.animation.ValueAnimator").areAnimatorsEnabled())
+        except Exception:
+            self.motion = True
+
+    def dp(self, value):
+        return int(value * self.density + 0.5)
+
+    def theme_color(self, key, fallback):
+        try:
+            return self.theme.getColor(getattr(self.theme, key))
+        except Exception:
+            return self.parse(fallback)
+
+    def shape(self, color, radius, stroke=None, end=None):
+        drawable_class = jclass("android.graphics.drawable.GradientDrawable")
+        if end is None:
+            drawable = drawable_class()
+            drawable.setColor(color)
+        else:
+            orientation = jclass("android.graphics.drawable.GradientDrawable$Orientation").TL_BR
+            drawable = drawable_class(orientation, jarray(jint)([color, end]))
+        drawable.setCornerRadius(float(self.dp(radius)))
+        if stroke is not None:
+            drawable.setStroke(max(1, self.dp(1)), stroke)
+        return drawable
+
+    def state_color(self, color):
+        return jclass("android.content.res.ColorStateList").valueOf(color)
+
+    def ripple(self, color, radius, stroke=None):
+        return jclass("android.graphics.drawable.RippleDrawable")(
+            self.state_color(tinted_alpha(self.accent, 42)),
+            self.shape(color, radius, stroke),
+            self.shape(self.surface, radius),
+        )
+
+    def enter(self, view, offset_x=0, offset_y=0, scale=1.0, duration=220):
+        if not self.motion:
+            return
+        animation = view.animate()
+        animation.cancel()
+        view.setAlpha(0.0)
+        view.setTranslationX(float(self.dp(abs(offset_x)) * (-1 if offset_x < 0 else 1)))
+        view.setTranslationY(float(self.dp(offset_y)))
+        view.setScaleX(scale)
+        view.setScaleY(scale)
+        interpolator = jclass("android.view.animation.PathInterpolator")(0.18, 0.72, 0.24, 1.0)
+        animation.alpha(1.0).translationX(0.0).translationY(0.0).scaleX(1.0).scaleY(1.0)
+        animation.setInterpolator(interpolator).setDuration(duration).start()
+
+
+class DiffDialog:
+    def __init__(self, activity, lang, data):
+        self.lang = lang
+        self.first, self.second, self.hunks, self.added, self.removed = data
+        self.pages = []
+        for index, (header, rows) in enumerate(self.hunks):
+            count = (len(rows) + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE
+            for part in range(count):
+                start = part * ROWS_PER_PAGE
+                self.pages.append((index, part + 1, count, header, rows[start:start + ROWS_PER_PAGE]))
+        self.index = 0
+        self.activity = activity
+        self.style = DiffStyle(activity)
+        self.dp = self.style.dp
+        self.dialog = jclass("android.app.Dialog")(activity)
+        self.dialog.requestWindowFeature(1)  # Window.FEATURE_NO_TITLE
+        self.linear = jclass("android.widget.LinearLayout")
+        self.params = jclass("android.widget.LinearLayout$LayoutParams")
+        self.TextView = jclass("android.widget.TextView")
+        self.typeface = jclass("android.graphics.Typeface")
+
+    def text(self, value, size, color, bold=False):
+        view = self.TextView(self.activity)
+        view.setText(value)
+        view.setTextSize(float(size))
+        view.setTextColor(color)
+        if bold:
+            view.setTypeface(self.typeface.DEFAULT_BOLD)
+        return view
+
+    def button(self, symbol, hint, action, primary=False):
+        style = self.style
+        view = self.text(symbol, 22, style.accent, True)
+        view.setGravity(17)
+        view.setContentDescription(hint)
+        view.setBackground(style.ripple(style.tint if primary else style.surface, 15, style.outline))
+        view.setOnClickListener(ClickListener(action))
+        view.setFocusable(True)
+        return view
+
+    def column(self):
+        view = self.linear(self.activity)
+        view.setOrientation(1)
+        return view
+
+    def row(self):
+        view = self.linear(self.activity)
+        view.setGravity(16)
+        return view
+
+    def add_panel(self, column, view, gap=10):
+        params = self.params(-1, -2)
+        params.bottomMargin = self.dp(gap)
+        column.addView(view, params)
+
+    def divider(self):
+        view = jclass("android.view.View")(self.activity)
+        view.setBackgroundColor(self.style.outline)
+        return view
+
+    def file_row(self, title, name, current=False):
+        style = self.style
+        row = self.row()
+        row.setPadding(self.dp(10), self.dp(9), self.dp(10), self.dp(9))
+        icon = self.text("▤", 21, style.accent if current else style.muted, True)
+        icon.setGravity(17)
+        icon.setBackground(style.shape(style.tint if current else style.background, 12))
+        row.addView(icon, self.params(self.dp(40), self.dp(40)))
+        caption = self.column()
+        caption.setPadding(self.dp(11), 0, 0, 0)
+        caption.addView(self.text(title, 12, style.muted))
+        name_view = self.text(name, 15, style.foreground, True)
+        name_view.setMaxLines(2)
+        name_view.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
+        caption.addView(name_view)
+        row.addView(caption, self.params(0, -2, 1.0))
+        return row
+
+    def show(self):
+        style = self.style
+        root = self.column()
+        root.setBackgroundColor(style.background)
+
+        bar = self.row()
+        bar.setBackgroundColor(style.surface)
+        bar.setPadding(self.dp(12), self.dp(8), self.dp(16), self.dp(8))
+        back = self.button("←", label("back", self.lang), self.dialog.dismiss)
+        bar.addView(back, self.params(self.dp(46), self.dp(46)))
+        titles = self.column()
+        titles.setPadding(self.dp(12), 0, 0, 0)
+        titles.addView(self.text(label("title", self.lang), 20, style.foreground, True))
+        titles.addView(self.text(__name__, 12, style.accent, True))
+        bar.addView(titles, self.params(0, -2, 1.0))
+        root.addView(bar, self.params(-1, -2))
+        root.addView(self.divider(), self.params(-1, self.dp(1)))
+
+        self.scroll = jclass("android.widget.ScrollView")(self.activity)
+        self.scroll.setFillViewport(True)
+        self.scroll.setVerticalScrollBarEnabled(False)
+        content = self.column()
+        content.setPadding(self.dp(14), self.dp(12), self.dp(14), self.dp(14))
+
+        files = self.column()
+        files.setPadding(self.dp(3), self.dp(2), self.dp(3), self.dp(2))
+        files.setBackground(style.shape(style.surface, 19, style.outline, style.tint))
+        files.addView(self.file_row(label("old", self.lang), self.first[1]), self.params(-1, -2))
+        rule = self.params(-1, self.dp(1))
+        rule.setMargins(self.dp(12), 0, self.dp(12), 0)
+        files.addView(self.divider(), rule)
+        files.addView(self.file_row(label("new", self.lang), self.second[1], current=True), self.params(-1, -2))
+        self.add_panel(content, files)
+        self.add_panel(content, self.summary())
+
+        self.block = self.column()
+        self.block.setBackground(style.shape(style.surface, 17, style.outline))
+        self.block.setClipToOutline(True)
+        if self.pages:
+            content.addView(self.block, self.params(-1, -2))
+        self.scroll.addView(content)
+        root.addView(self.scroll, self.params(-1, 0, 1.0))
+
+        if self.pages:
+            root.addView(self.divider(), self.params(-1, self.dp(1)))
+            root.addView(self.footer(), self.params(-1, -2))
+            self.render()
+
+        self.dialog.setContentView(root)
+        window = self.dialog.getWindow()
+        window.setBackgroundDrawable(style.shape(style.background, 0))
+        window.setWindowAnimations(0)
+        self.dialog.show()
+        window.setLayout(-1, -1)
+        window.setStatusBarColor(style.surface)
+        window.setNavigationBarColor(style.surface)
+        decor = window.getDecorView()
+        light_bars = 8192 | 16  # LIGHT_STATUS_BAR | LIGHT_NAVIGATION_BAR
+        flags = decor.getSystemUiVisibility() & ~light_bars
+        decor.setSystemUiVisibility(flags if style.dark else flags | light_bars)
+        style.enter(content, offset_y=14, duration=270)
+
+    def badge(self, value, color, background):
+        badge = self.text(value, 15, color, True)
+        badge.setGravity(17)
+        badge.setPadding(self.dp(12), self.dp(5), self.dp(12), self.dp(5))
+        badge.setBackground(self.style.shape(background, 10))
+        return badge
+
+    def summary(self):
+        style = self.style
+        card = self.column()
+        card.setBackground(style.shape(style.surface, 16, style.outline))
+        card.setPadding(self.dp(12), self.dp(9), self.dp(12), self.dp(9))
+        previous, current = self.first[3], self.second[3]
+        fields = (
+            ("ID", previous.get("__id__"), current.get("__id__")),
+            (label("version", self.lang), previous.get("__version__"), current.get("__version__")),
+            (label("minimum", self.lang),
+             previous.get("__app_version__", previous.get("__min_version__")),
+             current.get("__app_version__", current.get("__min_version__"))),
+        )
+        for title, old, new in fields:
+            if old != new:
+                field = self.text("{}  {} → {}".format(title, old or "—", new or "—"), 14, style.foreground, True)
+                field.setPadding(0, self.dp(2), 0, self.dp(6))
+                card.addView(field, self.params(-1, -2))
+        if self.hunks:
+            counts = self.row()
+            removed = self.badge("−{}".format(self.removed), style.red, style.removed_bg)
+            removed.setContentDescription(label("removed", self.lang, self.removed))
+            removed_params = self.params(-2, -2)
+            removed_params.setMarginEnd(self.dp(6))
+            counts.addView(removed, removed_params)
+            added = self.badge("+{}".format(self.added), style.green, style.added_bg)
+            added.setContentDescription(label("added", self.lang, self.added))
+            counts.addView(added, self.params(-2, -2))
+            card.addView(counts)
+        else:
+            card.addView(self.text(label("same", self.lang), 15, style.foreground, True))
+        return card
+
+    def footer(self):
+        style = self.style
+        footer = self.row()
+        footer.setPadding(self.dp(14), self.dp(8), self.dp(14), self.dp(8))
+        footer.setBackgroundColor(style.surface)
+        self.previous = self.button("←", label("previous", self.lang), partial(self.move, -1))
+        self.next = self.button("→", label("next", self.lang), partial(self.move, 1), primary=True)
+        footer.addView(self.previous, self.params(self.dp(48), self.dp(46)))
+        status = self.column()
+        status.setGravity(17)
+        status.setPadding(self.dp(10), 0, self.dp(10), 0)
+        self.progress = self.text("", 13, style.foreground, True)
+        self.progress.setGravity(17)
+        status.addView(self.progress, self.params(-1, -2))
+        progress_class = jclass("android.widget.ProgressBar")
+        attr = jclass("android.R$attr").progressBarStyleHorizontal
+        self.track = progress_class(self.activity, None, attr)
+        self.track.setMax(len(self.pages))
+        self.track.setProgressTintList(style.state_color(style.accent))
+        self.track.setProgressBackgroundTintList(style.state_color(style.outline))
+        track_params = self.params(-1, self.dp(4))
+        track_params.setMargins(self.dp(10), self.dp(5), self.dp(10), 0)
+        status.addView(self.track, track_params)
+        footer.addView(status, self.params(0, -2, 1.0))
+        footer.addView(self.next, self.params(self.dp(48), self.dp(46)))
+        return footer
+
+    def move(self, offset):
+        index = self.index + offset
+        if not 0 <= index < len(self.pages):
+            return
+        self.index = index
+        self.render()
+        if self.scroll.getScrollY() > self.block.getTop():
+            self.scroll.scrollTo(0, self.block.getTop())
+        self.style.enter(self.block, offset_x=12 * offset, duration=200)
+
+    def code_row(self, marker, number, line, newline):
+        style = self.style
+        background, indicator = {
+            "+": (style.added_bg, style.green),
+            "-": (style.removed_bg, style.red),
+            " ": (style.surface, style.outline),
+        }[marker]
+        row = self.linear(self.activity)
+        row.setBackgroundColor(background)
+        rail = jclass("android.view.View")(self.activity)
+        rail.setBackgroundColor(indicator)
+        row.addView(rail, self.params(self.dp(2), -1))
+        gutter = self.text(str(number), 12, style.muted)
+        gutter.setGravity(53)
+        gutter.setPadding(0, self.dp(4), self.dp(6), self.dp(4))
+        gutter.setTypeface(self.typeface.MONOSPACE)
+        row.addView(gutter, self.params(self.dp(39), -2))
+        sign = self.text(marker.replace("-", "−"), 13, indicator, True)
+        sign.setPadding(0, self.dp(3), 0, self.dp(4))
+        sign.setGravity(49)
+        row.addView(sign, self.params(self.dp(20), -2))
+        value = line.expandtabs(4)
+        if marker != " " and not newline:
+            value += "\n\\ " + label("no_end", self.lang)
+        code = self.text(value, 13, style.foreground)
+        code.setTextDirection(3)  # Code reads left to right.
+        code.setTypeface(self.typeface.MONOSPACE)
+        code.setPadding(0, self.dp(4), self.dp(8), self.dp(4))
+        row.addView(code, self.params(0, -2, 1.0))
+        return row
+
+    def render(self):
+        style = self.style
+        group, part, parts, header, rows = self.pages[self.index]
+        self.block.removeAllViews()
+        heading = self.text(header, 12, style.accent, True)
+        heading.setTypeface(self.typeface.MONOSPACE)
+        heading.setPadding(self.dp(12), self.dp(9), self.dp(12), self.dp(9))
+        heading.setBackgroundColor(style.tint)
+        self.block.addView(heading, self.params(-1, -2))
+        for marker, number, (line, newline) in rows:
+            self.block.addView(self.code_row(marker, number, line, newline), self.params(-1, -2))
+        state = label("progress", self.lang, group + 1, len(self.hunks))
+        if parts > 1:
+            state += label("part", self.lang, part, parts)
+        self.progress.setText(state)
+        self.track.setProgress(self.index + 1, style.motion)
+        for control, enabled in ((self.previous, self.index > 0), (self.next, self.index < len(self.pages) - 1)):
+            control.setEnabled(enabled)
+            control.setAlpha(1.0 if enabled else 0.36)
+
+
+class XkDiffPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xkdiff")
+        self.first = {}
+        self.busy = False
+        self.dialog = None
+        self.selection_button = None
+        self.selection_chat = None
+        self.selection_hooks = []
+        try:
+            self.lang = language()
+        except Exception:
+            self.lang = 1
+        self.add_on_send_message_hook()
+        for key in ("select", "compare"):
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+                item_id="xkdiff_" + key,
+                text=label(key, self.lang),
+                on_click=partial(self.on_file_click, key),
+                condition="message != null && message.getDocument() != null",
+            ))
+        self.install_selection_hooks()
+
+    def on_plugin_unload(self):
+        worker, self.worker = self.worker, None
+        self.first.clear()
+        if worker is not None:
+            worker.shutdown(wait=False, cancel_futures=True)
+        if self.dialog is not None:
+            run_on_ui_thread(self.dialog.dismiss)
+            self.dialog = None
+        for handle in self.selection_hooks:
+            try:
+                self.unhook_method(handle)
+            except Exception:
+                self.log("xkDiff: could not remove a selection hook")
+        self.selection_hooks.clear()
+        run_on_ui_thread(self.remove_selection_button)
+
+    def install_selection_hooks(self):
+        try:
+            chat_class = jclass(CHAT_CLASS)
+        except Exception:
+            return
+        for name, clear in (
+            ("addToSelectedMessages", False),
+            ("updateActionModeTitle", False),
+            ("updateVisibleRows", False),
+            ("onBackPressed", False),
+            ("onResume", False),
+            ("onPause", True),
+            ("onFragmentDestroy", True),
+        ):
+            try:
+                hooks = self.hook_all_methods(chat_class, name, SelectionHook(self, clear))
+                self.selection_hooks.extend(hooks or ())
+            except Exception:
+                continue
+
+    def remove_selection_button(self, chat=None):
+        if chat is not None and chat != self.selection_chat:
+            return
+        button, self.selection_button = self.selection_button, None
+        self.selection_chat = None
+        if button is not None and button.getParent() is not None:
+            button.getParent().removeView(button)
+
+    def refresh_selection_button(self, chat):
+        if self.worker is None or chat != get_last_fragment():
+            return
+        try:
+            items = selected_attachments(chat)
+            if not items:
+                self.remove_selection_button(chat)
+                return
+            root = chat.getFragmentView()
+            if not isinstance(root, jclass("android.widget.FrameLayout")):
+                return
+            if self.selection_chat == chat and self.selection_button.getParent() == root:
+                return
+            self.remove_selection_button()
+            activity = chat.getParentActivity()
+            if activity is None:
+                return
+            style = DiffStyle(activity)
+            button = jclass("android.widget.TextView")(activity)
+            button.setText(label("title", self.lang))
+            button.setTextSize(15.0)
+            button.setTypeface(jclass("android.graphics.Typeface").DEFAULT_BOLD)
+            button.setTextColor(style.accent)
+            button.setGravity(17)
+            button.setPadding(style.dp(20), 0, style.dp(20), 0)
+            button.setBackground(style.ripple(style.tint, 23, style.outline))
+            button.setElevation(float(style.dp(6)))
+            button.setFocusable(True)
+            button.setOnClickListener(ClickListener(partial(self.start_selected, chat)))
+            params = jclass("android.widget.FrameLayout$LayoutParams")(-2, style.dp(46), 81)
+            params.bottomMargin = style.dp(86)
+            root.addView(button, params)
+            self.selection_button, self.selection_chat = button, chat
+            style.enter(button, offset_y=8, scale=0.94, duration=220)
+        except Exception:
+            # Selection hooks are optional on forks with different chat internals.
+            self.remove_selection_button(chat)
+
+    def start_selected(self, chat):
+        if chat != get_last_fragment():
+            return
+        try:
+            items = selected_attachments(chat)
+            if not items:
+                self.remove_selection_button(chat)
+                return
+            self.submit("compare", items[0][0][0], compare_selected, items)
+        except Exception:
+            BulletinHelper.show_error(label("error", self.lang))
+
+    def submit(self, action, account, job, *args):
+        worker = self.worker
+        if worker is None:
+            return
+        if self.busy:
+            BulletinHelper.show_info(label("busy", self.lang))
+            return
+        future = worker.submit(job, *args)
+        self.busy = True
+        future.add_done_callback(
+            lambda result: run_on_ui_thread(partial(self.finish, worker, account, action, result))
+        )
+
+    def on_file_click(self, action, context):
+        run_on_ui_thread(partial(self.start, action, context))
+
+    def on_send_message_hook(self, account, params):
+        message = getattr(params, "message", None)
+        if message is None:
+            return HookResult()
+        action = REPLY_COMMANDS.get(str(message).strip().lower())
+        if action is None:
+            return HookResult()
+        reply = getattr(params, "replyToMsg", None)
+        if reply is None:
+            BulletinHelper.show_info(label("reply", self.lang))
+        else:
+            self.on_file_click(action, {"account": account, "message": reply})
+        return HookResult(strategy=HookStrategy.CANCEL)
+
+    def start(self, action, context):
+        if self.worker is None:
+            return
+        if self.busy:
+            BulletinHelper.show_info(label("busy", self.lang))
+            return
+        try:
+            item = attachment(context)
+            if item is None:
+                BulletinHelper.show_info(label("unsupported", self.lang))
+                return
+            account = item[0][0]
+            if action == "compare":
+                first = self.first.get(account)
+                if first is None:
+                    BulletinHelper.show_info(label("missing_ref", self.lang))
+                    return
+                if first[0] == item[0]:
+                    BulletinHelper.show_info(label("same_file", self.lang))
+                    return
+                self.submit(action, account, self.compare_attachment, first, item)
+            else:
+                self.submit(action, account, load_attachment, item)
+        except Exception:
+            self.log("xkDiff: could not resolve attachment")
+            BulletinHelper.show_error(label("error", self.lang))
+
+    @staticmethod
+    def compare_attachment(first, item):
+        return compare_files(first, load_attachment(item))
+
+    def finish(self, worker, account, action, future):
+        if worker is not self.worker:
+            return
+        self.busy = False
+        try:
+            result = future.result()
+            if action == "select":
+                self.first[account] = result
+                BulletinHelper.show_success(label("selected", self.lang, result[1]))
+                return
+            fragment = get_last_fragment()
+            activity = fragment.getParentActivity() if fragment is not None else None
+            if activity is None or activity.isFinishing():
+                BulletinHelper.show_error(label("error", self.lang))
+                return
+            if self.dialog is not None and self.dialog.isShowing():
+                self.dialog.dismiss()
+            display = DiffDialog(activity, self.lang, result)
+            display.show()
+            self.dialog = display.dialog
+        except FileProblem as problem:
+            key, name = problem.args
+            BulletinHelper.show_error(label(key, self.lang, name))
+        except Exception:
+            self.log("xkDiff: could not finish selection or comparison")
+            BulletinHelper.show_error(label("error", self.lang))
