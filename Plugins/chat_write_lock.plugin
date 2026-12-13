@@ -1,0 +1,379 @@
+import re
+import time
+from datetime import datetime
+
+from android_utils import log, run_on_ui_thread
+from base_plugin import (
+    BasePlugin,
+    HookResult,
+    HookStrategy,
+    MenuItemData,
+    MenuItemType,
+)
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Selector, Switch, Text
+
+from org.telegram.messenger import MessagesController, UserConfig
+
+__id__ = "chat_write_lock"
+__name__ = "Chat Write Lock"
+__author__ = "@GetXetra"
+__version__ = "1.0.0"
+__min_version__ = "13.1.1"
+__icon__ = "Xetra/0"
+__description__ = """Запрещает отправку сообщений в выбранных чатах, чтобы случайно ничего не написать. Можно ограничить блокировку ночными часами и временно снять её.
+
+Включить: три точки в чате → Плагины → «Запрет писать» или команда .lock
+Снять: .unlock, на время: .unlock 15 (минут)
+"""
+__category__ = ["chats", "tools"]
+
+TAG = "[WriteLock]"
+KEY = "locked_chats"
+CMD_RE = re.compile(r"^\.(lock|unlock)(?:\s+(\d+))?\s*$", re.I)
+TEMP_MINUTES = [1, 5, 10, 30, 60]
+HOURS = [f"{h:02d}:00" for h in range(24)]
+
+
+# ------------------------------------------------------------ i18n
+
+_STR = {
+    "ru": {
+        "header": "Запрет писать",
+        "mode": "Когда блокировать",
+        "mode_always": "Всегда",
+        "mode_quiet": "Только в тихие часы",
+        "quiet_from": "Тихие часы: с",
+        "quiet_to": "Тихие часы: до",
+        "temp_len": "Временная разблокировка",
+        "min": "мин",
+        "allow_cmd": "Пропускать команды, начинающиеся с точки",
+        "notify": "Показывать сообщение при блокировке",
+        "rule_private": "Блокировать все личные чаты (кроме Избранного)",
+        "rule_groups": "Блокировать все группы",
+        "chats": "Заблокированные чаты (нажми, чтобы снять запрет)",
+        "none": "Пока нет заблокированных чатов",
+        "unlock_all": "Снять запрет везде",
+        "menu_toggle": "Запрет писать: вкл/выкл",
+        "menu_temp": "Разблокировать на время",
+        "on": "Писать в этот чат нельзя",
+        "off": "Запрет снят",
+        "all_off": "Запрет снят везде",
+        "blocked": "Чат заблокирован для отправки",
+        "blocked_quiet": "Тихие часы: писать нельзя",
+        "temp_on": "Разблокировано на {n} мин",
+        "not_locked": "Этот чат не заблокирован",
+        "no_chat": "Чат не определён",
+    },
+    "en": {
+        "header": "Write lock",
+        "mode": "When to block",
+        "mode_always": "Always",
+        "mode_quiet": "Only during quiet hours",
+        "quiet_from": "Quiet hours: from",
+        "quiet_to": "Quiet hours: to",
+        "temp_len": "Temporary unlock",
+        "min": "min",
+        "allow_cmd": "Allow commands starting with a dot",
+        "notify": "Show a message when blocked",
+        "rule_private": "Lock all private chats (except Saved Messages)",
+        "rule_groups": "Lock all groups",
+        "chats": "Locked chats (tap to unlock)",
+        "none": "No locked chats yet",
+        "unlock_all": "Unlock everywhere",
+        "menu_toggle": "Write lock: on/off",
+        "menu_temp": "Unlock for a while",
+        "on": "Writing to this chat is locked",
+        "off": "Lock removed",
+        "all_off": "All locks removed",
+        "blocked": "Sending is locked in this chat",
+        "blocked_quiet": "Quiet hours: sending is locked",
+        "temp_on": "Unlocked for {n} min",
+        "not_locked": "This chat is not locked",
+        "no_chat": "Chat not detected",
+    },
+}
+
+
+def _lang():
+    try:
+        from org.telegram.messenger import LocaleController
+        code = str(LocaleController.getInstance().getCurrentLocale().getLanguage()).lower()
+        if code.startswith(("ru", "uk", "be")):
+            return "ru"
+    except Exception:
+        pass
+    return "en"
+
+
+def _t(key, **kw):
+    s = _STR.get(_lang(), _STR["en"]).get(key) or _STR["en"].get(key, key)
+    return s.format(**kw) if kw else s
+
+
+# ------------------------------------------------------------ helpers
+
+def _int(v, default=0):
+    try:
+        return int(v)
+    except Exception:
+        return default
+
+
+def _info(text):
+    run_on_ui_thread(lambda: BulletinHelper.show_info(str(text)))
+
+
+def _error(text):
+    run_on_ui_thread(lambda: BulletinHelper.show_error(str(text)))
+
+
+# ------------------------------------------------------------ plugin
+
+class ChatWriteLock(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.locked = set()
+        self.temp = {}  # dialog_id -> unix time when the temporary unlock ends
+
+    # ---- lifecycle
+    def on_plugin_load(self):
+        self.locked = self._load()
+        self.temp = {}
+        self.add_on_send_message_hook()
+        try:
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text=_t("menu_toggle"), icon="msg_mute",
+                item_id="wl_chat_toggle", on_click=self.on_toggle))
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                text=_t("menu_toggle"), icon="msg_mute",
+                item_id="wl_profile_toggle", on_click=self.on_toggle))
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text=_t("menu_temp"), icon="msg_timer",
+                item_id="wl_chat_temp", on_click=self.on_temp_unlock))
+        except Exception as e:
+            log(f"{TAG} menu: {e}")
+
+    # ---- storage
+    def _load(self):
+        try:
+            raw = self.get_setting(KEY, "") or ""
+            return {int(x) for x in str(raw).split(",") if x.strip()}
+        except Exception:
+            return set()
+
+    def _save(self, reload=False):
+        raw = ",".join(str(x) for x in sorted(self.locked))
+        try:
+            self.set_setting(KEY, raw, reload_settings=reload)
+        except TypeError:
+            self.set_setting(KEY, raw)
+        except Exception as e:
+            log(f"{TAG} cannot save: {e}")
+
+    # ---- rules
+    def _in_quiet_hours(self):
+        start = _int(self.get_setting("start_h", 23), 23)
+        end = _int(self.get_setting("end_h", 7), 7)
+        hour = datetime.now().hour
+        if start == end:
+            return True
+        if start < end:
+            return start <= hour < end
+        return hour >= start or hour < end
+
+    def _my_uid(self):
+        try:
+            return _int(UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId())
+        except Exception:
+            return 0
+
+    def _locked_by_rule(self, did):
+        try:
+            mc = MessagesController.getInstance(UserConfig.selectedAccount)
+            if did > 0 and self.get_setting("rule_private", False):
+                user = mc.getUser(did)
+                return not bool(getattr(user, "bot", False))
+            if did < 0 and self.get_setting("rule_groups", False):
+                chat = mc.getChat(-did)
+                return chat is not None and not bool(getattr(chat, "broadcast", False))
+        except Exception as e:
+            log(f"{TAG} rule: {e}")
+        return False
+
+    def _is_configured(self, did):
+        """Locked by hand or by a rule. Saved Messages are never locked."""
+        if did == self._my_uid():
+            return False
+        return did in self.locked or self._locked_by_rule(did)
+
+    def is_blocked(self, dialog_id):
+        if not self._is_configured(dialog_id):
+            return False
+        until = self.temp.get(dialog_id)
+        if until:
+            if time.time() < until:
+                return False
+            self.temp.pop(dialog_id, None)
+        if _int(self.get_setting("mode", 0)) == 1:
+            return self._in_quiet_hours()
+        return True
+
+    # ---- settings screen
+    def _title(self, did):
+        try:
+            mc = MessagesController.getInstance(UserConfig.selectedAccount)
+            if did > 0:
+                user = mc.getUser(did)
+                if user is not None:
+                    name = f"{user.first_name or ''} {user.last_name or ''}".strip()
+                    return name or (f"@{user.username}" if user.username else str(did))
+            else:
+                chat = mc.getChat(-did)
+                if chat is not None and chat.title:
+                    return str(chat.title)
+        except Exception:
+            pass
+        return str(did)
+
+    def create_settings(self):
+        items = [
+            Header(text=_t("header")),
+            Selector(key="mode", text=_t("mode"), default=0,
+                     items=[_t("mode_always"), _t("mode_quiet")]),
+            Selector(key="start_h", text=_t("quiet_from"), default=23, items=HOURS),
+            Selector(key="end_h", text=_t("quiet_to"), default=7, items=HOURS),
+            Selector(key="temp_idx", text=_t("temp_len"), default=1,
+                     items=[f"{m} {_t('min')}" for m in TEMP_MINUTES]),
+            Switch(key="allow_commands", text=_t("allow_cmd"), default=True),
+            Switch(key="notify", text=_t("notify"), default=True),
+            Switch(key="rule_private", text=_t("rule_private"), default=False),
+            Switch(key="rule_groups", text=_t("rule_groups"), default=False),
+            Divider(text=_t("chats")),
+        ]
+        if self.locked:
+            for did in sorted(self.locked):
+                items.append(Text(
+                    text=self._title(did),
+                    on_click=lambda view=None, d=did: self._unlock(d),
+                ))
+            items.append(Text(
+                text=_t("unlock_all"), red=True,
+                on_click=lambda view=None: self._unlock_all(),
+            ))
+        else:
+            items.append(Text(text=_t("none")))
+        return items
+
+    def _unlock(self, did):
+        self.locked.discard(did)
+        self.temp.pop(did, None)
+        self._save(reload=True)
+
+    def _unlock_all(self):
+        self.locked.clear()
+        self.temp.clear()
+        self._save(reload=True)
+        _info(_t("all_off"))
+
+    # ---- menu handlers
+    @staticmethod
+    def _dialog_from_context(ctx):
+        did = _int(ctx.get("dialog_id"))
+        if did:
+            return did
+        uid = _int(ctx.get("userId"))
+        if uid:
+            return uid
+        cid = _int(ctx.get("chatId"))
+        if cid:
+            return -abs(cid)  # groups, supergroups and channels all use -id
+        user = ctx.get("user")
+        if user is not None:
+            return _int(getattr(user, "id", 0))
+        chat = ctx.get("chat")
+        if chat is not None:
+            return -abs(_int(getattr(chat, "id", 0)))
+        return 0
+
+    def on_toggle(self, ctx):
+        try:
+            did = self._dialog_from_context(ctx)
+            if not did:
+                _error(_t("no_chat"))
+                return
+            if did in self.locked:
+                self.locked.discard(did)
+                self.temp.pop(did, None)
+                _info(_t("off"))
+            else:
+                self.locked.add(did)
+                _info(_t("on"))
+            self._save()
+        except Exception as e:
+            log(f"{TAG} toggle: {e}")
+            _error(f"error: {e}")
+
+    def on_temp_unlock(self, ctx):
+        try:
+            did = self._dialog_from_context(ctx)
+            if not did:
+                _error(_t("no_chat"))
+                return
+            if not self._is_configured(did):
+                _info(_t("not_locked"))
+                return
+            idx = min(max(_int(self.get_setting("temp_idx", 1), 1), 0), len(TEMP_MINUTES) - 1)
+            minutes = TEMP_MINUTES[idx]
+            self.temp[did] = time.time() + minutes * 60
+            _info(_t("temp_on", n=minutes))
+        except Exception as e:
+            log(f"{TAG} temp unlock: {e}")
+            _error(f"error: {e}")
+
+    # ---- sending hook
+    def on_send_message_hook(self, account, params):
+        try:
+            peer = _int(getattr(params, "peer", 0))
+            text = getattr(params, "message", None)
+            if peer and text and self._command(peer, str(text).strip()):
+                return HookResult(strategy=HookStrategy.CANCEL)
+            if peer and self.is_blocked(peer):
+                if (self.get_setting("allow_commands", True) and text
+                        and str(text).lstrip().startswith(".")):
+                    return HookResult()
+                if self.get_setting("notify", True):
+                    quiet = _int(self.get_setting("mode", 0)) == 1
+                    _error(_t("blocked_quiet" if quiet else "blocked"))
+                return HookResult(strategy=HookStrategy.CANCEL)
+        except Exception as e:
+            log(f"{TAG} send hook: {e}")
+        return HookResult()
+
+    def _command(self, peer, text):
+        """.lock | .unlock | .unlock N (minutes). Work even in locked chats."""
+        m = CMD_RE.match(text)
+        if not m:
+            return False
+        cmd, num = m.group(1).lower(), m.group(2)
+        if peer == self._my_uid():
+            return False  # Saved Messages are never locked
+        if cmd == "lock":
+            self.locked.add(peer)
+            self.temp.pop(peer, None)
+            self._save()
+            _info(_t("on"))
+        elif num:
+            self.locked.add(peer)
+            self.temp[peer] = time.time() + int(num) * 60
+            self._save()
+            _info(_t("temp_on", n=int(num)))
+        else:
+            self.locked.discard(peer)
+            self.temp.pop(peer, None)
+            self._save()
+            _info(_t("off"))
+        return True
