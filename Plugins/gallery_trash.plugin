@@ -1,0 +1,1303 @@
+import json
+import os
+import shutil
+import threading
+import time
+import traceback
+from typing import Any, List
+
+from android.view import View
+from java import dynamic_proxy, jarray, jclass, jfloat, jint, jlong
+
+from android_utils import log, run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Input, Selector, Text
+
+__id__ = "gallery_trash"
+__name__ = "Gallery Trash"
+__description__ = "Добавляет в галерею выбора вложений пункт «Удалить»: файл не стирается сразу, а попадает в корзину и хранится заданное число дней. Корзину можно открыть в настройках плагина, восстановить файлы или удалить их окончательно."
+__author__ = "@dur0v_monk & @Just_Plugin"
+__version__ = "1.0.12"
+__min_version__ = "13.2.2"
+__icon__ = "JustPlugin/9"
+__app_version__ = ">=13.2.2"
+__category__ = ["media"]
+
+TAG = "[GalleryTrash] "
+MAX_LOGS = 40
+DEL_ID = 9871
+GAP_ID = 9872
+REQ_CODE = 48771
+RESULT_OK = -1
+DEFAULT_DAYS = 30
+MAX_DAYS = 3650
+DAY = 86400
+
+LAYOUT = "org.telegram.ui.Components.ChatAttachAlertPhotoLayout"
+LAUNCH = "org.telegram.ui.LaunchActivity"
+
+
+def dlog(msg):
+    try:
+        log(TAG + str(msg))
+    except Exception:
+        pass
+
+
+_STATE = {"plugin": None}
+
+
+def is_ru():
+    p = _STATE["plugin"]
+    try:
+        return int(p.get_setting("lang", 0)) == 0 if p is not None else True
+    except Exception:
+        return True
+
+
+def tr(ru, en):
+    return ru if is_ru() else en
+
+
+def jfield(obj, name):
+    """Поле объекта по имени, включая приватные и унаследованные."""
+    c = obj.getClass()
+    while c is not None:
+        try:
+            f = c.getDeclaredField(name)
+            f.setAccessible(True)
+            return f.get(obj)
+        except Exception:
+            c = c.getSuperclass()
+    return None
+
+
+def jset(obj, name, value):
+    """Записывает поле объекта (в том числе приватное и унаследованное)."""
+    c = obj.getClass()
+    while c is not None:
+        try:
+            f = c.getDeclaredField(name)
+            f.setAccessible(True)
+            f.set(obj, value)
+            return True
+        except Exception:
+            c = c.getSuperclass()
+    return False
+
+
+def jset_static(class_name, name, value):
+    try:
+        f = jclass("java.lang.Class").forName(class_name).getDeclaredField(name)
+        f.setAccessible(True)
+        f.set(None, value)
+        return True
+    except Exception:
+        return False
+
+
+def human_size(n):
+    n = float(n)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024 or unit == "ГБ":
+            return ("%d %s" % (n, unit)) if unit == "Б" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
+class _Click(dynamic_proxy(View.OnClickListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onClick(self, view):
+        try:
+            self.fn(view)
+        except Exception:
+            dlog("click: " + traceback.format_exc())
+
+
+class _Dlg(dynamic_proxy(jclass("org.telegram.ui.ActionBar.AlertDialog$OnButtonClickListener"))):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onClick(self, dialog, which):
+        try:
+            self.fn()
+        except Exception:
+            dlog("dialog: " + traceback.format_exc())
+
+
+class CountHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            self.plugin.on_count(param.thisObject, int(param.args[0]))
+        except Exception:
+            self.plugin.elog("count")
+
+
+class MenuHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if int(param.args[0]) == DEL_ID and self.plugin.enabled:
+                self.plugin.dlog("нажат пункт «Удалить»")
+                param.setResult(None)
+                self.plugin.trash_selected(param.thisObject)
+        except Exception:
+            self.plugin.elog("menu")
+            self.plugin.say(tr("Ошибка: ", "Error: ") + traceback.format_exc().strip().splitlines()[-1][:120], True)
+
+
+class ResultHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            if int(param.args[0]) == REQ_CODE:
+                self.plugin.on_delete_result(int(param.args[1]))
+        except Exception:
+            self.plugin.elog("result")
+
+
+class Store:
+    """Индекс файлов лежит в приватной папке приложения, сами файлы в выбранной папке корзины."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.custom = ""
+
+    def root(self):
+        Env = jclass("android.os.Environment")
+        return str(Env.getExternalStorageDirectory().getAbsolutePath())
+
+    def legacy_dir(self):
+        base = None
+        try:
+            FL = jclass("org.telegram.messenger.FileLoader")
+            base = str(FL.getDirectory(jint(FL.MEDIA_DIR_IMAGE)).getParentFile().getAbsolutePath())
+        except Exception:
+            pass
+        if not base:
+            ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+            base = str(ctx.getExternalFilesDir(None).getAbsolutePath())
+        return os.path.join(base, ".trashCan")
+
+    def default_dir(self):
+        Env = jclass("android.os.Environment")
+        down = str(Env.getExternalStoragePublicDirectory(Env.DIRECTORY_DOWNLOADS).getAbsolutePath())
+        return os.path.join(down, "Telegram", ".trashCan")
+
+    def dir(self):
+        """Выбранная папка корзины (по умолчанию Download/Telegram/.trashCan)."""
+        raw = (self.custom or "").strip()
+        if not raw:
+            d = self.default_dir()
+        else:
+            if raw.startswith("~/"):
+                raw = os.path.join(self.root(), raw[2:])
+            elif not raw.startswith("/"):
+                raw = os.path.join(self.root(), raw)
+            d = raw.rstrip("/")
+        return d
+
+    def prepare(self, d):
+        fresh = not os.path.isdir(d)
+        os.makedirs(d, exist_ok=True)
+        if fresh:
+            # скрываем от галереи только папку, созданную самим плагином
+            try:
+                open(os.path.join(d, ".nomedia"), "w").close()
+            except Exception:
+                pass
+        return d
+
+    def index_path(self):
+        ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+        return os.path.join(str(ctx.getFilesDir().getAbsolutePath()), "gallery_trash_index.json")
+
+    def read(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [r for r in data if isinstance(r, dict) and "name" in r]
+
+    def load(self):
+        with self.lock:
+            path = self.index_path()
+            if os.path.exists(path):
+                try:
+                    return self.read(path)
+                except Exception:
+                    return []
+            # перенос индекса из прежней папки (первые версии)
+            try:
+                old = self.legacy_dir()
+                items = self.read(os.path.join(old, "index.json"))
+                for r in items:
+                    r.setdefault("dir", old)
+                self.save(items)
+                return items
+            except Exception:
+                return []
+
+    def save(self, items):
+        with self.lock:
+            path = self.index_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False)
+            os.replace(tmp, path)
+
+    def path(self, rec):
+        return os.path.join(rec.get("dir") or self.legacy_dir(), rec["name"])
+
+
+class GalleryTrashPlugin(BasePlugin):
+    def on_plugin_load(self):
+        _STATE["plugin"] = self
+        self.logs = 0
+        self.enabled = True
+        self.store = Store()
+        self.menus = {}
+        self.view_state = {"filter": 0, "sort": 0, "rev": False}
+        self.pending = None
+        self.cached_count = 0
+        n = 0
+        n += self.hook(LAYOUT, "onSelectedItemsCountChanged", 1, CountHook(self))
+        n += self.hook(LAYOUT, "onMenuItemClick", 1, MenuHook(self))
+        n += self.hook(LAUNCH, "onActivityResult", 3, ResultHook(self))
+        self.dlog("хуков установлено: %d из 3" % n)
+        self.sync_path()
+        threading.Thread(target=self.startup_check, daemon=True).start()
+
+    def startup_check(self):
+        self.purge()
+        self.refresh_settings()
+
+    def on_plugin_unload(self):
+        self.enabled = False
+        _STATE["plugin"] = None
+        for menu in list(self.menus.values()):
+            try:
+                menu.hideSubItem(jint(DEL_ID))
+                menu.hideSubItem(jint(GAP_ID))
+            except Exception:
+                pass
+
+    def hook(self, class_name, method_name, argc, hook):
+        count = 0
+        try:
+            cls = jclass("java.lang.Class").forName(class_name)
+            for m in cls.getDeclaredMethods():
+                if str(m.getName()) == method_name and len(m.getParameterTypes()) == argc:
+                    if self.hook_method(m, hook):
+                        count += 1
+        except Exception:
+            self.elog("hook " + method_name)
+        if not count:
+            self.dlog("не найден: %s.%s" % (class_name.rsplit(".", 1)[-1], method_name))
+        return 1 if count else 0
+
+    # ---------- служебное ----------
+    def dlog(self, msg):
+        if self.logs < MAX_LOGS:
+            self.logs += 1
+            dlog(msg)
+
+    def elog(self, where):
+        self.dlog("ERR in %s: %s" % (where, traceback.format_exc()))
+
+    def cfg(self, key, default):
+        try:
+            return self.get_setting(key, default)
+        except Exception:
+            return default
+
+    def dp(self, x):
+        return int(jclass("org.telegram.messenger.AndroidUtilities").dp(jfloat(float(x))))
+
+    def activity(self):
+        return jclass(LAUNCH).instance
+
+    def say(self, text, error=False):
+        """Обычные сообщения только в лог; реальные ошибки показываются уведомлением Telegram."""
+        self.dlog(text)
+        if error:
+            def show():
+                try:
+                    BulletinHelper.show_error(str(text))
+                except Exception:
+                    pass
+            run_on_ui_thread(show)
+
+    def notify(self, text):
+        """Уведомление в стиле Telegram (используется только для пустой корзины, удаления и восстановления)."""
+        def show():
+            try:
+                BulletinHelper.show_info(text)
+            except Exception:
+                self.dlog(text)
+        run_on_ui_thread(show)
+
+    def refresh_settings(self):
+        """Счётчик считаем в фоне, на UI-потоке только перерисовываем настройки."""
+        def work():
+            try:
+                self.cached_count = len(self.store.load())
+            except Exception:
+                self.elog("count")
+
+            def run():
+                try:
+                    jclass("com.exteragram.messenger.plugins.PluginsController").getInstance().loadPluginSettings(__id__)
+                except Exception:
+                    pass
+            run_on_ui_thread(run)
+        threading.Thread(target=work, daemon=True).start()
+
+    def sync_path(self):
+        try:
+            self.store.custom = str(self.cfg("path", "") or "")
+        except Exception:
+            self.store.custom = ""
+
+    def days(self):
+        try:
+            d = int(str(self.cfg("days", str(DEFAULT_DAYS))).strip())
+        except Exception:
+            d = DEFAULT_DAYS
+        return max(1, min(MAX_DAYS, d))
+
+    # ---------- настройки ----------
+    def create_settings(self) -> List[Any]:
+        count = self.cached_count
+        try:
+            days_input = Input(key="days", text=tr("Хранить, дней", "Keep for, days"), default=str(DEFAULT_DAYS),
+                               subtext=tr("Через сколько дней файлы удаляются окончательно (1–%d)", "Days until files are deleted permanently (1–%d)") % MAX_DAYS)
+        except TypeError:
+            days_input = Input(key="days", text=tr("Хранить, дней", "Keep for, days"), default=str(DEFAULT_DAYS))
+        try:
+            path_input = Input(key="path", text=tr("Папка корзины", "Trash folder"), default="",
+                               subtext=tr("Пусто: Download/Telegram/.trashCan. Можно указать путь, например ~/Download/Trash", "Empty: Download/Telegram/.trashCan. You can set a path, e.g. ~/Download/Trash"))
+        except TypeError:
+            path_input = Input(key="path", text=tr("Папка корзины", "Trash folder"), default="")
+        def lang_changed(*_):
+            self.refresh_settings()
+        try:
+            lang_sel = Selector(key="lang", text="Язык / Language", items=["Русский", "English"], default=0,
+                                on_change=lang_changed)
+        except TypeError:
+            lang_sel = Selector(key="lang", text="Язык / Language", items=["Русский", "English"], default=0)
+        return [
+            Header(text=tr("Корзина", "Trash")),
+            days_input,
+            path_input,
+            Text(text=tr("Открыть корзину (%d)", "Open trash (%d)") % count, icon="msg_media",
+                 on_click=lambda v: run_on_ui_thread(self.open_trash)),
+            Text(text=tr("Очистить корзину", "Empty trash"), red=True, icon="msg_delete",
+                 on_click=lambda v: run_on_ui_thread(self.confirm_clear)),
+            Divider(text=tr("Файлы хранятся в папке Download/Telegram/.trashCan (путь можно изменить выше). Выбери фото в галерее вложений, открой меню «⋮» и нажми «Удалить».", "Files are kept in Download/Telegram/.trashCan (the path can be changed above). Select photos in the attachment gallery, open the ⋮ menu and tap Delete.")),
+            lang_sel,
+        ]
+
+    # ---------- пункт меню в галерее ----------
+    def on_count(self, layout, count):
+        alert = jfield(layout, "parentAlert")
+        menu = jfield(alert, "selectedMenuItem") if alert is not None else None
+        if menu is None:
+            return
+        key = int(jclass("java.lang.System").identityHashCode(menu))
+        if key not in self.menus:
+            if menu.getSubItem(jint(DEL_ID)) is None:  # пункт мог остаться от прежней загрузки плагина
+                R = jclass("org.telegram.messenger.R$drawable")
+                Theme = jclass("org.telegram.ui.ActionBar.Theme")
+                if menu.getSubItem(jint(GAP_ID)) is None:
+                    menu.addColoredGap(jint(GAP_ID))
+                item = menu.addSubItem(jint(DEL_ID), jint(int(R.msg_delete)), tr("Удалить", "Delete"))
+                red = int(Theme.getColor(jint(int(Theme.key_text_RedBold))))
+                item.setTextColor(jint(red))
+                item.setIconColor(jint(red))
+            self.menus[key] = menu
+            if len(self.menus) > 6:
+                self.menus.pop(next(iter(self.menus)))
+        if count > 0 and self.enabled:
+            menu.showSubItem(jint(GAP_ID))
+            menu.showSubItem(jint(DEL_ID))
+        else:
+            menu.hideSubItem(jint(GAP_ID))
+            menu.hideSubItem(jint(DEL_ID))
+
+    # ---------- перемещение в корзину ----------
+    def trash_selected(self, layout):
+        selected = layout.getSelectedPhotos()
+        total = int(selected.size())
+        items = []
+        errors = []
+        it = selected.values().iterator()
+        while it.hasNext():
+            e = it.next()
+            try:
+                path = e.getClass().getField("path").get(e)
+                vid = e.getClass().getField("isVideo").get(e)
+                imid = e.getClass().getField("imageId").get(e)
+                if path is None:
+                    errors.append("path=null")
+                    continue
+                items.append({"id": int(imid), "path": str(path), "video": bool(vid)})
+            except Exception:
+                errors.append(traceback.format_exc().strip().splitlines()[-1][:100])
+        self.dlog("выбрано: %d, подходит: %d, ошибки: %s" % (total, len(items), errors[:2]))
+        if not items:
+            self.say(tr("Нечего удалять (выбрано %d%s)", "Nothing to delete (selected %d%s)") % (total, ", " + errors[0] if errors else ""), True)
+            return
+        if self.pending:
+            return
+        self.confirm_move(layout, items)
+
+    def confirm_move(self, layout, items):
+        Builder = jclass("org.telegram.ui.ActionBar.AlertDialog$Builder")
+        b = Builder(self.activity())
+        b.setTitle(tr("Переместить в корзину?", "Move to trash?"))
+        b.setMessage(tr("Выбрано файлов: %d. Они будут храниться %d дн., потом удалятся окончательно.", "Files selected: %d. They will be kept for %d days, then deleted permanently.") % (len(items), self.days()))
+        b.setPositiveButton(tr("Переместить", "Move"), _Dlg(lambda: threading.Thread(target=self.do_move, args=(layout, items), daemon=True).start()))
+        b.setNegativeButton(tr("Отмена", "Cancel"), _Dlg(lambda: None))
+        b.show()
+
+    def do_move(self, layout, items):
+        try:
+            self.sync_path()
+            d = self.store.dir()
+            done = []
+            renamed = []
+            failed = 0
+            fallback_used = False
+            for it in items:
+                src = it["path"]
+                try:
+                    if not os.path.isfile(src):
+                        failed += 1
+                        continue
+                    stamp = int(time.time() * 1000)
+                    name = "%d_%s" % (stamp, os.path.basename(src))
+                    target = d
+                    try:
+                        self.store.prepare(target)
+                        k = 0
+                        while os.path.exists(os.path.join(target, name)):
+                            k += 1
+                            name = "%d_%d_%s" % (stamp, k, os.path.basename(src))
+                        try:
+                            os.rename(src, os.path.join(target, name))  # перемещение самого оригинала
+                            renamed.append(src)
+                        except OSError:
+                            # Android не даёт перемещать чужие файлы: копируем, оригинал удалится после подтверждения
+                            if shutil.disk_usage(target).free < os.path.getsize(src) + 64 * 1024 * 1024:
+                                raise OSError("not enough space")
+                            shutil.copy2(src, os.path.join(target, name))
+                    except Exception:
+                        self.elog("copy в выбранную папку")
+                        target = self.store.prepare(self.store.legacy_dir())
+                        fallback_used = True
+                        shutil.copy2(src, os.path.join(target, name))
+                    dst = os.path.join(target, name)
+                    done.append({"name": name, "title": os.path.basename(src), "dir": target, "orig": src, "ts": int(time.time()),
+                                 "size": os.path.getsize(dst), "video": it["video"], "id": it["id"]})
+                except Exception:
+                    failed += 1
+                    self.elog("copy")
+            sdk = int(jclass("android.os.Build$VERSION").SDK_INT)
+            for rec in done:
+                rec["pending"] = True
+            with self.store.lock:
+                saved = self.store.load()
+                saved.extend(done)
+                self.store.save(saved)
+            need = []
+            for rec in done:
+                try:
+                    os.remove(rec["orig"])
+                except Exception:
+                    pass
+                if os.path.exists(rec["orig"]):
+                    need.append(rec)
+            if need and sdk < 30:
+                self.cancel_pending(need)
+                done = [r for r in done if r not in need]
+                failed += len(need)
+                need = []
+            for rec in done:
+                if rec not in need:
+                    rec.pop("pending", None)
+            if done:
+                with self.store.lock:
+                    pend = {r["name"] for r in need}
+                    names = {r["name"]: r for r in done}
+                    cur = self.store.load()
+                    for r in cur:
+                        if r["name"] in names and r["name"] not in pend:
+                            r.pop("pending", None)
+                    self.store.save(cur)
+            self.refresh_settings()
+            self.dlog("в корзине: %d (перемещено без копирования: %d), не удалось: %d, оригинал ждёт подтверждения: %d, папка: %s" % (len(done), len(renamed), failed, len(need), d))
+            self.rescan(renamed)
+            if fallback_used:
+                self.say(tr("В выбранную папку записать не удалось, файлы сохранены во внутреннюю папку Telegram", "Could not write to the chosen folder, files were saved to Telegram's internal folder"), True)
+            moved_now = [r for r in done if r not in need]
+            if moved_now:
+                ids = set(r["id"] for r in moved_now)
+                run_on_ui_thread(lambda: self.drop_from_gallery(ids, layout))
+            if need:
+                run_on_ui_thread(lambda: self.request_delete(need, layout))
+            else:
+                self.finish_report(len(moved_now), failed)
+        except Exception:
+            self.elog("do_move")
+            self.say(tr("Ошибка: ", "Error: ") + traceback.format_exc().strip().splitlines()[-1][:120], True)
+
+    def rescan(self, paths):
+        """Сообщает галерее Android, что файлов на старых местах больше нет."""
+        if not paths:
+            return
+        try:
+            ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+            String = jclass("java.lang.String")
+            jclass("android.media.MediaScannerConnection").scanFile(ctx, jarray(String)(paths), None, None)
+        except Exception:
+            self.elog("rescan")
+
+    def finish_report(self, moved, failed):
+        if moved and not failed:
+            return
+        elif moved:
+            self.say(tr("В корзину: %d, не удалось: %d", "Moved to trash: %d, failed: %d") % (moved, failed), True)
+        else:
+            self.say(tr("Не удалось переместить в корзину", "Could not move to trash"), True)
+
+    def discard_copy(self, rec):
+        try:
+            os.remove(self.store.path(rec))
+        except Exception:
+            pass
+
+    def request_delete(self, need, layout):
+        """Android 11+: чужие файлы удаляются только после системного подтверждения."""
+        try:
+            MediaStore = jclass("android.provider.MediaStore")
+            ContentUris = jclass("android.content.ContentUris")
+            images = jclass("android.provider.MediaStore$Images$Media").EXTERNAL_CONTENT_URI
+            videos = jclass("android.provider.MediaStore$Video$Media").EXTERNAL_CONTENT_URI
+            uris = jclass("java.util.ArrayList")()
+            for rec in need:
+                uris.add(ContentUris.withAppendedId(videos if rec["video"] else images, jlong(rec["id"])))
+            act = self.activity()
+            pi = MediaStore.createDeleteRequest(act.getContentResolver(), uris)
+            self.pending = {"recs": need, "layout": layout}
+            act.startIntentSenderForResult(pi.getIntentSender(), jint(REQ_CODE), None, jint(0), jint(0), jint(0))
+        except Exception:
+            self.elog("request_delete")
+            self.cancel_pending(need)
+            self.say(tr("Не удалось запросить удаление", "Could not request deletion"), True)
+
+    def on_delete_result(self, code):
+        p = self.pending
+        self.pending = None
+        if not p:
+            return
+        recs = p["recs"]
+        self.dlog("результат запроса удаления: %d" % code)
+        if code == RESULT_OK:
+            names = set(r["name"] for r in recs)
+            with self.store.lock:
+                cur = self.store.load()
+                for r in cur:
+                    if r["name"] in names:
+                        r.pop("pending", None)
+                self.store.save(cur)
+            ids = set(r["id"] for r in recs)
+            self.drop_from_gallery(ids, p["layout"])
+        else:
+            self.cancel_pending(recs)
+
+    def cancel_pending(self, recs):
+        names = set(r["name"] for r in recs)
+        with self.store.lock:
+            self.store.save([r for r in self.store.load() if r["name"] not in names])
+        for r in recs:
+            self.discard_copy(r)
+        self.refresh_settings()
+
+    def drop_from_gallery(self, ids, layout):
+        """После перемещения снимает выбор и убирает файлы из уже загруженной галереи."""
+        self.clear_selection(ids, layout)
+        MCN = "org.telegram.messenger.MediaController"
+        try:
+            MC = jclass(MCN)
+            System = jclass("java.lang.System")
+            seen = set()
+            albums = []
+            for name in ("allMediaAlbumEntry", "allPhotosAlbumEntry", "allVideosAlbumEntry"):
+                try:
+                    albums.append(getattr(MC, name))
+                except Exception:
+                    pass
+            for name in ("allMediaAlbums", "allPhotoAlbums"):
+                try:
+                    albums.extend(list(getattr(MC, name)))
+                except Exception:
+                    pass
+            for name in ("selectedAlbumEntry", "galleryAlbumEntry"):
+                try:
+                    albums.append(jfield(layout, name))
+                except Exception:
+                    pass
+            for a in albums:
+                if a is None:
+                    continue
+                h = int(System.identityHashCode(a))
+                if h in seen:
+                    continue
+                seen.add(h)
+                photos = a.photos
+                gone = [photos.get(i) for i in range(int(photos.size())) if int(photos.get(i).imageId) in ids]
+                for entry in gone:
+                    photos.remove(entry)
+                for i in ids:
+                    a.photosByIds.delete(jint(i))
+            # опустевшие альбомы убираем так же, как это делает сам Telegram при пустой галерее
+            for name in ("allMediaAlbums", "allPhotoAlbums"):
+                try:
+                    lst = getattr(MC, name)
+                    empty = [lst.get(i) for i in range(int(lst.size())) if int(lst.get(i).photos.size()) == 0]
+                    for e in empty:
+                        lst.remove(e)
+                except Exception:
+                    pass
+            for name in ("allMediaAlbumEntry", "allPhotosAlbumEntry", "allVideosAlbumEntry"):
+                try:
+                    e = getattr(MC, name)
+                    if e is not None and int(e.photos.size()) == 0:
+                        jset_static(MCN, name, None)
+                except Exception:
+                    pass
+            if layout is not None:
+                for name in ("selectedAlbumEntry", "galleryAlbumEntry"):
+                    e = jfield(layout, name)
+                    if e is not None and int(e.photos.size()) == 0:
+                        jset(layout, name, None)
+        except Exception:
+            self.elog("drop_from_gallery")
+        self.refresh_gallery(layout)
+
+    def clear_selection(self, ids, layout):
+        """Снимает выбор с перемещённых файлов, чтобы Telegram не считал их выбранными."""
+        try:
+            Layout = jclass(LAYOUT)
+            selected = Layout.selectedPhotos
+            order = Layout.selectedPhotosOrder
+            keep = []
+            for i in range(int(order.size())):
+                key = order.get(i)
+                entry = selected.get(key)
+                gone = entry is None
+                if not gone:
+                    try:
+                        gone = int(entry.imageId) in ids
+                    except Exception:
+                        gone = False
+                if gone:
+                    selected.remove(key)
+                else:
+                    keep.append(key)
+            order.clear()  # список пересобирается целиком, без remove(int)/remove(Object)
+            for key in keep:
+                order.add(key)
+        except Exception:
+            self.elog("clear_selection")
+
+    def refresh_gallery(self, layout):
+        if layout is None:
+            return
+        try:
+            NC = jclass("org.telegram.messenger.NotificationCenter")
+            NC.getGlobalInstance().postNotificationName(jint(int(NC.albumsDidLoad)), jarray(jclass("java.lang.Object"))([]))
+        except Exception:
+            self.elog("albumsDidLoad")
+        for name in ("adapter", "cameraAttachAdapter"):
+            try:
+                ad = jfield(layout, name)
+                if ad is not None:
+                    ad.notifyDataSetChanged()
+            except Exception:
+                self.elog("adapter " + name)
+        try:
+            alert = jfield(layout, "parentAlert")
+            if alert is not None:
+                alert.updateCountButton(jint(1))
+            layout.onSelectedItemsCountChanged(jint(int(layout.getSelectedItemsCount())))
+        except Exception:
+            self.elog("refresh_gallery")
+
+    # ---------- автоочистка ----------
+    def purge(self):
+        try:
+            limit = time.time() - self.days() * DAY
+            with self.store.lock:
+                items = self.store.load()
+                keep = []
+                removed = 0
+                changed = False
+                for r in items:
+                    stale = r.get("pending") and not self.pending and time.time() - int(r.get("ts", 0)) > 300
+                    if stale and os.path.exists(r.get("orig", "")):
+                        # запрос на удаление оригинала не подтверждён: копия в корзине не нужна
+                        self.discard_copy(r)
+                        removed += 1
+                    elif int(r.get("ts", 0)) < limit:
+                        self.discard_copy(r)
+                        removed += 1
+                    else:
+                        if stale:
+                            r.pop("pending", None)
+                            changed = True
+                        keep.append(r)
+                if removed or changed:
+                    self.store.save(keep)
+            if removed:
+                self.dlog("автоочистка: удалено %d" % removed)
+                self.refresh_settings()
+        except Exception:
+            self.elog("purge")
+
+    # ---------- окно корзины ----------
+    def open_trash(self):
+        """Список читается в фоновом потоке, окно строится уже на UI-потоке."""
+        def work():
+            try:
+                self.sync_path()
+                self.purge()
+                items = self.store.load()
+                if not items:
+                    self.notify(tr("Корзина пуста", "Trash is empty"))
+                    return
+                run_on_ui_thread(lambda: self.show_trash(items))
+            except Exception:
+                self.elog("open_trash")
+                self.say(tr("Не удалось открыть корзину", "Could not open the trash"), True)
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_trash(self, all_items):
+        try:
+            act = self.activity()
+            Theme = jclass("org.telegram.ui.ActionBar.Theme")
+            col = lambda key: int(Theme.getColor(jint(int(getattr(Theme, key)))))
+            text_color, gray_color = col("key_dialogTextBlack"), col("key_dialogTextGray2")
+            accent, red = col("key_dialogTextBlue"), col("key_text_RedBold")
+
+            def argb(alpha, base):
+                c = (alpha << 24) | (base & 0xFFFFFF)
+                return c - (1 << 32) if c >= (1 << 31) else c
+
+            LL = jclass("android.widget.LinearLayout")
+            LP = jclass("android.widget.LinearLayout$LayoutParams")
+            TextView = jclass("android.widget.TextView")
+            ImageView = jclass("android.widget.ImageView")
+            ScrollView = jclass("android.widget.ScrollView")
+            Truncate = jclass("android.text.TextUtils$TruncateAt")
+            GD = jclass("android.graphics.drawable.GradientDrawable")
+            CheckBox2 = jclass("org.telegram.ui.Components.CheckBox2")
+            state = self.view_state
+            selected = set()
+            rows = {}
+            views = {}
+            cache = {}
+            ttl = self.days() * DAY
+            now = time.time()
+            filters = [tr("Все", "All"), tr("Фото", "Photos"), tr("Видео", "Videos"),
+                       tr("Скоро удалятся", "Expiring soon")]
+            sort_names = [tr("По дате", "By date"), tr("По размеру", "By size"), tr("По названию", "By name")]
+            sort_phrases = [
+                (tr("Сначала новые", "Newest first"), tr("Сначала старые", "Oldest first")),
+                (tr("Сначала крупные", "Largest first"), tr("Сначала мелкие", "Smallest first")),
+                ("А → Я" if is_ru() else "A → Z", "Я → А" if is_ru() else "Z → A"),
+            ]
+
+            def make_check():
+                cb = CheckBox2(act, jint(22), None)
+                try:
+                    cb.setColor(jint(int(Theme.key_dialogRoundCheckBox)), jint(int(Theme.key_dialogBackground)),
+                                jint(int(Theme.key_dialogRoundCheckBoxCheck)))
+                except Exception:
+                    pass
+                cb.setDrawUnchecked(True)
+                cb.setDrawBackgroundAsArc(jint(10))
+                cb.setChecked(False, False)
+                return cb
+
+            def chip(text):
+                tv = TextView(act)
+                tv.setText(text)
+                tv.setTextSize(jfloat(13.0))
+                tv.setGravity(17)
+                tv.setPadding(self.dp(12), self.dp(6), self.dp(12), self.dp(6))
+                return tv
+
+            def paint_chip(tv, active):
+                gd = GD()
+                gd.setCornerRadius(jfloat(float(self.dp(16))))
+                gd.setColor(jint(argb(0x33, accent) if active else argb(0x14, text_color)))
+                tv.setBackground(gd)
+                tv.setTextColor(jint(accent if active else text_color))
+
+            def visible():
+                items = list(all_items)
+                if state["filter"] == 1:
+                    items = [r for r in items if not r.get("video")]
+                elif state["filter"] == 2:
+                    items = [r for r in items if r.get("video")]
+                elif state["filter"] == 3:
+                    items = [r for r in items if int(r.get("ts", 0)) + ttl - now <= 3 * DAY]
+                key = state["sort"]
+                if key == 0:
+                    items.sort(key=lambda r: int(r.get("ts", 0)), reverse=True)
+                elif key == 1:
+                    items.sort(key=lambda r: int(r.get("size", 0)), reverse=True)
+                else:
+                    items.sort(key=lambda r: str(r.get("title") or r["name"]).lower())
+                if state["rev"]:
+                    items.reverse()
+                return items
+
+            def popup(anchor, labels, current, on_pick):
+                """Выпадающий список Telegram под кнопкой; если не получилось, просто листает значения."""
+                try:
+                    Layout = jclass("org.telegram.ui.ActionBar.ActionBarPopupWindow$ActionBarPopupWindowLayout")
+                    Window = jclass("org.telegram.ui.ActionBar.ActionBarPopupWindow")
+                    MenuItem = jclass("org.telegram.ui.ActionBar.ActionBarMenuItem")
+                    layout = Layout(act, None)
+                    holder = {}
+                    for i, label in enumerate(labels):
+                        cell = MenuItem.addItem(layout, jint(0), label, True, None)
+                        cell.setChecked(i == current)
+                        cell.setOnClickListener(_Click(lambda v, k=i: (holder["w"].dismiss(), on_pick(k))))
+                    w = Window(layout, jint(-2), jint(-2))
+                    w.setOutsideTouchable(True)
+                    w.setFocusable(True)
+                    holder["w"] = w
+                    w.showAsDropDown(anchor, jint(0), jint(0))
+                except Exception:
+                    self.elog("popup")
+                    on_pick((current + 1) % len(labels))
+
+            root = LL(act)
+            root.setOrientation(1)
+            bar = LL(act)
+            bar.setOrientation(0)
+            bar.setGravity(16)
+            bar.setPadding(self.dp(16), self.dp(6), self.dp(16), self.dp(2))
+            filter_chip = chip("")
+            sort_chip = chip("")
+            rev_chip = chip("⇅")
+            fl = LP(jint(-2), jint(-2))
+            fl.setMargins(0, 0, self.dp(8), 0)
+            bar.addView(filter_chip, fl)
+            sl2 = LP(jint(-2), jint(-2))
+            sl2.setMargins(0, 0, self.dp(8), 0)
+            bar.addView(sort_chip, sl2)
+            bar.addView(rev_chip, LP(jint(-2), jint(-2)))
+            root.addView(bar, LP(jint(-1), jint(-2)))
+            summary = TextView(act)
+            summary.setTextColor(jint(gray_color))
+            summary.setTextSize(jfloat(12.0))
+            summary.setPadding(self.dp(18), self.dp(6), self.dp(16), self.dp(2))
+            root.addView(summary, LP(jint(-1), jint(-2)))
+            all_row = LL(act)
+            all_row.setOrientation(0)
+            all_row.setGravity(16)
+            all_row.setPadding(self.dp(16), self.dp(6), self.dp(16), self.dp(6))
+            all_box = make_check()
+            all_row.addView(all_box, LP(jint(self.dp(24)), jint(self.dp(24))))
+            all_text = TextView(act)
+            all_text.setText(tr("Выбрать все", "Select all"))
+            all_text.setTextColor(jint(text_color))
+            all_text.setTextSize(jfloat(15.0))
+            lp0 = LP(jint(-2), jint(-2))
+            lp0.setMargins(self.dp(16), 0, 0, 0)
+            all_row.addView(all_text, lp0)
+            root.addView(all_row, LP(jint(-1), jint(-2)))
+            scroll = ScrollView(act)
+            box = LL(act)
+            box.setOrientation(1)
+            scroll.addView(box, LP(jint(-1), jint(-2)))
+            root.addView(scroll, LP(jint(-1), jint(self.dp(300))))
+
+            def update_summary():
+                vis = visible()
+                total = sum(int(r.get("size", 0)) for r in vis)
+                sel = [r for r in all_items if r["name"] in selected]
+                if sel:
+                    summary.setText(tr("Выбрано: %d · %s", "Selected: %d · %s") % (len(sel), human_size(sum(int(r.get("size", 0)) for r in sel))))
+                else:
+                    summary.setText(tr("Файлов: %d · %s", "Files: %d · %s") % (len(vis), human_size(total)))
+                filter_chip.setText(filters[state["filter"]] + " ▾")
+                sort_chip.setText(sort_phrases[state["sort"]][1 if state["rev"] else 0] + " ▾")
+                paint_chip(filter_chip, state["filter"] != 0)
+                paint_chip(sort_chip, False)
+                paint_chip(rev_chip, state["rev"])
+
+            def sync_all():
+                vis = visible()
+                every = bool(vis) and all(r["name"] in selected for r in vis)
+                if every != bool(all_box.isChecked()):
+                    all_box.setChecked(every, True)
+
+            def toggle_row(rec, cb):
+                if rec["name"] in selected:
+                    selected.discard(rec["name"])
+                else:
+                    selected.add(rec["name"])
+                cb.setChecked(rec["name"] in selected, True)
+                update_summary()
+                sync_all()
+
+            def render():
+                box.removeAllViews()
+                rows.clear()
+                views.clear()
+                vis = visible()
+                if not vis:
+                    empty = TextView(act)
+                    empty.setText(tr("Здесь ничего нет", "Nothing here"))
+                    empty.setTextColor(jint(gray_color))
+                    empty.setGravity(17)
+                    empty.setPadding(0, self.dp(40), 0, self.dp(40))
+                    box.addView(empty, LP(jint(-1), jint(-2)))
+                for rec in vis:
+                    row = LL(act)
+                    row.setOrientation(0)
+                    row.setGravity(16)
+                    row.setPadding(self.dp(16), self.dp(6), self.dp(12), self.dp(6))
+                    iv = ImageView(act)
+                    iv.setScaleType(jclass("android.widget.ImageView$ScaleType").CENTER_CROP)
+                    if rec["name"] in cache:
+                        iv.setImageBitmap(cache[rec["name"]])
+                    row.addView(iv, LP(jint(self.dp(48)), jint(self.dp(48))))
+                    views[rec["name"]] = iv
+                    colv = LL(act)
+                    colv.setOrientation(1)
+                    lp = LP(jint(0), jint(-2), jfloat(1.0))
+                    lp.setMargins(self.dp(12), 0, self.dp(8), 0)
+                    t1 = TextView(act)
+                    t1.setText(str(rec.get("title") or rec["name"]))
+                    t1.setTextColor(jint(text_color))
+                    t1.setTextSize(jfloat(15.0))
+                    t1.setSingleLine(True)
+                    t1.setEllipsize(Truncate.MIDDLE)
+                    left = max(0, int((int(rec.get("ts", 0)) + ttl - now) // DAY))
+                    t2 = TextView(act)
+                    when = time.strftime("%d.%m.%Y", time.localtime(int(rec.get("ts", 0))))
+                    t2.setText("%s%s · %s · %s" % ("▶ " if rec.get("video") else "", human_size(rec.get("size", 0)), when,
+                                                   tr("осталось дн.: %d", "days left: %d") % left))
+                    t2.setTextColor(jint(red if left <= 3 else gray_color))
+                    t2.setTextSize(jfloat(13.0))
+                    colv.addView(t1)
+                    colv.addView(t2)
+                    row.addView(colv, lp)
+                    cb = make_check()
+                    cb.setChecked(rec["name"] in selected, False)
+                    row.addView(cb, LP(jint(self.dp(24)), jint(self.dp(24))))
+                    row.setOnClickListener(_Click(lambda v, r=rec, c=cb: toggle_row(r, c)))
+                    box.addView(row, LP(jint(-1), jint(-2)))
+                    line = jclass("android.view.View")(act)
+                    line.setBackgroundColor(jint(argb(0x1A, text_color)))
+                    ll = LP(jint(-1), jint(1))
+                    ll.setMargins(self.dp(76), 0, 0, 0)
+                    box.addView(line, ll)
+                    rows[rec["name"]] = cb
+                update_summary()
+                sync_all()
+                todo = [r for r in vis if r["name"] not in cache][:150]
+                if todo:
+                    threading.Thread(target=self.load_thumbs, args=(todo, cache, views), daemon=True).start()
+
+            def toggle_all(v):
+                vis = visible()
+                state_on = not (bool(vis) and all(r["name"] in selected for r in vis))
+                for r in vis:
+                    if state_on:
+                        selected.add(r["name"])
+                    else:
+                        selected.discard(r["name"])
+                    if r["name"] in rows:
+                        rows[r["name"]].setChecked(state_on, True)
+                all_box.setChecked(state_on and bool(vis), True)
+                update_summary()
+            all_row.setOnClickListener(_Click(toggle_all))
+
+            def set_filter(i):
+                state["filter"] = i
+                render()
+
+            def set_sort(i):
+                state["sort"] = i
+                render()
+
+            def flip(v):
+                state["rev"] = not state["rev"]
+                render()
+            filter_chip.setOnClickListener(_Click(lambda v: popup(filter_chip, filters, state["filter"], set_filter)))
+            sort_chip.setOnClickListener(_Click(lambda v: popup(sort_chip, sort_names, state["sort"], set_sort)))
+            rev_chip.setOnClickListener(_Click(flip))
+
+            def act_on(kind):
+                sel = [r for r in all_items if r["name"] in selected]
+                if not sel:
+                    self.say("Ничего не выбрано")
+                    run_on_ui_thread(self.open_trash)
+                    return
+                self.confirm(kind, sel)
+
+            render()
+            Builder = jclass("org.telegram.ui.ActionBar.AlertDialog$Builder")
+            b = Builder(act)
+            b.setTitle(tr("Корзина (%d)", "Trash (%d)") % len(all_items))
+            b.setView(root)
+            b.setPositiveButton(tr("Восстановить", "Restore"), _Dlg(lambda: act_on("restore")))
+            b.setNeutralButton(tr("Удалить", "Delete"), _Dlg(lambda: act_on("delete")))
+            b.setNegativeButton(tr("Закрыть", "Close"), _Dlg(lambda: None))
+            b.show()
+        except Exception:
+            self.elog("show_trash")
+            self.say(tr("Не удалось открыть корзину", "Could not open the trash"), True)
+
+    def load_thumbs(self, todo, cache, views):
+        BitmapFactory = jclass("android.graphics.BitmapFactory")
+        Options = jclass("android.graphics.BitmapFactory$Options")
+        ThumbnailUtils = jclass("android.media.ThumbnailUtils")
+        for rec in todo:
+            try:
+                path = self.store.path(rec)
+                bmp = None
+                if rec.get("video"):
+                    bmp = ThumbnailUtils.createVideoThumbnail(path, jint(1))
+                else:
+                    o = Options()
+                    o.inJustDecodeBounds = True
+                    BitmapFactory.decodeFile(path, o)
+                    side = max(1, min(int(o.outWidth), int(o.outHeight)))
+                    sample = 1
+                    while side // (sample * 2) >= 128:
+                        sample *= 2
+                    o2 = Options()
+                    o2.inSampleSize = sample
+                    bmp = BitmapFactory.decodeFile(path, o2)
+                if bmp is not None:
+                    cache[rec["name"]] = bmp
+                    run_on_ui_thread(lambda n=rec["name"], b=bmp: views[n].setImageBitmap(b) if n in views else None)
+            except Exception:
+                pass
+
+    def confirm(self, kind, recs):
+        act = self.activity()
+        Builder = jclass("org.telegram.ui.ActionBar.AlertDialog$Builder")
+        b = Builder(act)
+        n = len(recs)
+        if kind == "restore":
+            b.setTitle(tr("Восстановить файлы?", "Restore files?"))
+            b.setMessage(tr("Вернуть на прежние места: %d", "Return to original locations: %d") % n)
+            b.setPositiveButton(tr("Восстановить", "Restore"), _Dlg(lambda: self.run_async(self.restore, recs)))
+        else:
+            b.setTitle(tr("Удалить окончательно?", "Delete permanently?"))
+            b.setMessage(tr("Файлы (%d) будут удалены без возможности восстановления.", "Files (%d) will be deleted permanently.") % n)
+            b.setPositiveButton(tr("Удалить", "Delete"), _Dlg(lambda: self.run_async(self.erase, recs)))
+        b.setNegativeButton(tr("Отмена", "Cancel"), _Dlg(lambda: run_on_ui_thread(self.open_trash)))
+        dlg = b.show()
+        if kind != "restore":
+            try:
+                dlg.redPositive()
+            except Exception:
+                pass
+
+    def confirm_clear(self):
+        def work():
+            try:
+                items = self.store.load()
+                if not items:
+                    self.notify(tr("Корзина пуста", "Trash is empty"))
+                    return
+                run_on_ui_thread(lambda: self._confirm_clear(items))
+            except Exception:
+                self.elog("confirm_clear")
+                self.say(tr("Не удалось очистить корзину", "Could not empty the trash"), True)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _confirm_clear(self, items):
+        try:
+            act = self.activity()
+            Builder = jclass("org.telegram.ui.ActionBar.AlertDialog$Builder")
+            b = Builder(act)
+            b.setTitle(tr("Очистить корзину?", "Empty the trash?"))
+            b.setMessage(tr("Все файлы (%d) будут удалены без возможности восстановления.", "All files (%d) will be deleted permanently.") % len(items))
+            b.setPositiveButton(tr("Очистить", "Empty"), _Dlg(lambda: self.run_async(self.erase, items)))
+            b.setNegativeButton(tr("Отмена", "Cancel"), _Dlg(lambda: None))
+            dlg = b.show()
+            try:
+                dlg.redPositive()
+            except Exception:
+                pass
+        except Exception:
+            self.elog("confirm_clear_ui")
+
+    def run_async(self, fn, recs):
+        threading.Thread(target=fn, args=(recs,), daemon=True).start()
+
+    def forget(self, recs):
+        names = set(r["name"] for r in recs)
+        with self.store.lock:
+            self.store.save([r for r in self.store.load() if r["name"] not in names])
+
+    def erase(self, recs):
+        try:
+            for r in recs:
+                self.discard_copy(r)
+            self.forget(recs)
+            self.refresh_settings()
+            self.notify(tr("Удалено: %d", "Deleted: %d") % len(recs))
+        except Exception:
+            self.elog("erase")
+            self.say(tr("Не удалось удалить", "Could not delete"), True)
+
+    def mime_of(self, name, video):
+        try:
+            ext = os.path.splitext(name)[1].lstrip(".").lower()
+            m = jclass("android.webkit.MimeTypeMap").getSingleton().getMimeTypeFromExtension(ext)
+            if m:
+                return str(m)
+        except Exception:
+            pass
+        return "video/mp4" if video else "image/jpeg"
+
+    def media_restore(self, src, r):
+        """Android 10+: Scoped Storage не даёт писать в чужие папки напрямую, возвращаем файл через MediaStore."""
+        ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+        cr = ctx.getContentResolver()
+        video = bool(r.get("video"))
+        root = str(jclass("android.os.Environment").getExternalStorageDirectory().getAbsolutePath()).rstrip("/")
+        orig = str(r.get("orig", ""))
+        allowed = ("DCIM", "Movies", "Pictures") if video else ("DCIM", "Pictures")
+        rel = ""
+        if orig.startswith(root + "/"):
+            rel = os.path.dirname(orig)[len(root) + 1:].strip("/")
+        if rel.split("/")[0] not in allowed:
+            rel = "Movies/Restored" if video else "Pictures/Restored"
+        name = os.path.basename(orig) or str(r.get("title") or r["name"])
+        base, ext = os.path.splitext(name)
+        String = jclass("java.lang.String")
+        files = jclass("android.provider.MediaStore$Files").getContentUri("external")
+
+        def taken(n):
+            cur = cr.query(files, jarray(String)(["_id"]), "relative_path=? AND _display_name=?",
+                           jarray(String)([rel + "/", n]), None)
+            try:
+                return cur is not None and int(cur.getCount()) > 0
+            finally:
+                if cur is not None:
+                    cur.close()
+        k = 0
+        while taken(name):
+            k += 1
+            name = "%s (восст. %d)%s" % (base, k, ext)
+        CV = jclass("android.content.ContentValues")
+        Integer = jclass("java.lang.Integer")
+        v = CV()
+        v.put("_display_name", name)
+        v.put("mime_type", self.mime_of(name, video))
+        v.put("relative_path", rel)
+        v.put("is_pending", Integer(1))
+        coll = jclass("android.provider.MediaStore$Video$Media" if video else "android.provider.MediaStore$Images$Media").EXTERNAL_CONTENT_URI
+        uri = cr.insert(coll, v)
+        if uri is None:
+            raise OSError("MediaStore insert failed")
+        try:
+            out = cr.openOutputStream(uri)
+            inp = jclass("java.io.FileInputStream")(src)
+            try:
+                jclass("android.os.FileUtils").copy(inp, out)
+            finally:
+                inp.close()
+                out.close()
+            v2 = CV()
+            v2.put("is_pending", Integer(0))
+            cr.update(uri, v2, None, None)
+        except Exception:
+            try:
+                cr.delete(uri, None, None)
+            except Exception:
+                pass
+            raise
+        return "%s/%s/%s" % (root, rel, name)
+
+    def restore(self, recs):
+        ok, bad = [], 0
+        paths = []
+        sdk = int(jclass("android.os.Build$VERSION").SDK_INT)
+        for r in recs:
+            try:
+                src = self.store.path(r)
+                if not os.path.isfile(src):
+                    bad += 1
+                    ok.append(r)  # файла уже нет, запись убираем
+                    continue
+                done = False
+                if sdk >= 29:
+                    try:
+                        self.media_restore(src, r)
+                        done = True
+                    except Exception:
+                        self.elog("media_restore")
+                if not done:
+                    # старые Android или MediaStore недоступен: прямая запись в файловую систему
+                    dest = self.free_name(r["orig"])
+                    try:
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        try:
+                            os.rename(src, dest)
+                        except OSError:
+                            shutil.copy2(src, dest)
+                    except Exception:
+                        Env = jclass("android.os.Environment")
+                        pub = str(Env.getExternalStoragePublicDirectory(Env.DIRECTORY_PICTURES).getAbsolutePath())
+                        dest = self.free_name(os.path.join(pub, "Restored", os.path.basename(r["orig"])))
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.copy2(src, dest)
+                    paths.append(dest)
+                if os.path.exists(src):
+                    os.remove(src)
+                ok.append(r)
+            except Exception:
+                bad += 1
+                self.elog("restore")
+        self.forget(ok)
+        self.refresh_settings()
+        self.rescan(paths)
+        if bad:
+            self.say(tr("Не удалось восстановить: %d", "Could not restore: %d") % bad, True)
+        done_n = len(recs) - bad
+        if done_n > 0:
+            self.notify(tr("Восстановлено: %d", "Restored: %d") % done_n)
+
+    def free_name(self, path):
+        if not os.path.exists(path):
+            return path
+        base, ext = os.path.splitext(path)
+        k = 1
+        while os.path.exists("%s (восст. %d)%s" % (base, k, ext)):
+            k += 1
+        return "%s (восст. %d)%s" % (base, k, ext)
