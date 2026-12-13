@@ -1,0 +1,957 @@
+import json
+import threading
+
+from android.content.res import ColorStateList
+from android.graphics.drawable import GradientDrawable, RippleDrawable
+from android.text import TextUtils
+from android.view.animation import DecelerateInterpolator
+from android.view import Gravity, View, ViewTreeObserver
+from android.widget import (
+    FrameLayout, ImageButton, ImageView, LinearLayout, ScrollView, TextView,
+)
+from android_utils import OnClickListener, OnLongClickListener, R, run_on_ui_thread
+from base_plugin import BasePlugin
+from client_utils import PLUGINS_QUEUE, run_on_queue
+from hook_utils import find_class, get_field, get_method
+from java import cast, dynamic_proxy, jarray, jint, jlong
+from org.telegram.messenger import AndroidUtilities, LocaleController, UserConfig, UserObject
+from org.telegram.ui import ChatActivity
+from org.telegram.ui.ActionBar import ActionBarMenuItem, Theme
+from org.telegram.ui.Components import AnimatedTextView, AvatarDrawable, BackupImageView, CheckBox2
+from ui.alert import AlertDialogBuilder
+
+
+__id__ = "chat_search_history"
+__name__ = "Chat Search History"
+__description__ = "Общая история запросов поиска по сообщениям во всех чатах аккаунта"
+__author__ = "@kirasinplugins"
+__version__ = "1.0"
+__app_version__ = ">=13.2.2"
+__category__ = ["chats", "tools"]
+__sdk_version__ = ">=1.4.4.3"
+
+CHAT_ACTIVITY = "org.telegram.ui.ChatActivity"
+SEARCH_LISTENER = CHAT_ACTIVITY + "$SearchItemListener"
+MENU_ITEM = "org.telegram.ui.ActionBar.ActionBarMenuItem"
+HISTORY_LIMIT = 50
+
+_STRINGS = {
+    "ru": {
+        "saved_messages": "Избранное",
+        "search_history": "История поиска",
+        "selected_count": "Выбрано: {count}",
+        "queries_count": "Запросов: {count}",
+        "close": "Закрыть",
+        "empty": "История поиска пуста",
+        "delete_selected": "Удалить выбранные запросы",
+        "clear_history": "Очистить историю поиска",
+        "unknown_chat": "Чат неизвестен",
+        "delete_selected_title": "Удалить выбранные запросы?",
+        "clear_history_title": "Очистить историю поиска?",
+        "delete_selected_message": "Будет удалено запросов: {count}",
+        "cancel": "Отмена",
+        "delete": "Удалить",
+        "clear": "Очистить",
+    },
+    "en": {
+        "saved_messages": "Saved Messages",
+        "search_history": "Search history",
+        "selected_count": "Selected: {count}",
+        "queries_count": "Queries: {count}",
+        "close": "Close",
+        "empty": "Search history is empty",
+        "delete_selected": "Delete selected queries",
+        "clear_history": "Clear search history",
+        "unknown_chat": "Unknown chat",
+        "delete_selected_title": "Delete selected queries?",
+        "clear_history_title": "Clear search history?",
+        "delete_selected_message": "Queries to delete: {count}",
+        "cancel": "Cancel",
+        "delete": "Delete",
+        "clear": "Clear",
+    },
+}
+
+
+def _is_ru():
+    try:
+        locale_ctrl = LocaleController.getInstance()
+        info = locale_ctrl.getCurrentLocaleInfo()
+        lang = info.getLangCode() if info is not None else None
+        if not lang:
+            locale = locale_ctrl.getCurrentLocale()
+            lang = locale.getLanguage() if locale is not None else None
+        if lang:
+            return str(lang).lower().startswith("ru")
+    except Exception:
+        pass
+    return False
+
+
+def _tr(key, **kwargs):
+    table = _STRINGS["ru"] if _is_ru() else _STRINGS["en"]
+    text = table[key]
+    return text.format(**kwargs) if kwargs else text
+
+
+class ClockPosition(dynamic_proxy(ViewTreeObserver.OnPreDrawListener)):
+    def __init__(self, button, clear, width):
+        super().__init__()
+        self.button = button
+        self.clear = clear
+        self.width = width
+
+    def onPreDraw(self):
+        clear = self.clear
+        scale = clear.getScaleX() if clear.getVisibility() == View.VISIBLE else 0.0
+        target = self.width * (1.0 - max(0.0, min(1.0, scale)))
+        if abs(self.button.getTranslationX() - target) > 0.5:
+            self.button.setTranslationX(target)
+        return True
+
+
+class HistoryScrollListener(dynamic_proxy(View.OnScrollChangeListener)):
+    def __init__(self, glass):
+        super().__init__()
+        self.glass = glass
+
+    def onScrollChange(self, view, x, y, old_x, old_y):
+        self.glass.onScrolled(x - old_x, y - old_y)
+
+
+class ReflowPreDraw(dynamic_proxy(ViewTreeObserver.OnPreDrawListener)):
+    def __init__(self, layout, pending):
+        super().__init__()
+        self.layout = layout
+        self.pending = pending
+
+    def onPreDraw(self):
+        self.layout._clear_reflow()
+        pending = self.pending
+        self.pending = ()
+        interpolator = DecelerateInterpolator()
+        limit = AndroidUtilities.dp(48)
+        for view, old_top in pending:
+            if view.getParent() is None:
+                continue
+            offset = max(-limit, min(limit, old_top - view.getTop()))
+            if abs(offset) < 0.5:
+                continue
+            view.setTranslationY(float(offset))
+            view.animate().translationY(0.0).setInterpolator(interpolator).setDuration(210).start()
+        return True
+
+
+class HistoryLayout(dynamic_proxy(View.OnLayoutChangeListener)):
+    def __init__(self, panel, scroll, native_list, footer, button):
+        super().__init__()
+        self.panel = panel
+        self.scroll = scroll
+        self.native_list = native_list
+        self.footer = footer
+        self.button = button
+        self.selected = set()
+        self.disposed = False
+        self.pending_padding = None
+        self.reflow_listener = None
+        self.panel_location = jarray(jint)(2)
+        self.footer_location = jarray(jint)(2)
+
+    def attach(self):
+        self.panel.addOnLayoutChangeListener(self)
+        self.native_list.addOnLayoutChangeListener(self)
+        if self.footer is not None:
+            self.footer.addOnLayoutChangeListener(self)
+        self.sync(immediate=True)
+        self.panel.post(R(self._post_sync))
+
+    def _post_sync(self):
+        if not self.disposed:
+            self.sync(immediate=True)
+
+    def dispose(self):
+        self.disposed = True
+        self.pending_padding = None
+        self._clear_reflow()
+        self.panel.removeOnLayoutChangeListener(self)
+        self.native_list.removeOnLayoutChangeListener(self)
+        if self.footer is not None:
+            self.footer.removeOnLayoutChangeListener(self)
+
+    def _clear_reflow(self):
+        listener = self.reflow_listener
+        self.reflow_listener = None
+        if listener is not None:
+            observer = self.panel.getViewTreeObserver()
+            if observer.isAlive():
+                observer.removeOnPreDrawListener(listener)
+
+    def schedule_reflow(self, pending):
+        self._clear_reflow()
+        if not pending or self.disposed:
+            return
+        listener = ReflowPreDraw(self, pending)
+        self.reflow_listener = listener
+        self.panel.getViewTreeObserver().addOnPreDrawListener(listener)
+
+    def onLayoutChange(self, view, left, top, right, bottom, old_left, old_top, old_right, old_bottom):
+        if not self.disposed:
+            self.sync(immediate=False)
+
+    def sync(self, immediate=False):
+        if self.disposed:
+            return
+        native = self.native_list
+        native_bottom = bottom = native.getPaddingBottom()
+        button = self.button
+        if button is not None and button.getParent() is not None:
+            panel = self.panel
+            dp = AndroidUtilities.dp
+            footer = self.footer
+            height = panel.getHeight()
+            if footer is not None and footer.isShown() and footer.getHeight() > 0:
+                panel.getLocationInWindow(self.panel_location)
+                footer.getLocationInWindow(self.footer_location)
+                bottom = height + self.panel_location[1] - self.footer_location[1]
+            if height > 0:
+                bottom = max(0, min(bottom, height - dp(68)))
+            else:
+                bottom = max(0, bottom)
+            translation = -float(bottom + dp(12))
+            if button.getTranslationY() != translation:
+                button.setTranslationY(translation)
+            bottom = max(native_bottom, bottom + dp(80))
+        padding = (native.getPaddingLeft(), native.getPaddingTop(),
+                   native.getPaddingRight(), bottom)
+        scroll = self.scroll
+        if padding == (scroll.getPaddingLeft(), scroll.getPaddingTop(),
+                       scroll.getPaddingRight(), scroll.getPaddingBottom()):
+            return
+        if immediate:
+            self.pending_padding = None
+            scroll.setPadding(*padding)
+            return
+        already_scheduled = self.pending_padding is not None
+        self.pending_padding = padding
+        if not already_scheduled:
+            scroll.post(R(self._apply_pending_padding))
+
+    def _apply_pending_padding(self):
+        padding = self.pending_padding
+        self.pending_padding = None
+        if self.disposed or padding is None:
+            return
+        scroll = self.scroll
+        if padding != (scroll.getPaddingLeft(), scroll.getPaddingTop(),
+                       scroll.getPaddingRight(), scroll.getPaddingBottom()):
+            scroll.setPadding(*padding)
+
+
+class ChatSearchHistoryPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.hooks = []
+        self.buttons = {}
+        self.dialog = None
+        self.history_panel = None
+        self.closing_results = None
+        self._history_cache = {}
+        self._save_seq = {}
+        self._storage_lock = threading.Lock()
+        self.owner_field = get_field(SEARCH_LISTENER, "this$0")
+        self.item_field = get_field(CHAT_ACTIVITY, "searchItem")
+        self.additional_field = get_field(MENU_ITEM, "searchAdditionalButton")
+        self.results_container = get_field(CHAT_ACTIVITY, "messagesSearchListContainer")
+        self.results_list = get_field(CHAT_ACTIVITY, "messagesSearchListView")
+        self.show_results = get_method(CHAT_ACTIVITY, "showMessagesSearchListView", "boolean")
+        self.results_visible = get_method(CHAT_ACTIVITY, "isMessagesSearchListVisible")
+        self.count_field = get_field(CHAT_ACTIVITY, "searchCountText")
+        self.update_count = get_method(CHAT_ACTIVITY, "updateSearchCountText")
+        self.glass_class = find_class("org.telegram.utils.glass.GlassEngine")
+        self.glass_method = get_method(CHAT_ACTIVITY, "getGlassEngine")
+        self.fade_field = get_field(
+            "org.telegram.ui.Components.chat.ChatActivitySearchContainer", "fadeView"
+        )
+        refresh_visibility = get_method(CHAT_ACTIVITY, "checkUi_messagesSearchListContainerVisibility")
+        expand = get_method(SEARCH_LISTENER, "onSearchExpand")
+        collapse = get_method(SEARCH_LISTENER, "onSearchCollapse")
+        submit = get_method(SEARCH_LISTENER, "onSearchPressed", "android.widget.EditText")
+        change = get_method(SEARCH_LISTENER, "onTextChanged", "android.widget.EditText")
+        destroy = get_method(CHAT_ACTIVITY, "onFragmentDestroy")
+        if not all((self.owner_field, self.item_field, self.additional_field,
+                    self.results_container, self.results_list, self.show_results,
+                    self.results_visible, expand, collapse, submit, change, destroy)):
+            self.logger.error("Chat Search History: chat search API unavailable")
+            return
+
+        self._register_hook(expand, after=self._expanded)
+        self._register_hook(collapse, after=self._collapsed)
+        self._register_hook(submit, before=self._query_changed, after=self._submitted)
+        self._register_hook(change, before=self._query_changed)
+        self._register_hook(self.show_results, before=self._results_toggled, after=self._results_finished)
+        self._register_hook(destroy, before=self._destroyed)
+        if refresh_visibility is not None:
+            self._register_hook(refresh_visibility, after=self._results_visibility_changed)
+        if self.count_field is not None and self.update_count is not None:
+            self._register_hook(self.update_count, after=self._update_history_count)
+
+    def _register_hook(self, method, **kwargs):
+        handle = self.hook_method(method, **kwargs)
+        if handle is None:
+            return
+        if isinstance(handle, (list, tuple)):
+            self.hooks.extend(handle)
+        else:
+            self.hooks.append(handle)
+
+    def on_plugin_unload(self):
+        for handle in list(getattr(self, "hooks", ())):
+            try:
+                self.unhook_method(handle)
+            except Exception:
+                self.logger.exception("Chat Search History: failed to unhook method")
+        if hasattr(self, "hooks"):
+            self.hooks.clear()
+        if hasattr(self, "_history_cache"):
+            self._history_cache.clear()
+
+        def cleanup():
+            self._close_history()
+            self._finish_exit()
+            self._remove_history_panel()
+            if self.dialog is not None:
+                self.dialog.dismiss()
+            for chat in list(self.buttons):
+                self._remove_button(chat)
+
+        run_on_ui_thread(cleanup)
+
+    def _chat(self, param):
+        return cast(ChatActivity, self.owner_field.get(param.thisObject))
+
+    def _storage_key(self, chat):
+        user_id = int(UserConfig.getInstance(chat.getCurrentAccount()).getClientUserId())
+        return f"history_{user_id}" if user_id else None
+
+    def _history(self, key):
+        cached = self._history_cache.get(key)
+        if cached is not None:
+            return list(cached)
+        try:
+            entries = json.loads(self.get_setting(key, "[]"))
+        except (TypeError, ValueError):
+            entries = []
+        if not isinstance(entries, list):
+            entries = []
+        history = []
+        seen = set()
+        for entry in entries:
+            if isinstance(entry, str):
+                query, title, peer_id = entry, "", 0
+            elif isinstance(entry, list) and len(entry) in (2, 3):
+                query, title = entry[:2]
+                peer_id = entry[2] if len(entry) == 3 else 0
+            else:
+                continue
+            if isinstance(query, str) and query.strip() and query not in seen:
+                title = title if isinstance(title, str) else ""
+                peer_id = peer_id if type(peer_id) is int and -(2**63) < peer_id < 2**63 else 0
+                history.append((query, title, peer_id))
+                if len(history) == HISTORY_LIMIT:
+                    break
+                seen.add(query)
+        self._history_cache[key] = list(history)
+        return history
+
+    def _save_history(self, key, history):
+        snapshot = list(history[:HISTORY_LIMIT])
+        self._history_cache[key] = list(snapshot)
+        with self._storage_lock:
+            seq = self._save_seq.get(key, 0) + 1
+            self._save_seq[key] = seq
+
+        def persist():
+            try:
+                payload = json.dumps(snapshot, ensure_ascii=False)
+                with self._storage_lock:
+                    if self._save_seq.get(key) != seq:
+                        return
+                    self.set_setting(key, payload)
+            except Exception:
+                self.logger.exception("Chat Search History: failed to save history")
+
+        run_on_queue(persist, PLUGINS_QUEUE)
+
+    def _chat_source(self, chat):
+        group = chat.getCurrentChat()
+        if group is not None:
+            return str(group.title or ""), -int(group.id)
+        user = chat.getCurrentUser()
+        if user is None:
+            return "", 0
+        if user.id == UserConfig.getInstance(chat.getCurrentAccount()).getClientUserId():
+            return _tr("saved_messages"), int(user.id)
+        return str(UserObject.getUserName(user)), int(user.id)
+
+    def _entry_title(self, chat, title, peer_id):
+        user_id = UserConfig.getInstance(chat.getCurrentAccount()).getClientUserId()
+        if peer_id > 0 and peer_id == user_id:
+            return _tr("saved_messages")
+        return title
+
+    def _history_avatar(self, context, chat, title, peer_id):
+        try:
+            return self._load_history_avatar(context, chat, title, peer_id)
+        except Exception:
+            self.logger.exception("Chat Search History: avatar unavailable")
+            placeholder = TextView(context)
+            placeholder.setText((title.strip() or "?")[:1].upper())
+            placeholder.setTextSize(18)
+            placeholder.setGravity(Gravity.CENTER)
+            provider = chat.getResourceProvider()
+            placeholder.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, provider))
+            circle = GradientDrawable()
+            circle.setShape(GradientDrawable.OVAL)
+            circle.setColor(Theme.getColor(Theme.key_windowBackgroundGray, provider))
+            placeholder.setBackground(circle)
+            return placeholder
+
+    def _load_history_avatar(self, context, chat, title, peer_id):
+        account = chat.getCurrentAccount()
+        controller = chat.getMessagesController()
+        peer = None
+        if peer_id < 0:
+            peer = controller.getChat(jlong(-peer_id))
+        elif peer_id > 0:
+            peer = controller.getUser(jlong(peer_id))
+
+        image = BackupImageView(context)
+        image.setRoundRadius(AndroidUtilities.dp(22))
+        image.getImageReceiver().setCurrentAccount(account)
+        avatar = AvatarDrawable(chat.getResourceProvider())
+        user_id = UserConfig.getInstance(account).getClientUserId()
+        if peer_id > 0 and peer_id == user_id:
+            avatar.setAvatarType(AvatarDrawable.AVATAR_TYPE_SAVED)
+            image.setImageDrawable(avatar)
+        elif peer is not None:
+            avatar.setInfo(account, peer)
+            image.setForUserOrChat(peer, avatar)
+        else:
+            avatar.setInfo(jlong(peer_id), title or "?", None)
+            image.setImageDrawable(avatar)
+            if peer_id:
+                storage = chat.getMessagesStorage()
+
+                def load():
+                    try:
+                        saved = (storage.getChat(jlong(-peer_id)) if peer_id < 0
+                                 else storage.getUser(jlong(peer_id)))
+                    except Exception:
+                        self.logger.exception("Chat Search History: cached avatar unavailable")
+                        return
+                    if saved is None:
+                        return
+
+                    def display():
+                        if image.isAttachedToWindow():
+                            avatar.setInfo(account, saved)
+                            image.setForUserOrChat(saved, avatar)
+
+                    run_on_ui_thread(display)
+
+                storage.getStorageQueue().postRunnable(R(load))
+        return image
+
+    def _submitted(self, param):
+        field = param.args[0]
+        if field is None:
+            return
+        query = str(field.getText().toString()).strip()
+        chat = self._chat(param)
+        key = self._storage_key(chat)
+        if not query or key is None:
+            return
+
+        entry = (query, *self._chat_source(chat))
+        history = self._history(key)
+        if history and history[0] == entry:
+            return
+        self._save_history(key, [entry] + [saved for saved in history if saved[0] != query])
+
+    def _expanded(self, param):
+        chat = self._chat(param)
+        if chat in self.buttons:
+            return
+        raw_item = self.item_field.get(chat)
+        if raw_item is None:
+            return
+        item = cast(ActionBarMenuItem, raw_item)
+        if self.additional_field.get(item) is not None:
+            return
+        clear = item.getSearchClearButton()
+        if clear is None or clear.getParent() is None:
+            return
+
+        parent = cast(FrameLayout, clear.getParent())
+        context = parent.getContext()
+        button = ImageButton(context)
+        resources = context.getResources()
+        icon = resources.getIdentifier("msg_recent", "drawable", context.getPackageName())
+        if not icon:
+            icon = resources.getIdentifier("ic_menu_recent_history", "drawable", "android")
+        button.setImageResource(icon)
+        button.setScaleType(ImageView.ScaleType.CENTER_INSIDE)
+        inset = AndroidUtilities.dp(10)
+        button.setPadding(inset, inset, inset, inset)
+        provider = chat.getResourceProvider()
+        button.setColorFilter(Theme.getColor(Theme.key_actionBarDefaultSearch, provider))
+        selector = Theme.getColor(Theme.key_actionBarDefaultSelector, provider)
+        button.setBackground(Theme.createSelectorDrawable(selector, 1))
+        button.setContentDescription(_tr("search_history"))
+        button.setOnLongClickListener(OnLongClickListener(lambda _: self._clear_from_button(chat)))
+        button.setOnClickListener(OnClickListener(lambda _: self._show_history(chat, item)))
+
+        clear_params = cast(FrameLayout.LayoutParams, clear.getLayoutParams())
+        width = clear_params.width
+        if width <= 0:
+            width = AndroidUtilities.dp(48)
+        params = FrameLayout.LayoutParams(width, -1, clear_params.gravity)
+        params.rightMargin = clear_params.rightMargin + width
+        parent.addView(button, params)
+
+        item.setSearchAdditionalButton(button)
+        position = ClockPosition(button, clear, width)
+        position.onPreDraw()
+        parent.getViewTreeObserver().addOnPreDrawListener(position)
+        self.buttons[chat] = (item, parent, button, position)
+
+    def _collapsed(self, param):
+        self._remove_button(self._chat(param))
+
+    def _destroyed(self, param):
+        chat = cast(ChatActivity, param.thisObject)
+        self._remove_button(chat)
+        if self.closing_results is not None and self.closing_results[0] == chat:
+            self._finish_exit()
+
+    def _remove_button(self, chat):
+        attached = self.buttons.pop(chat, None)
+        if attached is None:
+            return
+        if self.history_panel is not None and self.history_panel[0] == chat:
+            self._close_history()
+        item, parent, button, position = attached
+        observer = parent.getViewTreeObserver()
+        if observer.isAlive():
+            observer.removeOnPreDrawListener(position)
+        if button.equals(self.additional_field.get(item)):
+            item.setSearchAdditionalButton(None)
+        button.setOnClickListener(None)
+        button.setOnLongClickListener(None)
+        parent.removeView(button)
+
+    def _close_history(self):
+        if self.history_panel is None:
+            return
+        chat = self.history_panel[0]
+        if self.results_visible.invoke(chat):
+            self.show_results.invoke(chat, False)
+        if self.history_panel is not None:
+            self._remove_history_panel()
+
+    def _remove_history_panel(self):
+        panel_state = self.history_panel
+        self.history_panel = None
+        if panel_state is not None:
+            self._dispose_panel(panel_state)
+
+    def _dispose_panel(self, state):
+        chat, container, panel, hidden, layout, _ = state
+        layout.dispose()
+        layout.scroll.setOnScrollChangeListener(None)
+        container.removeView(panel)
+        for view, alpha in hidden:
+            view.setAlpha(alpha)
+        if self.update_count is not None:
+            self.update_count.invoke(chat)
+
+    def _finish_exit(self):
+        closing = self.closing_results
+        self.closing_results = None
+        if closing is not None:
+            self._dispose_panel(closing)
+
+    def _update_history_count(self, param):
+        if self.history_panel is not None and self.history_panel[0] == param.thisObject:
+            self._set_history_count(param.thisObject, self.history_panel[-1])
+
+    def _set_history_count(self, chat, count):
+        state = self.history_panel
+        selected = len(state[-2].selected) if state is not None and state[0] == chat else 0
+        label = _tr("selected_count", count=selected) if selected else _tr("queries_count", count=count)
+        raw_label = self.count_field.get(chat) if self.count_field is not None else None
+        if raw_label is not None:
+            view = cast(AnimatedTextView, raw_label)
+            current = view.getText()
+            if current is None or str(current) != label:
+                view.setText(label, False)
+
+    def _query_changed(self, param):
+        if self.history_panel is not None and self.history_panel[0] == self._chat(param):
+            self._close_history()
+
+    def _results_toggled(self, param):
+        chat = param.thisObject
+        if param.args[0]:
+            if self.closing_results is not None and self.closing_results[0] == chat:
+                self._finish_exit()
+        elif self.history_panel is not None and self.history_panel[0] == chat:
+            self._finish_exit()
+            self.closing_results = self.history_panel
+            self.history_panel = None
+
+    def _results_visibility_changed(self, param):
+        closing = self.closing_results
+        if closing is not None and closing[0] == param.thisObject:
+            container = closing[1]
+            if container.getVisibility() != View.VISIBLE or container.getAlpha() <= 0:
+                self._finish_exit()
+
+    def _results_finished(self, param):
+        if not param.args[0]:
+            self._results_visibility_changed(param)
+
+    def _show_history(self, chat, item):
+        key = self._storage_key(chat)
+        if key is None or self._dialog_is_open():
+            return
+        raw_container = self.results_container.get(chat)
+        raw_list = self.results_list.get(chat)
+        if raw_container is None or raw_list is None:
+            self._show_fallback_history(chat, item, key)
+            return
+        if self.history_panel is not None:
+            same_chat = self.history_panel[0] == chat
+            self._close_history()
+            if same_chat:
+                return
+        try:
+            self._show_native_history(chat, item, key, raw_container, raw_list)
+        except Exception:
+            self.logger.exception("Chat Search History: could not open the native history panel")
+            self._show_fallback_history(chat, item, key)
+
+    def _show_fallback_history(self, chat, item, key):
+        activity = chat.getParentActivity()
+        if activity is None:
+            return
+        history = self._history(key)
+        builder = AlertDialogBuilder(activity, resources_provider=chat.getResourceProvider())
+        builder.set_title(_tr("search_history"))
+        builder.set_negative_button(_tr("close"))
+
+        def search(dialog, index):
+            dialog.dismiss()
+            if chat in self.buttons and key == self._storage_key(chat):
+                item.setSearchFieldText(history[index][0], True)
+                item.onSearchPressed()
+
+        if history:
+            items = []
+            for query, title, peer_id in history:
+                display_title = self._entry_title(chat, title, peer_id)
+                items.append(f"{query}\n{display_title}" if display_title else query)
+            builder.set_items(items, search)
+        else:
+            builder.set_message(_tr("empty"))
+        self._show_dialog(builder)
+
+    def _show_native_history(self, chat, item, key, raw_container, raw_list):
+        container = cast(FrameLayout, raw_container)
+        native_list = cast(View, raw_list)
+        dp = AndroidUtilities.dp
+        context = container.getContext()
+        provider = chat.getResourceProvider()
+        primary = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, provider)
+        secondary = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, provider)
+        divider = Theme.getColor(Theme.key_divider, provider)
+        selector = Theme.getColor(Theme.key_listSelector, provider)
+        history = self._history(key)
+
+        panel = FrameLayout(context)
+        scroll = ScrollView(context)
+        scroll.setFillViewport(True)
+        scroll.setClickable(True)
+        scroll.setClipToPadding(False)
+        rows = LinearLayout(context)
+        rows.setOrientation(LinearLayout.VERTICAL)
+        scroll.addView(rows, FrameLayout.LayoutParams(-1, -2))
+        panel.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+
+        def search(query):
+            self._close_history()
+            if chat in self.buttons and key == self._storage_key(chat):
+                item.setSearchFieldText(query, True)
+                item.onSearchPressed()
+
+        entries = {}
+
+        def active():
+            return self.history_panel is not None and self.history_panel[2].equals(panel)
+
+        def update_selection_mode(enabled):
+            alpha = 1.0 if enabled else 0.0
+            interpolator = DecelerateInterpolator()
+            for _, _, check in entries.values():
+                motion = check.animate()
+                motion.cancel()
+                motion.alpha(alpha).setInterpolator(interpolator).setDuration(150).start()
+
+        def toggle(query):
+            if not active() or self.dialog is not None:
+                return True
+            _, row, check = entries[query]
+            selected = layout.selected
+            was_selecting = bool(selected)
+            checked = query not in selected
+            if checked:
+                selected.add(query)
+            else:
+                selected.remove(query)
+            row.setSelected(checked)
+            if was_selecting != bool(selected):
+                update_selection_mode(bool(selected))
+            check.setChecked(checked, True)
+            clear_button.setContentDescription(
+                _tr("delete_selected") if selected else _tr("clear_history")
+            )
+            self._set_history_count(chat, len(entries))
+            return True
+
+        def click(query):
+            if active() and self.dialog is None:
+                if layout.selected:
+                    toggle(query)
+                else:
+                    search(query)
+
+        for query, chat_title, peer_id in history:
+            row = LinearLayout(context)
+            row.setGravity(Gravity.CENTER_VERTICAL)
+            row.setPadding(dp(12), 0, dp(16), 0)
+            row.setBackground(Theme.createSelectorDrawable(selector, 2))
+
+            avatar = self._history_avatar(context, chat, chat_title, peer_id)
+            row.addView(avatar, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+            labels = LinearLayout(context)
+            labels.setOrientation(LinearLayout.VERTICAL)
+            labels_params = LinearLayout.LayoutParams(0, -2, 1.0)
+            labels_params.leftMargin = dp(12)
+            row.addView(labels, labels_params)
+
+            display_title = self._entry_title(chat, chat_title, peer_id)
+            for value, color, size in ((query, primary, 17),
+                                       (display_title or _tr("unknown_chat"), secondary, 13)):
+                label = TextView(context)
+                label.setText(value)
+                label.setTextColor(color)
+                label.setTextSize(size)
+                label.setMaxLines(1)
+                label.setEllipsize(TextUtils.TruncateAt.END)
+                labels.addView(label, LinearLayout.LayoutParams(-1, -2))
+
+            check = CheckBox2(context, 21, provider)
+            check.setColor(Theme.key_windowBackgroundWhite, Theme.key_chats_actionBackground,
+                           Theme.key_chats_actionBackground)
+            check.setDrawUnchecked(True)
+            check.setAlpha(0.0)
+            check.setDrawBackgroundAsArc(10)
+            check.setDuration(180)
+            check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO)
+            row.addView(check, LinearLayout.LayoutParams(dp(32), dp(32)))
+
+            row.setFocusable(True)
+            row.setOnClickListener(OnClickListener(lambda _, value=query: click(value)))
+            row.setOnLongClickListener(OnLongClickListener(lambda _, value=query: toggle(value)))
+            rows.addView(row, LinearLayout.LayoutParams(-1, dp(66)))
+
+            line = View(context)
+            line.setBackgroundColor(divider)
+            line_params = LinearLayout.LayoutParams(-1, 1)
+            line_params.leftMargin = dp(68)
+            rows.addView(line, line_params)
+            entries[query] = (line, row, check)
+
+        def show_empty():
+            empty = TextView(context)
+            empty.setText(_tr("empty"))
+            empty.setGravity(Gravity.CENTER)
+            empty.setTextColor(secondary)
+            empty.setTextSize(16)
+            rows.addView(empty, LinearLayout.LayoutParams(-1, 0, 1.0))
+
+        if not history:
+            show_empty()
+
+        clear_button = None
+        if history:
+            clear_button = self._attach_clear_button(panel, chat)
+
+            def remove_rows(queries):
+                removed = set(queries)
+                pending_reflow = []
+                for query, (line, row, _) in entries.items():
+                    if query in removed:
+                        continue
+                    for view in (row, line):
+                        old_top = view.getTop() + view.getTranslationY()
+                        view.animate().cancel()
+                        view.setTranslationY(0.0)
+                        pending_reflow.append((view, old_top))
+                for query in queries:
+                    line, row, _ = entries.pop(query)
+                    rows.removeView(row)
+                    rows.removeView(line)
+                layout.schedule_reflow(pending_reflow)
+                layout.selected.clear()
+                update_selection_mode(False)
+                if not entries:
+                    panel.removeView(clear_button)
+                    layout.button = None
+                    layout.sync(immediate=False)
+                    show_empty()
+                else:
+                    clear_button.setContentDescription(_tr("clear_history"))
+                self.history_panel = (*self.history_panel[:-1], len(entries))
+                self._set_history_count(chat, len(entries))
+
+            def delete():
+                if not active() or self.dialog is not None:
+                    return
+                selected = set(layout.selected)
+                if selected:
+                    self._confirm_clear(chat, key, lambda: remove_rows(selected), selected)
+                else:
+                    self._confirm_clear(chat, key, lambda: remove_rows(list(entries)))
+
+            clear_button.setOnClickListener(OnClickListener(lambda _: delete()))
+
+        raw_count = self.count_field.get(chat) if self.count_field is not None else None
+        footer = cast(View, cast(View, raw_count).getParent()) if raw_count is not None else None
+        layout = HistoryLayout(panel, scroll, native_list, footer, clear_button)
+        if self.glass_class is not None and self.glass_method is not None:
+            try:
+                glass = self.glass_method.invoke(chat)
+                if glass is not None:
+                    scroll.setOnScrollChangeListener(HistoryScrollListener(cast(self.glass_class, glass)))
+            except Exception:
+                self.logger.exception("Chat Search History: native blur unavailable")
+
+        fade = self.fade_field.get(container) if self.fade_field is not None else None
+        hidden = []
+        for index in range(container.getChildCount()):
+            child = container.getChildAt(index)
+            if child.equals(fade):
+                continue
+            hidden.append((child, child.getAlpha()))
+        was_visible = bool(self.results_visible.invoke(chat))
+        try:
+            container.addView(panel, FrameLayout.LayoutParams(-1, -1))
+            layout.attach()
+            for child, _ in hidden:
+                child.setAlpha(0.0)
+            self.show_results.invoke(chat, True)
+        except Exception:
+            self._dispose_panel((chat, container, panel, hidden, layout, len(history)))
+            if not was_visible and self.results_visible.invoke(chat):
+                self.show_results.invoke(chat, False)
+            raise
+        self.history_panel = (chat, container, panel, hidden, layout, len(history))
+        try:
+            self._set_history_count(chat, len(history))
+            AndroidUtilities.hideKeyboard(item.getSearchField())
+        except Exception:
+            self.logger.exception("Chat Search History: could not update the search controls")
+
+    def _attach_clear_button(self, panel, chat):
+        dp = AndroidUtilities.dp
+        context = panel.getContext()
+        provider = chat.getResourceProvider()
+        button = ImageButton(context)
+        icon = context.getResources().getIdentifier(
+            "msg_delete", "drawable", context.getPackageName()
+        )
+        if not icon:
+            icon = context.getResources().getIdentifier("ic_menu_delete", "drawable", "android")
+        button.setImageResource(icon)
+        button.setScaleType(ImageView.ScaleType.CENTER_INSIDE)
+        button.setPadding(dp(14), dp(14), dp(14), dp(14))
+        button.setColorFilter(Theme.getColor(Theme.key_chats_actionIcon, provider))
+        normal = Theme.getColor(Theme.key_chats_actionBackground, provider)
+        pressed = Theme.getColor(Theme.key_chats_actionPressedBackground, provider)
+        shape = GradientDrawable()
+        shape.setShape(GradientDrawable.OVAL)
+        shape.setColor(normal)
+        button.setBackground(RippleDrawable(ColorStateList.valueOf(pressed), shape, None))
+        button.setElevation(dp(4))
+        button.setContentDescription(_tr("clear_history"))
+        button.setFocusable(True)
+        params = FrameLayout.LayoutParams(dp(56), dp(56), Gravity.BOTTOM | Gravity.RIGHT)
+        params.rightMargin = dp(16)
+        panel.addView(button, params)
+        return button
+
+    def _clear_from_button(self, chat):
+        key = self._storage_key(chat)
+        if key is not None and self.dialog is None and self._history(key):
+            panel = self.history_panel
+            if panel is not None and panel[0] == chat and panel[-1]:
+                panel[-2].button.performClick()
+            else:
+                self._confirm_clear(chat, key)
+        return True
+
+    def _confirm_clear(self, chat, key, on_cleared=None, selected=None):
+        activity = chat.getParentActivity()
+        if activity is None:
+            return
+        builder = AlertDialogBuilder(activity, resources_provider=chat.getResourceProvider())
+        builder.set_title(_tr("delete_selected_title") if selected else _tr("clear_history_title"))
+        if selected:
+            builder.set_message(_tr("delete_selected_message", count=len(selected)))
+        builder.set_negative_button(_tr("cancel"))
+
+        def clear(*_):
+            if selected:
+                self._save_history(key, [entry for entry in self._history(key)
+                                         if entry[0] not in selected])
+            else:
+                self._save_history(key, [])
+            if on_cleared is not None and self.history_panel is panel:
+                on_cleared()
+
+        panel = self.history_panel
+        builder.set_positive_button(_tr("delete") if selected else _tr("clear"), clear)
+        self._show_dialog(builder)
+
+    def _dialog_is_open(self):
+        if self.dialog is None:
+            return False
+        dialog = self.dialog.get_dialog()
+        if dialog is not None and dialog.isShowing():
+            return True
+        self.dialog = None
+        return False
+
+    def _show_dialog(self, builder):
+        def dismissed(_):
+            if self.dialog is builder:
+                self.dialog = None
+
+        builder.set_on_dismiss_listener(dismissed)
+        self.dialog = builder
+        try:
+            builder.show()
+        except Exception:
+            self.dialog = None
+            raise
