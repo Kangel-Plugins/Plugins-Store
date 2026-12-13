@@ -1,0 +1,342 @@
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from android_utils import run_on_ui_thread, log
+import client_utils as cu
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Divider, Selector, Switch, Text
+from org.telegram.tgnet import TLRPC
+from java.lang import Integer
+import time
+import re
+
+__id__ = 'tl_reactions_cleaner'
+__name__ = 'TL Reactions Cleaner'
+__author__ = '@Toolgool'
+__version__ = '1.0.0'
+__min_version__ = '13.1.1'
+__icon__ = 'TLplugins/11'
+__description__ = 'Очистка собственных реакций: быстрый поиск, предварительный просмотр, настройки скорости и статистика.'
+__category__ = ["chats", "tools"]
+
+LIMITS = (0, 100, 500, 1000, 5000)
+LIMIT_NAMES = ('Вся история', '100 сообщений', '500 сообщений', '1000 сообщений', '5000 сообщений')
+SPEEDS = (1200, 750, 450)
+SPEED_NAMES = ('Бережный', 'Сбалансированный', 'Быстрый')
+
+
+def chosen(reactions):
+    """None means the server supplied incomplete reaction information."""
+    if reactions is None:
+        return False
+    if bool(reactions.min):
+        return None
+    return any((int(r.flags) & 1) and isinstance(r.reaction, (TLRPC.TL_reactionEmoji, TLRPC.TL_reactionCustomEmoji))
+               for r in reactions.results.toArray())
+
+
+def updates_in(response):
+    if hasattr(response, 'updates') and response.updates is not None:
+        return list(response.updates.toArray())
+    if hasattr(response, 'update') and response.update is not None:
+        return [response.update]
+    return []
+
+
+class TLReactionsCleaner(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.job = None
+        self.last = 'Очистка ещё не запускалась.'
+        self.active = False
+
+    def on_plugin_load(self):
+        self.active = True
+        # Preserve registration of the working Message Filter Cleaner variant.
+        self.add_menu_item(MenuItemData(menu_type=MenuItemType.CHAT_ACTION_MENU,
+            text='Удалить мои реакции', on_click=self.open_menu, icon='msg_delete_solar'))
+
+    def on_plugin_unload(self):
+        self.active = False
+        if self.job:
+            self.stop(self.job)
+
+    def create_settings(self):
+        return [Header('TL Reactions Cleaner'),
+                Text(text='О плагине', subtext='Снимает только обычные и кастомные реакции текущего аккаунта.', icon='msg_info', on_click=lambda *_: self.about()),
+                Divider(), Header('Поиск и производительность'),
+                Selector(key='range', text='Диапазон по умолчанию', default=0, items=list(LIMIT_NAMES)),
+                Selector(key='speed', text='Скорость очистки', default=1, items=list(SPEED_NAMES)),
+                Switch(key='ask_range', text='Выбирать диапазон при запуске', default=True),
+                Switch(key='resolve_min', text='Проверять неполные реакции', default=True, subtext='Дополнительный пакетный запрос для точности'),
+                Switch(key='auto_wait', text='Автоматическое ожидание FloodWait', default=True, subtext='До 120 секунд, без обхода лимитов Telegram'),
+                Divider(), Header('Интерфейс'),
+                Switch(key='animation', text='Плавная анимация прогресса', default=True),
+                Switch(key='details', text='Расширенная статистика', default=True),
+                Text(text='Последний результат', subtext=self.last, on_click=lambda *_: BulletinHelper.show_info(self.last)),
+                Text(text='Остановить текущую операцию', red=True, on_click=lambda *_: self.stop_current()),
+                Divider('Версия 1.0.0 • @Toolgool')]
+
+    def about(self):
+        BulletinHelper.show_info('Откройте нужный чат → три точки → Удалить мои реакции. Платные реакции не затрагиваются.')
+
+    def stop_current(self):
+        if self.job: self.stop(self.job)
+        else: BulletinHelper.show_info('Активных операций нет')
+
+    def option(self, key, default, options):
+        try:
+            n = int(self.get_setting(key, default))
+            return options[n] if 0 <= n < len(options) else options[default]
+        except Exception:
+            return options[default]
+
+    def open_menu(self, context):
+        try:
+            if not self.active: return
+            if self.job: return BulletinHelper.show_info('Операция уже выполняется')
+            f = cu.get_last_fragment()
+            did = int(context.get('dialog_id') or 0)
+            if not f or not did or int(f.getDialogId()) != did:
+                raise ValueError('Откройте нужный чат')
+            account = int(f.getCurrentAccount())
+            activity = f.getParentActivity()
+            peer = cu.get_messages_controller(account).getInputPeer(did)
+            if not activity or not isinstance(peer, (TLRPC.TL_inputPeerChannel, TLRPC.TL_inputPeerChat, TLRPC.TL_inputPeerUser, TLRPC.TL_inputPeerSelf)):
+                raise ValueError('Этот тип чата не поддерживает серверные реакции')
+            if not self.get_setting('ask_range', True):
+                return self.start(activity, account, did, peer, self.option('range', 0, LIMITS))
+            b = AlertDialogBuilder(activity)
+            b.set_title('Очистка реакций')
+            b.set_message('Выберите объём истории. Сначала выполняется поиск, затем — подтверждение.')
+            def choose(d, i):
+                d.dismiss()
+                if 0 <= i < len(LIMITS): self.start(activity, account, did, peer, LIMITS[i])
+            b.set_items(list(LIMIT_NAMES), choose)
+            b.set_negative_button('Отмена', lambda d,w: d.dismiss())
+            b.show()
+        except Exception as e: BulletinHelper.show_error(str(e))
+
+    def start(self, activity, account, did, peer, limit):
+        if self.job or not self.active: return
+        j = dict(activity=activity, account=account, did=did, peer=peer, limit=limit,
+                 delay=self.option('speed', 1, SPEEDS), resolve=bool(self.get_setting('resolve_min', True)),
+                 auto_wait=bool(self.get_setting('auto_wait', True)), animation=bool(self.get_setting('animation', True)),
+                 details=bool(self.get_setting('details', True)), offset=0, scanned=0, ids=[], seen=set(),
+                 done=0, skipped=0, unknown=0, pos=0, dialog=None, stopped=False, pending=False,
+                 phase='scan', token=0, wait_retries=0, progress=0, target=0, animating=False,
+                 started=time.monotonic(), uid=int(cu.get_user_config(account).getCurrentUser().id))
+        self.job = j
+        self.guard(j, lambda: (self.progress(j, 'Поиск реакций', False), self.scan(j)))
+
+    def guard(self, j, fn):
+        if self.job is not j: return
+        try: fn()
+        except Exception as e:
+            log('TL Reactions Cleaner: ' + str(e))
+            self.finish(j, 'Ошибка: ' + str(e), True)
+
+    def later(self, j, fn, delay=0):
+        run_on_ui_thread(lambda: self.guard(j, fn), delay)
+
+    def close(self, j):
+        b = j['dialog']; j['dialog'] = None
+        if b:
+            try: b.dismiss()
+            except Exception: pass
+
+    def summary(self, j):
+        elapsed = int(time.monotonic() - j['started'])
+        return 'Проверено: %d • Найдено: %d\nОчищено: %d • Пропущено: %d\nНе удалось проверить: %d • Время: %d с' % (j['scanned'], len(j['ids']), j['done'], j['skipped'], j['unknown'], elapsed)
+
+    def finish(self, j, msg, error=False):
+        if self.job is not j: return
+        self.job = None
+        self.close(j)
+        self.last = msg + '\n' + self.summary(j)
+        if not self.active: return
+        try:
+            b = AlertDialogBuilder(j['activity'])
+            b.set_title('Очистка завершена' if msg == 'Готово' else 'Результат очистки')
+            b.set_message(self.last)
+            b.set_positive_button('Закрыть', lambda d,w: d.dismiss())
+            b.show()
+        except Exception:
+            (BulletinHelper.show_error if error else BulletinHelper.show_info)(self.last)
+
+    def stop(self, j):
+        if self.job is not j: return
+        j['stopped'] = True
+        if j['pending']:
+            self.close(j)
+            if self.active: BulletinHelper.show_info('Остановка после ответа на текущий запрос')
+        else: self.finish(j, 'Остановлено')
+
+    def progress(self, j, title, determinate):
+        self.close(j)
+        b = AlertDialogBuilder(j['activity'], AlertDialogBuilder.ALERT_TYPE_LOADING if determinate else AlertDialogBuilder.ALERT_TYPE_SPINNER)
+        b.set_title(title)
+        b.set_message('Подготовка…')
+        b.set_negative_button('Остановить', lambda d,w: self.stop(j))
+        b.set_cancelable(False)
+        b.show(); j['dialog'] = b
+
+    def message(self, j, s):
+        if j['dialog']:
+            try: j['dialog'].set_message(s)
+            except Exception as e: log('TL RC UI: ' + str(e))
+
+    def animate_progress(self, j, target):
+        j['target'] = max(j['target'], min(100, target))
+        if j['animating']: return
+        def step():
+            if not j['dialog'] or j['stopped'] or j['phase'] != 'remove':
+                j['animating'] = False; return
+            diff = j['target'] - j['progress']
+            j['progress'] += (max(1, (diff+2)//3) if j['animation'] and diff > 0 else max(0, diff))
+            try: j['dialog'].set_progress(j['progress'])
+            except Exception as e: log('TL RC progress: ' + str(e))
+            if j['progress'] < j['target']: self.later(j, step, 45)
+            else: j['animating'] = False
+        j['animating'] = True
+        step()
+
+    def request(self, j, req, handler, retry, mutating=False):
+        if self.job is not j or j['stopped']: return
+        if j['pending']: raise RuntimeError('Запрос уже выполняется')
+        current = cu.get_user_config(j['account']).getCurrentUser()
+        if not current or int(current.id) != j['uid']:
+            return self.finish(j, 'Аккаунт изменился. Операция остановлена.', True)
+        j['pending'] = True; j['token'] += 1; token = j['token']
+        def callback(response, error):
+            def ui():
+                if self.job is not j or token != j['token'] or not j['pending']: return
+                j['pending'] = False
+                if error is not None:
+                    if j['stopped']: return self.finish(j, 'Остановлено')
+                    s = str(error.text or 'Ошибка Telegram')
+                    match = re.fullmatch(r'FLOOD_WAIT_(\d+)', s)
+                    if match and j['auto_wait'] and int(match.group(1)) <= 120 and j['wait_retries'] < 3:
+                        j['wait_retries'] += 1
+                        return self.wait(j, max(1, int(match.group(1)))+1, retry)
+                    if mutating and s in ('MESSAGE_ID_INVALID', 'MSG_ID_INVALID', 'REACTION_EMPTY', 'REACTION_INVALID', 'REACTIONS_TOO_MANY'):
+                        j['wait_retries'] = 0
+                        return handler(None, s)
+                    return self.finish(j, 'Запрос прерван: ' + s, True)
+                j['wait_retries'] = 0
+                if response is None: return self.finish(j, 'Пустой ответ сервера', True)
+                if j['stopped'] and not mutating: return self.finish(j, 'Остановлено')
+                handler(response, None)
+            self.later(j, ui)
+        def timeout():
+            if j['pending'] and token == j['token']:
+                j['pending'] = False; j['token'] += 1
+                self.finish(j, 'Нет ответа сервера. Последний запрос мог выполниться; повторите поиск.' if mutating else 'Нет ответа сервера. Поиск остановлен.', True)
+        try:
+            cu.send_request(req, callback, account=j['account'])
+        except Exception:
+            j['pending'] = False
+            raise
+        self.later(j, timeout, 45000)
+
+    def wait(self, j, seconds, retry):
+        if j['stopped']: return self.finish(j, 'Остановлено')
+        if seconds <= 0: return retry()
+        self.message(j, 'Ограничение Telegram • ожидание %d с\n%s' % (seconds, self.summary(j)))
+        self.later(j, lambda: self.wait(j, seconds-1, retry), 1000)
+
+    def add(self, j, mid):
+        if mid not in j['seen']:
+            j['seen'].add(mid); j['ids'].append(mid)
+
+    def scan(self, j):
+        if j['stopped']: return self.finish(j, 'Остановлено')
+        req = TLRPC.TL_messages_getHistory()
+        req.peer = j['peer']; req.offset_id = j['offset']; req.hash = 0
+        req.limit = min(100, j['limit']-j['scanned']) if j['limit'] else 100
+        if req.limit <= 0: return self.preview(j)
+        def result(response, error):
+            if not hasattr(response, 'messages'): return self.finish(j, 'Не удалось прочитать историю', True)
+            rows = list(response.messages.toArray())
+            if not rows: return self.preview(j)
+            mids = []; missing = []; old = j['offset']
+            for m in rows:
+                mid = int(m.id)
+                if mid <= 0 or (old and mid >= old): continue
+                if j['limit'] and j['scanned'] >= j['limit']: break
+                mids.append(mid); j['scanned'] += 1
+                own = chosen(getattr(m, 'reactions', None))
+                if own is True: self.add(j, mid)
+                elif own is None: missing.append(mid)
+            if not mids: return self.finish(j, 'История не продвигается. Ничего не удалено.', True)
+            j['offset'] = min(mids)
+            def onward():
+                self.message(j, 'Проверено: %d\nНайдено: %d • Непроверено: %d' % (j['scanned'], len(j['ids']), j['unknown']))
+                self.later(j, lambda: self.scan(j), 100)
+            if missing and j['resolve']: self.resolve(j, missing, onward)
+            else:
+                j['unknown'] += len(missing); onward()
+        self.request(j, req, result, lambda: self.scan(j))
+
+    def resolve(self, j, mids, onward):
+        req = TLRPC.TL_messages_getMessagesReactions(); req.peer = j['peer']
+        for mid in mids: req.id.add(Integer(mid))
+        def result(response, error):
+            remaining = set(mids)
+            for update in updates_in(response):
+                if not isinstance(update, TLRPC.TL_updateMessageReactions): continue
+                mid = int(update.msg_id)
+                if mid not in remaining: continue
+                own = chosen(update.reactions)
+                if own is None: continue
+                remaining.remove(mid)
+                if own: self.add(j, mid)
+            j['unknown'] += len(remaining)
+            onward()
+        self.request(j, req, result, lambda: self.resolve(j, mids, onward))
+
+    def preview(self, j):
+        self.close(j)
+        if not j['ids']: return self.finish(j, 'Собственные реакции не найдены' if not j['unknown'] else 'Подтверждённых реакций нет; часть истории не проверена')
+        j['phase'] = 'preview'; j['ids'].sort(reverse=True)
+        b = AlertDialogBuilder(j['activity']); b.set_title('Готово к очистке')
+        b.set_message(self.summary(j) + '\n\nСнять свои обычные и кастомные реакции? Сообщения, чужие реакции и Telegram Stars не удаляются. Непроверенные сообщения пропускаются.')
+        def confirm(d,w):
+            d.dismiss()
+            if self.job is not j or j['stopped'] or j['phase'] != 'preview': return
+            j['phase'] = 'remove'
+            self.guard(j, lambda: (self.progress(j, 'Удаление реакций', True), self.remove(j)))
+        b.set_positive_button('Очистить', confirm)
+        b.set_negative_button('Отмена', lambda d,w: self.stop(j))
+        b.set_on_cancel_listener(lambda d: self.stop(j))
+        b.show(); j['dialog'] = b
+
+    def remove(self, j):
+        if j['stopped']: return self.finish(j, 'Остановлено')
+        if j['pos'] >= len(j['ids']): return self.finish(j, 'Готово')
+        req = TLRPC.TL_messages_sendReaction(); req.peer = j['peer']; req.msg_id = j['ids'][j['pos']]
+        req.flags = 0
+        def result(response, error):
+            if error: j['skipped'] += 1
+            else:
+                if not isinstance(response, TLRPC.Updates): return self.finish(j, 'Неожиданный ответ при удалении', True)
+                j['done'] += 1
+                try:
+                    mc = cu.get_messages_controller(j['account'])
+                    cu.run_on_queue(lambda: self.apply_updates(mc, response))
+                except Exception as e: log('TL RC updates: ' + str(e))
+            j['pos'] += 1
+            if j['stopped']: return self.finish(j, 'Остановлено')
+            self.animate_progress(j, int(100*j['pos']/len(j['ids'])))
+            s = '%d / %d • %d%%' % (j['pos'], len(j['ids']), int(100*j['pos']/len(j['ids'])))
+            if j['details']:
+                s += '\n' + self.summary(j)
+                eta = int((len(j['ids'])-j['pos'])*max(j['delay']/1000.0, (time.monotonic()-j.get('remove_started', time.monotonic()))/max(1,j['pos'])))
+                s += '\nПримерно осталось: %d с' % eta
+            self.message(j, s)
+            self.later(j, lambda: self.remove(j), j['delay'])
+        if 'remove_started' not in j: j['remove_started'] = time.monotonic()
+        self.request(j, req, result, lambda: self.remove(j), True)
+
+    def apply_updates(self, mc, response):
+        try: mc.processUpdates(response, False)
+        except Exception as e: log('TL RC processUpdates: ' + str(e))
