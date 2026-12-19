@@ -1,0 +1,2610 @@
+import json
+import os
+import re
+import time
+import threading
+import uuid
+from itertools import chain, islice
+
+from base_plugin import BasePlugin, MethodHook, MenuItemData, MenuItemType
+from hook_utils import find_class, get_private_field, get_static_private_field, set_private_field
+from android_utils import log, run_on_ui_thread, OnClickListener
+from ui.settings import Header, Switch, Text, Divider
+from ui.bulletin import BulletinHelper
+from ui.alert import AlertDialogBuilder
+from client_utils import get_last_fragment, run_on_queue
+from org.telegram.messenger import (
+    MessageObject, MessagesStorage, MediaController, MediaDataController, LocaleController,
+)
+
+try:
+    from android.content import Intent
+except Exception:
+    Intent = None
+
+try:
+    from android.net import Uri
+except Exception:
+    Uri = None
+
+try:
+    from java.util import HashMap, ArrayList
+except Exception:
+    HashMap = None
+    ArrayList = None
+
+try:
+    from java.lang import Integer as JInteger
+except Exception:
+    JInteger = None
+
+try:
+    from java.lang.reflect import Array as JArray
+except Exception:
+    JArray = None
+
+__id__ = "edit_saver"
+__name__ = "Edit and Media Drafts / Черновики правок и медиа"
+__description__ = "Collapses selected photos into the input and saves edit and attachment drafts. / Сворачивает выбранные фото в поле ввода и сохраняет черновики правок и вложений."
+__author__ = "@xeate @xeplagin"
+__version__ = "1.4.2"
+__icon__ = "XPlagin/0"
+__app_version__ = ">=13.1.1"
+__sdk_version__ = ">=1.4.3.6"
+__category__ = ["chats", "media", "tools"]
+
+SETTING_EDITS = "edits_enabled"
+SETTING_MEDIA = "media_enabled"
+
+EDITS_KEY = "edit_drafts"
+MEDIA_KEY = "media_drafts"
+PAGE_SIZE = 20
+RESTORE_WINDOW_SECONDS = 5.0
+RESTORE_RETRY_DELAYS = (100, 200, 400, 600, 900, 1200)
+MEDIA_CHECK_TIMEOUT_MS = 2000
+LAYER_SUFFIX_RE = re.compile(r"_layer\d+$")
+CHANNEL_URL = "tg://resolve?domain=xeplagin"
+
+
+def _is_russian():
+    try:
+        locale = LocaleController.getInstance().getCurrentLocale()
+        language = locale.getLanguage() if locale is not None else ""
+        return str(language).lower().startswith("ru")
+    except Exception:
+        # Keep the existing Russian interface when the client locale is unavailable.
+        return True
+
+
+def _tr(ru, en):
+    return ru if _is_russian() else en
+
+
+def _media_label(items):
+    videos = sum(bool(item.get("isVideo")) for item in items)
+    photos = len(items) - videos
+    parts = []
+    if photos:
+        parts.append(_tr(f"{photos} фото", f"{photos} photo" if photos == 1 else f"{photos} photos"))
+    if videos:
+        parts.append(_tr(f"{videos} видео", f"{videos} video" if videos == 1 else f"{videos} videos"))
+    return " · ".join(parts)
+
+
+def _preview(entry):
+    if (not entry.get("complete", True) or any(e["t"].endswith("Spoiler") for e in entry.get("entities", []))
+            or any(i.get("hasSpoiler") for i in entry.get("items", []))):
+        return _tr("Предпросмотр скрыт", "Preview hidden")
+    text = " ".join(entry.get("text", entry.get("caption", "")).split())
+    if not text:
+        return _tr("Без подписи", "No caption") if "items" in entry else _tr("Пустая правка", "Empty edit")
+    return text[:119] + "…" if len(text) > 120 else text
+
+
+def _field(obj, name):
+    try:
+        value = get_private_field(obj, name)
+    except Exception:
+        value = None
+    return getattr(obj, name, None) if value is None else value
+
+
+def _flag(obj, name):
+    return _boolean(_field(obj, name))
+
+
+def _boolean(value):
+    if value is None:
+        return None
+    return bool(value.booleanValue()) if hasattr(value, "booleanValue") else bool(value)
+
+
+def _number(value):
+    return int(value.intValue()) if hasattr(value, "intValue") else int(value)
+
+
+def _valid_spans(text, entities):
+    if not isinstance(entities, list):
+        return False
+    if not entities:
+        return True
+    # Telegram offsets count UTF-16 units, never half a surrogate pair.
+    boundaries, total = {0}, 0
+    for ch in text:
+        total += 2 if ord(ch) > 0xffff else 1
+        boundaries.add(total)
+    for obj in entities:
+        if not isinstance(obj, dict) or not isinstance(obj.get("t"), str):
+            return False
+        offset, length = obj.get("o"), obj.get("l")
+        if (type(offset) is not int or type(length) is not int or length <= 0
+                or offset not in boundaries or offset + length not in boundaries):
+            return False
+    return True
+
+
+def _valid_entry(section, value):
+    if not isinstance(value, dict) or not isinstance(value.get("rev", ""), str):
+        return False
+    if section == EDITS_KEY:
+        return (type(value.get("message_id")) is int and value["message_id"] > 0
+                and isinstance(value.get("text"), str) and type(value.get("complete", True)) is bool
+                and _valid_spans(value["text"], value.get("entities", [])))
+    items = value.get("items")
+    if (not isinstance(value.get("caption"), str) or not isinstance(items, list) or not items
+            or type(value.get("reply_id", 0)) is not int or type(value.get("above", False)) is not bool):
+        return False
+    seen = set()
+    for item in items:
+        if (not isinstance(item, dict) or type(item.get("imageId")) is not int
+                or item["imageId"] in seen or not isinstance(item.get("path"), str) or not item["path"]
+                or not all(isinstance(item.get(k, ""), str) for k in ("imagePath", "thumbPath", "caption"))
+                or not all(type(item.get(k, False)) is bool for k in ("isVideo", "hasSpoiler"))
+                or not all(item.get(k) is None or type(item[k]) is bool for k in ("highQuality", "discardLivePhoto"))
+                or not all(type(item.get(k, 0)) is int for k in ("orientation", "size", "width", "height", "duration", "invert"))):
+            return False
+        seen.add(item["imageId"])
+    return True
+
+
+def _display_time(value):
+    if type(value) in (int, float):
+        try:
+            stamp = time.localtime(value)
+            if stamp[:3] == time.localtime()[:3]:
+                return time.strftime("%H:%M", stamp)
+            return time.strftime("%d.%m  %H:%M", stamp)
+        except (OverflowError, OSError, ValueError):
+            pass
+    return _tr("время неизвестно", "unknown time")
+
+
+class _DraftStore:
+    """One verified snapshot per chat and topic. Old sections migrate on first change."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.lock = threading.RLock()
+        self.cache = {}
+        self.legacy = {}
+        self.pending = {}
+        self.errors = set()
+
+    def _error(self, section, exc):
+        self.plugin._log("draft storage: " + type(exc).__name__)
+        if section not in self.errors:
+            self.errors.add(section)
+            BulletinHelper.show_error(_tr(
+                "Ошибка хранилища. Сохранение не подтверждено. Скопируйте текст перед выходом.",
+                "Storage error. The save was not confirmed. Copy the text before leaving.",
+            ))
+
+    @staticmethod
+    def _decode(raw):
+        data = {} if raw is None else json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("draft section")
+        return data
+
+    @staticmethod
+    def _page(key):
+        match = re.match(r"^[^#]+#p([1-9][0-9]{0,6})\.", key)
+        return int(match[1]) if match else 0
+
+    def _last_page(self, section, base):
+        page = self.plugin.get_setting(section + ".pages." + base, 0)
+        if type(page) is not int or not 0 <= page < 10000000:
+            raise ValueError("archive index")
+        return page
+
+    def copy_key(self, section, base, revision):
+        # Keep new archives in bounded pages. Existing v2 keys remain addressable.
+        with self.lock:
+            try:
+                page = self._last_page(section, base) or 1
+                while True:
+                    prefix = f"{base}#p{page}."
+                    rows = self._bucket(section, prefix)[1]
+                    occupied = set(rows)
+                    occupied.update(k for s, k in self.pending if s == section and k.startswith(prefix))
+                    if len(occupied) < PAGE_SIZE or prefix + revision in occupied:
+                        return prefix + revision
+                    page += 1
+                    if page >= 10000000:
+                        raise ValueError("archive full")
+            except Exception as exc:
+                self._error(section, exc)
+                # Keep the failed write in the archive queue, separate from the primary JSON.
+                return f"{base}#p1.{revision}"
+
+    def _cache_bucket(self, name, raw, data):
+        if name not in self.cache and len(self.cache) >= 12:
+            self.cache.pop(next(iter(self.cache)))
+        self.cache[name] = raw, data
+
+    def _bucket(self, section, key):
+        base = key.partition("#")[0]
+        page = self._page(key)
+        name = section + (f".archive.{page}." if page else ".v2.") + base
+        raw = self.plugin.get_setting(name, None)
+        if raw is not None:
+            cached = self.cache.get(name)
+            if cached is None or cached[0] != raw:
+                data = self._decode(raw)
+                if any(k.partition("#")[0] != base or self._page(k) != page for k in data):
+                    raise ValueError("foreign draft")
+                self._cache_bucket(name, raw, data)
+            return name, self.cache[name][1]
+        if page:
+            return name, {}
+        return name, self._legacy_groups(section)[1].get(base, {})
+
+    def _legacy_groups(self, section):
+        legacy = self.plugin.get_setting(section, None)
+        if section not in self.legacy or self.legacy[section][0] != legacy:
+            groups = {}
+            for k, value in self._decode(legacy).items():
+                groups.setdefault(k.partition("#")[0], {})[k] = value
+            self.legacy[section] = legacy, groups
+        return self.legacy[section]
+
+    def _write(self, name, obj):
+        payload = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        self.plugin.set_setting(name, payload, reload_settings=False)
+        if self.plugin.get_setting(name, None) != payload:
+            raise IOError("draft write")
+        return payload
+
+    def _migrate(self, section, base, name, data):
+        # Copy first. An interrupted migration can be repeated without resurrecting deleted copies.
+        if self.plugin.get_setting(name, None) is None and data:
+            self._cache_bucket(name, self._write(name, data), data)
+        raw, groups = self._legacy_groups(section)
+        if base in groups:
+            if self.plugin.get_setting(section, None) != raw or groups[base] != data:
+                raise ValueError("migration conflict")
+            updated = {k: v for chat, bucket in groups.items() if chat != base for k, v in bucket.items()}
+            payload = self._write(section, updated)
+            groups.pop(base)
+            self.legacy[section] = payload, groups
+
+    def get(self, section, key):
+        with self.lock:
+            try:
+                value = self._bucket(section, key)[1].get(key)
+                return value if _valid_entry(section, value) else None
+            except Exception as exc:
+                self._error(section, exc)
+                return None
+
+    def _rows(self, section, key):
+        with self.lock:
+            try:
+                data = self._bucket(section, key)[1]
+            except Exception as exc:
+                self._error(section, exc)
+                return
+        # Buckets are immutable after publication, so no lock is held across UI events.
+        for source in reversed(data):
+            value = data[source]
+            yield source, value if _valid_entry(section, value) else None
+
+    def history(self, section, key):
+        yield from self._rows(section, key)
+        try:
+            last = self._last_page(section, key)
+        except Exception as exc:
+            self._error(section, exc)
+            return
+        for page in range(last, 0, -1):
+            yield from self._rows(section, f"{key}#p{page}.")
+
+    def copies(self, section, key):
+        rows = list(self.history(section, key))
+        valid = [(k, v) for k, v in rows if v is not None]
+        return valid, len(rows) - len(valid)
+
+    def _keep_copy(self, section, key, value):
+        base = key.partition("#")[0]
+        # A retry after a failed read-back must address the same copy, including for legacy edits.
+        revision = value.get("rev") or uuid.uuid5(uuid.NAMESPACE_OID, json.dumps(value, sort_keys=True)).hex
+        dst = self.copy_key(section, base, revision)
+        if dst == key:
+            dst = self.copy_key(section, base, uuid.uuid4().hex)
+        current = self.get(section, dst)
+        if current == value:
+            return True
+        if current is not None:
+            dst = self.copy_key(section, base, uuid.uuid4().hex)
+        return self.change(section, dst, value, None)
+
+    def change(self, section, key, value, expected, reserve=False, *, retrying=False, queue_failure=True):
+        with self.lock:
+            slot = section, key
+            try:
+                if value is not None and not _valid_entry(section, value):
+                    raise ValueError("draft entry")
+                previous = self.pending.get(slot)
+                if (not retrying and section == EDITS_KEY and "#" not in key and value and previous
+                        and previous[0]["message_id"] != value["message_id"]):
+                    # Preserve the earlier edit even if storage is still unavailable. The other
+                    # slot owns its own retry and will not be consumed by this confirmation.
+                    self._keep_copy(section, key, previous[0])
+                name, data = self._bucket(section, key)
+                if retrying and data.get(key) == value:
+                    self.pending.pop(slot, None)
+                    self.errors.discard(section)
+                    return True
+                if (key in data and not _valid_entry(section, data[key])) or data.get(key) != expected:
+                    if not retrying or value is None:
+                        return False
+                    if not self._keep_copy(section, key, value):
+                        return False
+                    self.pending.pop(slot, None)
+                    return True
+                base, page = key.partition("#")[0], self._page(key)
+                if page:
+                    # Publish the page number first. A failed write can leave an empty page,
+                    # but a successfully written copy can always be found after a restart.
+                    if page > self._last_page(section, base):
+                        self.plugin.set_setting(section + ".pages." + base, page, reload_settings=False)
+                        if page != self._last_page(section, base):
+                            raise IOError("archive index")
+                else:
+                    self._migrate(section, base, name, data)
+                updated = dict(data)
+                if reserve and expected and not any(v == expected for k, v in data.items() if k != key):
+                    if not self._keep_copy(section, key, expected):
+                        raise IOError("reserve previous edit")
+                if value is None:
+                    updated.pop(key, None)
+                else:
+                    updated[key] = value
+                if updated != data:
+                    self._cache_bucket(name, self._write(name, updated), updated)
+                self.pending.pop(slot, None)
+                self.errors.discard(section)
+                return True
+            except Exception as exc:
+                self.legacy.pop(section, None)
+                if value is not None and not retrying and queue_failure:
+                    self.pending[slot] = value, expected, reserve
+                self._error(section, exc)
+                return False
+
+    def for_restore(self, section, key):
+        with self.lock:
+            task = self.pending.get((section, key))
+            if task and not self.change(section, key, *task, retrying=True):
+                return None
+            return self.get(section, key)
+
+    def is_current(self, section, key, value):
+        with self.lock:
+            return (section, key) not in self.pending and self.get(section, key) == value
+
+    def acknowledge_restore(self, section, key, expected):
+        with self.lock:
+            if (section, key) in self.pending:
+                return False
+            return self.change(section, key, None, expected)
+
+    def retry(self, topic=None):
+        with self.lock:
+            for (section, key), task in list(self.pending.items()):
+                if topic is None or key.partition("#")[0] == topic:
+                    self.change(section, key, *task, retrying=True)
+
+
+class _Client:
+    """Java bindings shared by the 13.x chat and attachment handlers."""
+    @staticmethod
+    def lookup(account, dialog_id, message_id):
+        # getMessage dispatches onto MessagesStorage and waits. Never block the UI.
+        return MessagesStorage.getInstance(account).getMessage(dialog_id, message_id)
+
+    @staticmethod
+    def original_text(message):
+        text = message.messageText if message.isMediaEmpty() else message.caption
+        return str(text or "")
+
+    @staticmethod
+    def photo(item):
+        entry = MediaController.PhotoEntry(
+            0, int(item["imageId"]), 0, item["path"], int(item.get("orientation", 0)),
+            int(item.get("duration", 0)), bool(item.get("isVideo")),
+            int(item.get("width", 0)), int(item.get("height", 0)), int(item.get("size", 0)))
+        entry.imagePath = item.get("imagePath") or None
+        entry.thumbPath = item.get("thumbPath") or None
+        entry.hasSpoiler = bool(item.get("hasSpoiler"))
+        for name in ("highQuality", "discardLivePhoto"):
+            if type(item.get(name)) is bool:
+                setattr(entry, name, item[name])
+        if item.get("invert"):
+            entry.invert = int(item["invert"])
+        caption = item.get("caption", "")
+        if caption:
+            entry.caption = caption
+        if str(entry.caption or "") != caption:
+            raise ValueError("item caption")
+        return entry
+
+    @staticmethod
+    def entities(controller, arr):
+        return controller.getEntities(arr, True, False)
+
+    @staticmethod
+    def format(entities, text, metrics):
+        from org.telegram.ui.Components import ChatActivityEnterView
+        return ChatActivityEnterView.applyMessageEntities(entities, text, metrics)
+
+    @staticmethod
+    def reflection_class(value):
+        from java.lang import Class
+        if isinstance(value, Class):
+            return value
+        if isinstance(value, type):
+            result = value.getClass()
+            if isinstance(result, Class):
+                return result
+        return None
+
+    @staticmethod
+    def resolve(name):
+        try:
+            return _Client.reflection_class(find_class(name))
+        except Exception:
+            return None
+
+    @staticmethod
+    def is_instance(cls, obj):
+        if cls is None or obj is None:
+            return False
+        try:
+            return bool(cls.isInstance(obj))
+        except (TypeError, AttributeError):
+            # SDK 1.4.6.5 returns a Chaquopy type, older contracts specify Class.
+            return isinstance(cls, type) and isinstance(obj, cls)
+
+
+try:
+    from java import dynamic_proxy
+    from android.text import TextWatcher
+    from java.lang import Runnable
+    from android.os import Handler, Looper
+
+    class _InputWatcher(dynamic_proxy(TextWatcher)):
+        def __init__(self, changed):
+            super().__init__()
+            self.changed = changed
+
+        def beforeTextChanged(self, *args):
+            pass
+
+        def onTextChanged(self, text, start, before, count):
+            if self.changed and (before or count):
+                self.changed(text)
+
+        def afterTextChanged(self, *args):
+            pass
+
+    class _CaptionWatcher(dynamic_proxy(TextWatcher)):
+        def __init__(self, initial="", notify=None):
+            super().__init__()
+            self.changed = self.writing = False
+            self.initial = initial
+            self.notify = notify
+
+        def beforeTextChanged(self, *args):
+            pass
+
+        def onTextChanged(self, text, start, before, count):
+            # ChatActivity copies the composer to the sheet once, just after init().
+            if not self.writing and (before or count):
+                if self.initial and not before and str(text) == self.initial:
+                    self.initial = None
+                    return
+                self.changed = True
+                if self.notify:
+                    self.notify()
+
+        def afterTextChanged(self, *args):
+            pass
+
+    class _Cleanup(dynamic_proxy(Runnable)):
+        def __init__(self, action):
+            super().__init__()
+            self.action = action
+
+        def run(self):
+            try:
+                self.action()
+            except Exception:
+                pass
+            finally:
+                self.action = None
+except ImportError:
+    _CaptionWatcher = _InputWatcher = None
+
+
+class _DraftUI:
+    """Use the current Telegram palette and its asynchronous local thumbnail loader."""
+    def __init__(self, context, composer=False):
+        from android.widget import LinearLayout, TextView
+        from android.graphics import Typeface
+        from android.text import TextUtils
+        from org.telegram.messenger import AndroidUtilities
+        from org.telegram.ui.ActionBar import Theme
+        self.ctx, self.dp, self.theme = context, AndroidUtilities.dp, Theme
+        self.layout, self.label = LinearLayout, TextView
+        self.medium = Typeface.create("sans-serif-medium", 0)
+        self.end = TextUtils.TruncateAt.END
+        self.accent = Theme.getColor(Theme.key_chat_messagePanelSend if composer else Theme.key_dialogTextBlue2)
+        self.ink = Theme.getColor(Theme.key_chat_messagePanelText if composer else Theme.key_dialogTextBlack)
+        self.muted = Theme.getColor(Theme.key_chat_messagePanelHint if composer else Theme.key_dialogTextGray2)
+
+    def box(self, vertical=False):
+        box = self.layout(self.ctx)
+        box.setOrientation(1 if vertical else 0)
+        box.setGravity(16)
+        return box
+
+    def add(self, parent, view, width=-2, height=-2, weight=0, start=0, top=0):
+        params = self.layout.LayoutParams(self.dp(width) if width > 0 else width,
+                                          self.dp(height) if height > 0 else height, float(weight))
+        params.leftMargin, params.topMargin = self.dp(start), self.dp(top)
+        parent.addView(view, params)
+        return view
+
+    def text(self, text, size, color, medium=False, lines=1):
+        label = self.label(self.ctx)
+        label.setText(text)
+        label.setTextColor(color)
+        label.setTextSize(float(size))
+        label.setMaxLines(lines)
+        label.setEllipsize(self.end)
+        label.setIncludeFontPadding(False)
+        if medium:
+            label.setTypeface(self.medium)
+        return label
+
+    def surface(self, view, radius, alpha=18):
+        rgb = int(self.accent) & 0xffffff
+        view.setBackground(self.theme.createSimpleSelectorRoundRectDrawable(
+            self.dp(radius), rgb | (alpha << 24), rgb | ((alpha + 26) << 24)))
+
+    def cover(self, entry, size):
+        item = (entry.get("items") or [None])[0]
+        hidden = item and item.get("hasSpoiler")
+        if item and not hidden:
+            try:
+                from org.telegram.ui.Components import BackupImageView
+                image = BackupImageView(self.ctx)
+                image.setRoundRadius(self.dp(9))
+                scheme = "vthumb" if item.get("isVideo") else "thumb"
+                path = item.get("thumbPath") or f"{scheme}://{item['imageId']}:{item['path']}"
+                if not item.get("thumbPath") and not item.get("isVideo"):
+                    image.setOrientation(item.get("orientation", 0), item.get("invert", 0), True)
+                self.surface(image, 9, 26)
+                image.setImage(path, f"{size}_{size}", None)
+                return image
+            except Exception:
+                pass
+        symbol = "•••" if hidden else ("✎" if not item else ("▶" if item.get("isVideo") else "▧"))
+        icon = self.text(symbol, 14 if hidden else 22, self.accent, True)
+        icon.setGravity(17)
+        self.surface(icon, 10, 27)
+        return icon
+
+    def attachment(self, entry, reopen, remove):
+        row, body, details = self.box(), self.box(), self.box(True)
+        self.surface(row, 13)
+        self.surface(body, 13, 0)
+        label = _media_label(entry["items"])
+        self.add(body, self.cover(entry, 36), 36, 36, start=6)
+        self.add(details, self.text(label, 14, self.ink, True), -1)
+        self.add(details, self.text(_tr("Изменить", "Edit selection"), 12, self.accent), -1, top=1)
+        self.add(body, details, 0, -2, 1, start=9)
+        body.setContentDescription(label + ", " + _tr("Изменить вложения", "Edit attachments"))
+        body.setOnClickListener(OnClickListener(reopen))
+        self.add(row, body, 0, -1, 1)
+        close = self.text("×", 24, self.ink)
+        close.setGravity(17)
+        close.setContentDescription(_tr("Убрать вложения и оставить текст", "Remove attachments and keep text"))
+        self.surface(close, 24, 0)
+        close.setOnClickListener(OnClickListener(remove))
+        self.add(row, close, 48, -1)
+        return row
+
+    def history(self, dialog, rows, more, choose):
+        # AlertDialog already places its custom view in a ScrollView.
+        root = self.box(True)
+        root.setPadding(self.dp(12), 0, self.dp(12), self.dp(6))
+
+        def click(index):
+            dialog.dismiss()
+            choose(dialog, index)
+
+        for index, (label, section, source, entry) in enumerate(rows):
+            card, stack, heading = self.box(), self.box(True), self.box()
+            self.surface(card, 14, 12)
+            card.setPadding(self.dp(10), self.dp(12), self.dp(10), self.dp(12))
+            self.add(card, self.cover(entry, 42), 42, 42)
+            self.add(card, stack, 0, -2, 1, start=11)
+            title = _media_label(entry["items"]) if section == MEDIA_KEY else _tr("Правка", "Edit")
+            self.add(heading, self.text(title, 15, self.ink, True), 0, -2, 1)
+            self.add(heading, self.text(_display_time(entry.get("at")), 12, self.muted), start=6)
+            self.add(stack, heading, -1)
+            self.add(stack, self.text(_preview(entry), 14, self.muted, lines=2), -1, top=4)
+            status = ""
+            if entry.get("status") == "pending":
+                status = _tr("Проверьте отправку", "Check delivery")
+            elif not entry.get("complete", True):
+                status = _tr("Часть оформления утрачена", "Some formatting unavailable")
+            elif "#" in source:
+                status = _tr("Сохранённая копия", "Saved copy")
+            if status:
+                self.add(stack, self.text(status, 12, self.accent, True), -1, top=5)
+            card.setOnClickListener(OnClickListener(lambda _, i=index: click(i)))
+            self.add(root, card, -1, top=6)
+        if more:
+            next_page = self.text(_tr("Следующая страница  →", "Next page  →"), 15, self.accent, True)
+            self.surface(next_page, 13, 0)
+            next_page.setGravity(17)
+            next_page.setOnClickListener(OnClickListener(lambda _: click(len(rows))))
+            self.add(root, next_page, -1, 48, top=6)
+        return root
+
+
+class _Fold:
+    """A separate row inside the composer. Telegram only sees the real caption."""
+    def __init__(self, ca, key, view, source, entry):
+        self.ca, self.key, self.view = ca, key, view
+        self.field = view.getEditField()
+        self.source, self.entry = source, entry
+        self.row = None
+        self.forced = False
+
+    def attach(self, reopen, remove):
+        from android.widget import FrameLayout
+        from org.telegram.messenger import AndroidUtilities
+
+        dp = AndroidUtilities.dp
+        context = self.field.getContext()
+        parent = self.field.getParent()
+        params = self.field.getLayoutParams()
+        self.original_top = int(params.topMargin)
+        try:
+            row = _DraftUI(context, composer=True).attachment(self.entry, reopen, remove)
+            position = FrameLayout.LayoutParams(-1, dp(48), 51)
+            position.rightMargin = dp(10)
+            position.leftMargin = dp(10)
+        except Exception:
+            row = self._compact(context, dp, reopen, remove)
+            position = FrameLayout.LayoutParams(-2, dp(36), 51)
+            position.leftMargin = int(params.leftMargin)
+        self.row = row
+        position.topMargin = self.original_top + dp(5)
+        self.top = position.topMargin + position.height + dp(2)
+        parent.addView(row, position)
+        params.topMargin = self.top
+        self.field.setLayoutParams(params)
+        if _flag(self.view, "forceShowSendButton") is False:
+            self.forced = True
+            self.view.setForceShowSendButton(True, False)
+
+    def _compact(self, context, dp, reopen, remove):
+        from android.widget import LinearLayout, TextView
+        from android.graphics.drawable import GradientDrawable
+
+        self.row = row = LinearLayout(context)
+        color = self.field.getCurrentTextColor()
+        background = GradientDrawable()
+        background.setColor((int(color) & 0xffffff) | 0x19000000)
+        background.setCornerRadius(float(dp(14)))
+        row.setBackground(background)
+        for text, description, callback in (
+                (_media_label(self.entry["items"]), _tr("Открыть вложения", "Open attachments"), reopen),
+                ("×", _tr("Убрать вложения и оставить текст", "Remove attachments and keep text"), remove)):
+            label = TextView(context)
+            label.setText(text)
+            label.setContentDescription(description)
+            label.setTextColor(color)
+            label.setTextSize(18.0 if text == "×" else 15.0)
+            label.setGravity(17)
+            label.setPadding(dp(10), 0, dp(10), 0)
+            label.setOnClickListener(OnClickListener(callback))
+            row.addView(label, LinearLayout.LayoutParams(-2, -1))
+        return row
+
+    def detach(self):
+        try:
+            if self.row is not None and self.row.getParent() is not None:
+                self.row.getParent().removeView(self.row)
+        finally:
+            try:
+                params = self.field.getLayoutParams()
+                if self.row is not None and params is not None and params.topMargin == self.top:
+                    params.topMargin = self.original_top
+                    self.field.setLayoutParams(params)
+            finally:
+                if self.forced:
+                    self.view.setForceShowSendButton(False, False)
+                self.row = None
+
+
+class _Hook(MethodHook):
+    def __init__(self, plugin, callback, with_param=False):
+        super().__init__()
+        self.plugin = plugin
+        self.life = plugin._life
+        self.callback = callback
+        self.with_param = with_param
+
+    def _run(self, param, callback):
+        if not self.plugin._active or self.life is not self.plugin._life:
+            return
+        try:
+            if self.with_param:
+                callback(param)
+            else:
+                callback(param.thisObject)
+        except Exception as exc:
+            self.plugin._log("hook: " + type(exc).__name__)
+
+
+class _Before(_Hook):
+    def before_hooked_method(self, param):
+        self._run(param, self.callback)
+
+
+class _After(_Hook):
+    def after_hooked_method(self, param):
+        self._run(param, self.callback)
+
+
+class _Around(_After):
+    def __init__(self, plugin, callback, before, **kwargs):
+        super().__init__(plugin, callback, **kwargs)
+        self.before = before
+
+    def before_hooked_method(self, param):
+        self._run(param, self.before)
+
+
+class EditSaver(BasePlugin):
+    def on_plugin_load(self):
+        self._active = True
+        self._life = object()
+        self._unhooks = []
+        self._menu = None
+        self._entities = {}
+        self._store = _DraftStore(self)
+        self._restoring = {}
+        self._interrupted = {}
+        self._copy_edits = {}
+        self._writing = set()
+        self._fold = None
+        self._live_edits = {}
+        self._inputs = {}
+        self._resuming = None
+        self._pausing = None
+        self._paused = {}
+        self._media_wait = {}
+        self._resume_seen = None
+        self._fold_ready = False
+        self._sheet_reset()
+        self._opening = self._checking = None
+        self._media_ready = self._edits_ready = False
+        self._install_hooks()
+        try:
+            self._menu = self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU, text=_tr("Черновики чата", "Chat drafts"),
+                icon="msg_edit", on_click=self._draft_menu))
+            # Path-based sent marks are obsolete. Never use them to discard drafts.
+            old = self.get_setting("sent_marks", None)
+            if old and old != "{}" and isinstance(json.loads(old), dict):
+                self.set_setting("sent_marks", "{}", reload_settings=False)
+        except Exception as exc:
+            self._log("setup: " + type(exc).__name__)
+        # The plugin engine starts asynchronously, sometimes after ChatActivity.onResume.
+        self._post(0, self._catch_up)
+
+    def _catch_up(self, attempt=0):
+        ca = get_last_fragment()
+        if self._resume_seen is not None or not self._active:
+            return
+        if ca is None or (_Client.is_instance(self._chat_cls, ca) and
+                          (getattr(ca, 'isPaused', lambda: False)() or not self._dialog_id(ca))):
+            if attempt < 3:
+                self._post(RESTORE_RETRY_DELAYS[attempt], lambda: self._catch_up(attempt + 1))
+            return
+        if _Client.is_instance(self._chat_cls, ca):
+            self._resume_chat(ca)
+
+    def on_app_event(self, event_type):
+        if not getattr(self, '_active', False):
+            return
+        event = getattr(event_type, 'value', event_type)
+        if event == 'app_resume':
+            self._post(0, self._catch_up)
+        elif event == 'app_pause':
+            # A global event can arrive on the plugin queue. Only touch Views on the UI thread.
+            def flush():
+                ca = get_last_fragment()
+                if _Client.is_instance(self._chat_cls, ca):
+                    key = self._key_of(ca)
+                    if self._paused.get(key) != ca:
+                        if self._sheet_ca == ca and self._sheet_key == key and self._media_on():
+                            self._checkpoint_sheet(ca, key)
+                        else:
+                            self._on_save_draft(ca, key)
+                        self._retry_writes(key)
+            if Looper.myLooper() == Looper.getMainLooper():
+                flush()
+            else:
+                self._post(0, flush)
+
+    def on_plugin_unload(self):
+        try:
+            ca = get_last_fragment()
+            if _Client.is_instance(self._chat_cls, ca) and self._key_of(ca) not in self._paused:
+                self._checkpoint(ca)
+        except Exception as exc:
+            self._log("unload: " + type(exc).__name__)
+        self._active = False
+        self._life = object()
+        self._restoring.clear()
+        self._interrupted.clear()
+        self._copy_edits.clear()
+        self._hide_fold()
+        self._live_edits.clear()
+        for key in list(self._inputs):
+            self._unwatch(key)
+        self._resuming = self._pausing = None
+        self._paused.clear()
+        self._media_wait.clear()
+        self._resume_seen = None
+        self._opening = self._checking = None
+        self._sheet_reset()
+        self._store.retry()
+        if self._menu:
+            try:
+                self.remove_menu_item(self._menu)
+            except Exception:
+                pass
+        for unhook in self._unhooks:
+            try:
+                self.unhook_method(unhook)
+            except Exception:
+                pass
+        self._unhooks = []
+
+    def _post(self, delay, action, epoch=None, life=None):
+        life = self._life if life is None else life
+
+        def guarded():
+            if self._active and self._life is life and (epoch is None or epoch is self._sheet_epoch):
+                try:
+                    action()
+                except Exception as exc:
+                    self._log("UI: " + type(exc).__name__)
+        run_on_ui_thread(guarded, delay)
+
+    def _log(self, message):
+        try:
+            log(str(message))
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------- settings
+
+    def create_settings(self):
+        return [
+            Header(text=_tr("Автосохранение", "Autosave")),
+            Switch(
+                key=SETTING_EDITS,
+                text=_tr("Правки сообщений", "Message edits"),
+                subtext=_tr(
+                    "Продолжайте редактирование после возврата в чат. Сохраняются текст и доступное оформление.",
+                    "Continue editing when you return to the chat. Text and supported formatting are saved.",
+                ),
+                on_change=self._edits_changed,
+                icon="msg_edit",
+                default=True,
+            ),
+            Switch(
+                key=SETTING_MEDIA,
+                text=_tr("Фото и видео", "Photos and videos"),
+                subtext=_tr(
+                    "Сверните галерею и нажмите на миниатюру, чтобы изменить выбор. Кнопка × оставит только текст.",
+                    "Collapse the gallery and tap the thumbnail to edit your selection. Tap × to keep just the text.",
+                ),
+                on_change=self._media_changed,
+                icon="msg_gallery",
+                default=True,
+            ),
+            Divider(text=_tr(
+                "Копии доступны в меню чата → «Черновики чата». Для восстановления вложений нужны исходные файлы на устройстве.",
+                "Find saved copies in the chat menu → Chat drafts. Restoring attachments requires the original files on this device.",
+            )),
+            Header(text=_tr("О плагине", "About")),
+            Text(
+                text=_tr("Канал автора", "Author's channel"),
+                subtext="@xeplagin",
+                icon="msg_channel",
+                accent=True,
+                on_click=lambda *args: self._open_channel(),
+            ),
+        ]
+
+    def _open_channel(self):
+        # A plain tg:// intent pops the app chooser, because every installed
+        # Telegram client claims that scheme. Hand the link to our own
+        # LaunchActivity instead: it parses tg://resolve?domain=... itself.
+        try:
+            context = None
+            if get_last_fragment is not None:
+                try:
+                    fragment = get_last_fragment()
+                    if fragment is not None:
+                        context = fragment.getParentActivity()
+                except Exception:
+                    context = None
+            if context is None:
+                from org.telegram.messenger import ApplicationLoader
+                context = ApplicationLoader.applicationContext
+            if context is None or Intent is None or Uri is None:
+                self._log("channel: no context")
+                return
+            uri = Uri.parse(CHANNEL_URL)
+            if self._launch_link(context, uri, True):
+                return
+            if self._launch_link(context, uri, False):
+                return
+            self._log("channel: no activity accepted the link")
+        except Exception:
+            self._log("channel open failed: ")
+
+    def _launch_link(self, context, uri, own_activity):
+        try:
+            intent = Intent(Intent.ACTION_VIEW, uri)
+            if own_activity:
+                intent.setClassName(context, "org.telegram.ui.LaunchActivity")
+            else:
+                # Same app only, so the chooser cannot appear.
+                intent.setPackage(str(context.getPackageName()))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            return True
+        except Exception:
+            self._log("channel route failed: ")
+            return False
+
+    def _edits_on(self):
+        return self._edits_ready and bool(self.get_setting(SETTING_EDITS, True))
+
+    def _media_on(self):
+        return self._media_ready and bool(self.get_setting(SETTING_MEDIA, True))
+
+    def _edits_changed(self, enabled):
+        if not enabled:
+            for key, request in list(self._restoring.items()):
+                self._end_restore(key, request)
+            for key, watch in list(self._inputs.items()):
+                if watch["fold"] is None:
+                    self._unwatch(key)
+        else:
+            ca = get_last_fragment()
+            if _Client.is_instance(self._chat_cls, ca) and self._editing(ca) is not None:
+                self._watch(ca, self._key_of(ca), self._enter_view(ca))
+
+    def _media_changed(self, enabled):
+        if not enabled:
+            self._opening = self._checking = None
+            self._hide_fold()
+            self._sheet_reset()
+
+    def _install_hooks(self):
+        self._chat_cls = _Client.resolve("org.telegram.ui.ChatActivity")
+        self._enter_cls = _Client.resolve("org.telegram.ui.Components.ChatActivityEnterView")
+        self._photo_cls = _Client.resolve("org.telegram.ui.Components.ChatAttachAlertPhotoLayout")
+        attach = _Client.resolve("org.telegram.ui.Components.ChatAttachAlert")
+
+        def group(cls, name, callback, before=False, **kwargs):
+            if cls is None:
+                return False
+            try:
+                if callable(before):
+                    hook = _Around(self, callback, before, **kwargs)
+                else:
+                    hook = (_Before if before else _After)(self, callback, **kwargs)
+                handles = self.hook_all_methods(cls, name, hook)
+                valid = [h for h in (handles or ()) if h]
+                self._unhooks.extend(valid)
+                self._log("%s: %d" % (name, len(valid)))
+                return bool(valid)
+            except Exception as exc:
+                self._log(name + " " + type(exc).__name__)
+                return False
+
+        chat = self._chat_cls
+        group(chat, "applyDraftMaybe", self._on_apply_draft)
+        save = group(chat, "saveDraft", self._on_save_draft)
+        leave = group(chat, "onPause", self._after_pause, before=self._before_pause)
+        group(chat, "onFragmentDestroy", self._destroy_chat, before=True)
+        editor = group(self._enter_cls, "setEditingMessageObject", self._editor_changed)
+        group(chat, "onResume", self._resume_chat, before=self._before_resume)
+        self._edits_ready = bool(chat is not None and (editor or save or leave))
+        self._media_ready = all((
+            chat is not None,
+            group(attach, "init", self._on_attach_init),
+            group(attach, "dismiss", self._after_close, before=self._before_close, with_param=True),
+            group(self._photo_cls, "addToSelectedPhotos", self._on_user_select)))
+        self._fold_ready = all((self._media_ready,
+            group(self._enter_cls, "sendMessage", self._send_fold, before=True, with_param=True),
+            group(self._enter_cls, "sendMessageInternal", self._send_fold, before=True, with_param=True)))
+        group(self._enter_cls, "setForceShowSendButton", self._force_changed, before=True)
+
+    def _before_pause(self, ca):
+        key = self._key_of(ca)
+        self._checkpoint(ca, key)
+        self._pausing = ca, key
+
+    def _after_pause(self, ca):
+        state, self._pausing = self._pausing, None
+        self._leave_chat(ca, state[1] if state and state[0] == ca else None)
+
+    def _checkpoint(self, ca, key=None):
+        # Capture before Telegram pauses the picker or clears the input.
+        key = key or self._key_of(ca)
+        if self._paused.get(key) == ca:
+            return
+        if self._sheet_ca == ca and self._sheet_key == key and self._media_on():
+            self._checkpoint_sheet(ca, key)
+        else:
+            self._on_save_draft(ca, key)
+        self._paused[key] = ca
+        self._unwatch(key, ca)
+
+    def _before_resume(self, ca):
+        # The client's onResume calls applyDraftMaybe itself. Restore once at the end.
+        self._resuming = ca
+
+    def _resume_chat(self, ca):
+        self._resuming = None
+        self._resume_seen = ca
+        key = self._key_of(ca)
+        self._paused.pop(key, None)
+        if self._sheet_ca == ca:
+            if self._sheet_visible():
+                return
+            self._sheet_reset()
+        if self._editing(ca) is not None:
+            if self._edits_on():
+                self._watch(ca, key, self._enter_view(ca))
+            return
+        self._apply_saved(ca, key)
+
+    def _leave_chat(self, ca, key=None):
+        key = key or self._key_of(ca)
+        if self._resume_seen == ca:
+            self._resume_seen = None
+        self._media_wait.pop(key, None)
+        self._checkpoint(ca, key)
+        if self._fold and self._fold.ca == ca:
+            self._hide_fold()
+        self._cancel_restore(ca, key)
+        if self._sheet_ca == ca and not self._sheet_visible():
+            self._sheet_reset()
+        if self._opening and self._opening[0] == ca:
+            self._opening = None
+        if self._checking and self._checking[0] == ca:
+            self._checking = None
+        self._retry_writes(key)
+
+    def _destroy_chat(self, ca):
+        self._leave_chat(ca)
+        self._detach_other_topics(ca)
+        if self._sheet_ca == ca:
+            self._sheet_reset()
+        for key, owner in list(self._paused.items()):
+            if owner == ca:
+                self._paused.pop(key)
+                self._live_edits.pop(key, None)
+        for key, session in list(self._copy_edits.items()):
+            if session["ca"] == ca:
+                self._copy_edits.pop(key, None)
+
+    def _editor_changed(self, view):
+        message = view.getEditingMessageObject()
+        if self._fold and self._fold.view == view and message is not None:
+            self._hide_fold()
+        for key, (ca, owner, entry) in list(self._live_edits.items()):
+            if owner != view or self._paused.get(key) == ca:
+                continue
+            if message is None or int(message.getId()) != entry["message_id"]:
+                self._live_edits.pop(key, None)
+                if (self._edits_on() and self._current(ca, key)
+                        and not getattr(ca, 'isPaused', lambda: False)()):
+                    self._store.acknowledge_restore(EDITS_KEY, key, entry)
+        for key, session in list(self._copy_edits.items()):
+            if session["view"] == view and message != session["message"]:
+                self._copy_edits.pop(key, None)
+        for key, watch in list(self._inputs.items()):
+            if watch["view"] == view and watch["fold"] is None:
+                if message is None or watch["message"] != message:
+                    self._unwatch(key)
+        if message is not None and self._edits_on():
+            ca = view.getParentFragment() if hasattr(view, "getParentFragment") else _field(view, "parentFragment")
+            if ca is None:
+                ca = get_last_fragment()
+            if ca is not None and self._enter_view(ca) == view:
+                self._watch(ca, self._key_of(ca), view)
+
+    def _retry_writes(self, key):
+        self._store.retry(key)
+        session = self._copy_edits.get(key)
+        if session:
+            attempted = session.get("attempted")
+            if attempted and self._store.is_current(EDITS_KEY, session["dst"], attempted):
+                session["last"] = session.pop("attempted")
+
+    def _current(self, ca, key):
+        return (self._active and ca is not None and get_last_fragment() == ca
+                and self._key_of(ca) == key)
+
+    def _write_text(self, ca, key, operation, text, formatted=None):
+        view = self._enter_view(ca)
+        if view is None or self._key_of(ca) != key:
+            return False
+        slot = (key, operation)
+        self._writing.add(slot)
+        try:
+            value = text if formatted is None else formatted
+            try:
+                view.setFieldText(value, True, True)
+            except Exception:
+                view.setFieldText(value)
+            return self._enter_view(ca) == view and self._field_text(ca) == text
+        except Exception as exc:
+            self._log("setFieldText: " + type(exc).__name__)
+            return False
+        finally:
+            self._writing.discard(slot)
+
+    def _on_save_draft(self, ca, key=None):
+        if self._pausing and self._pausing[0] == ca:
+            return
+        key = key or self._key_of(ca)
+        if self._paused.get(key) == ca or self._sheet_ca == ca:
+            return
+        editing = self._editing(ca)
+        fold = getattr(self, "_fold", None)
+        if fold and fold.ca == ca and fold.key == key and editing is None:
+            self._sync_fold(fold)
+        session = self._copy_edits.get(key)
+        if session and session["ca"] == ca and session["message"] != editing:
+            self._copy_edits.pop(key)
+            session = None
+        if editing is None or not self._edits_on() or (key, "edit") in self._writing:
+            return
+        mid = int(editing.getId())
+        if mid <= 0 or self._field_text(ca) is None:
+            return
+        old = self._store.get(EDITS_KEY, key)
+        req = self._restoring.get(key)
+        if (req and req["phase"] == "insert" and req["ca"] == ca and req["edit"]["message_id"] == mid
+                and self._enter_view(ca) == req["view"] and req["view"].getEditField() == req["field"]
+                and self._field_text(ca) in req["allowed"]):
+            return
+        payload = self._capture_edit(ca)
+        if payload["text"] is None:
+            return
+        self._cancel_restore(ca, key)
+        value = dict(payload, message_id=mid, rev=uuid.uuid4().hex, at=time.time())
+        if not payload["complete"]:
+            recent = islice(self._store.history(EDITS_KEY, key), PAGE_SIZE)
+            if not any(v and v.get("complete") is False and v["text"] == value["text"] and v["message_id"] == mid
+                       for _, v in recent):
+                dst = self._store.copy_key(EDITS_KEY, key, value["rev"])
+                if self._store.change(EDITS_KEY, dst, value, None):
+                    BulletinHelper.show_info(_tr(
+                        "Текст сохранён в меню без части форматирования.",
+                        "The text was saved in the menu without some formatting.",
+                    ))
+            return
+        if session and session["ca"] == ca:
+            dst = session["dst"]
+            current = self._store.get(EDITS_KEY, dst)
+            if current != session["last"] and current != session.get("attempted"):
+                dst = session["dst"] = self._store.copy_key(EDITS_KEY, key, value["rev"])
+                current = session["last"] = None
+            if self._store.change(EDITS_KEY, dst, value, current):
+                session["last"] = value
+                session.pop("attempted", None)
+            else:
+                session["attempted"] = value
+            return
+        reserve = old is not None and (old["message_id"] != mid or self._interrupted.get(key) == old)
+        if (old and not reserve and all(old.get(k) == value[k] for k in payload)
+                and self._store.is_current(EDITS_KEY, key, old)):
+            self._live_edits[key] = ca, self._enter_view(ca), old
+            return
+        if self._store.change(EDITS_KEY, key, value, old, reserve=reserve):
+            self._live_edits[key] = ca, self._enter_view(ca), value
+            self._interrupted.pop(key, None)
+
+    def _on_apply_draft(self, ca):
+        if self._resuming == ca:
+            return
+        key = self._key_of(ca)
+        if self._paused.get(key) == ca or self._sheet_ca == ca:
+            return
+        self._apply_saved(ca, key)
+
+    def _apply_saved(self, ca, key):
+        if self._inputs:
+            self._detach_other_topics(ca, key)
+        if self._fold and self._fold.ca == ca and self._fold.key != key:
+            self._hide_fold()
+        if self._resume_fold(ca, key):
+            return
+        if self._edits_on():
+            edit = self._store.for_restore(EDITS_KEY, key)
+            if edit and edit.get("complete", True):
+                self._start_edit(ca, key, edit)
+
+    def _detach_other_topics(self, ca, current=None):
+        # Switching topics can reuse the same fragment and input without onPause.
+        for key, watch in list(self._inputs.items()):
+            if key != current and watch["ca"] == ca:
+                self._unwatch(key)
+                self._cancel_restore(ca, key)
+                self._live_edits.pop(key, None)
+                self._copy_edits.pop(key, None)
+
+    def _unwatch(self, key, ca=None):
+        watch = self._inputs.get(key)
+        if not watch or (ca is not None and watch["ca"] != ca):
+            return
+        self._inputs.pop(key)
+        watcher = watch["listener"]
+        watcher.changed = None
+        self._cleanup_ui(lambda: watch["field"].removeTextChangedListener(watcher))
+
+    def _watch(self, ca, key, view, fold=None):
+        # No global callback on checkSendButton. Watch only the specific draft's field.
+        if view is None or self._paused.get(key) == ca:
+            return
+        field = view.getEditField()
+        if field is None:
+            return
+        message = None if fold else self._editing(ca)
+        if not fold and message is None and key not in self._restoring:
+            return
+        old = self._inputs.get(key)
+        if (old and old["ca"] == ca and old["view"] == view and old["field"] == field
+                and old["fold"] is fold and old["message"] == message):
+            return
+        self._unwatch(key)
+        watch = dict(ca=ca, view=view, field=field, message=message, fold=fold, due=0)
+
+        def save():
+            if self._inputs.get(key) is not watch:
+                return
+            remaining = watch["due"] - time.monotonic()
+            if remaining > 0.001:
+                self._post(int(remaining * 1000) + 1, save)
+                return
+            watch["due"] = 0
+            if (self._current(ca, key) and self._enter_view(ca) == view and view.getEditField() == field
+                    and self._editing(ca) == message and (message is not None or self._fold is fold)):
+                self._on_save_draft(ca, key)
+
+        def changed(text):
+            if not self._active or self._writing or self._sheet_ca == ca:
+                return
+            try:
+                request = self._restoring.get(key)
+                if request and request["ca"] == ca:
+                    if str(text) in request["allowed"]:
+                        return
+                    self._cancel_restore(ca, key)
+                if message is None and fold is None:
+                    return
+                pending = watch["due"]
+                now = time.monotonic()
+                if not pending:
+                    watch["limit"] = now + 1.5
+                watch["due"] = min(now + 0.35, watch["limit"])
+                if not pending:
+                    self._post(350, save)
+            except Exception as exc:
+                self._log("input: " + type(exc).__name__)
+
+        try:
+            watch["listener"] = _InputWatcher(changed)
+            field.addTextChangedListener(watch["listener"])
+            self._inputs[key] = watch
+        except Exception as exc:
+            self._log("input listener: " + type(exc).__name__)
+
+    def _end_restore(self, key, req):
+        if self._restoring.get(key) is not req:
+            return
+        self._restoring.pop(key)
+        watch = self._inputs.get(key)
+        if watch and watch["message"] is None and watch["fold"] is None:
+            # Android may still be iterating over the field's listeners.
+            def detach():
+                if self._inputs.get(key) is watch and key not in self._restoring:
+                    self._unwatch(key)
+            self._post(0, detach)
+        if req["phase"] == "insert" and req["source"] == key and not req.get("restored"):
+            self._interrupted[key] = req["edit"]
+        session = self._copy_edits.get(key)
+        if session and session["token"] is req["token"] and self._editing(req["ca"]) != session["message"]:
+            self._copy_edits.pop(key)
+        req.clear()
+
+    def _cancel_restore(self, ca, key):
+        req = self._restoring.get(key)
+        if req and req["ca"] == ca:
+            self._end_restore(key, req)
+
+    def _start_edit(self, ca, key, edit, source=None, plain=False):
+        source = source or key
+        previous = self._restoring.get(key)
+        if previous:
+            if previous["ca"] == ca and previous["edit"] == edit and previous["source"] == source:
+                return
+            self._end_restore(key, previous)
+        if self._field_text(ca) not in ("", None) or self._editing(ca) is not None:
+            return
+        req = dict(ca=ca, edit=edit, source=source, plain=plain, allowed={""}, token=object(),
+                   phase="wait", until=time.monotonic() + RESTORE_WINDOW_SECONDS)
+        self._restoring[key] = req
+        self._post(int(RESTORE_WINDOW_SECONDS * 1000), lambda: self._end_restore(key, req))
+        self._restore_edit(key, req, 0)
+
+    def _valid_edit(self, key, req):
+        return (self._restoring.get(key) is req and time.monotonic() < req["until"]
+                and self._edits_on() and self._current(req["ca"], key)
+                and self._store.is_current(EDITS_KEY, req["source"], req["edit"]))
+
+    def _lookup(self, key, token, account, dialog_id, message_id):
+        life = self._life
+
+        def query():
+            if not self._active or life is not self._life:
+                return
+            try:
+                result = _Client.lookup(account, dialog_id, message_id)
+            except Exception:
+                result = None
+
+            def publish():
+                req = self._restoring.get(key)
+                if not req or req["token"] is not token or req["phase"] != "lookup":
+                    return
+                try:
+                    if not self._valid_edit(key, req):
+                        return self._end_restore(key, req)
+                    if result is not None:
+                        req["message"] = MessageObject(account, result, False, False)
+                    req["phase"] = "wait"
+                    self._restore_edit(key, req, 0)
+                except Exception:
+                    self._end_restore(key, req)
+            self._post(0, publish, life=life)
+        run_on_queue(query)
+
+    def _restore_edit(self, key, req, attempt):
+        if self._restoring.get(key) is not req or req["phase"] != "wait":
+            return
+        ca, edit = req["ca"], req["edit"]
+        mid = edit["message_id"]
+        delays = RESTORE_RETRY_DELAYS
+        scheduled = False
+        try:
+            if (time.monotonic() >= req["until"] or not self._edits_on() or self._key_of(ca) != key
+                    or self._editing(ca) is not None or not self._store.is_current(EDITS_KEY, req["source"], edit)):
+                return
+            view = self._enter_view(ca)
+            field = view.getEditField() if view is not None else None
+            if field is not None and (self._field_text(ca) != "" or self._reply_id(ca) or self._fold and self._fold.ca == ca):
+                return
+            if field is not None:
+                self._watch(ca, key, view)
+            if field is not None and field.isAttachedToWindow() and field.hasWindowFocus() and self._current(ca, key):
+                messages = _field(ca, "messagesDict")
+                message = messages[0].get(mid) if messages is not None else None
+                if message is None:
+                    message = req.get("message")
+                if message is not None and int(message.getId()) == mid:
+                    formatted = edit["text"] if req["plain"] else self._apply_entities(view, edit["text"], edit.get("entities", []))
+                    if formatted is None or (not req["plain"] and not edit.get("complete", True)):
+                        self._offer_plain(ca, key, req["source"], edit)
+                        return
+                    req["allowed"].add(_Client.original_text(message))
+                    req.update(phase="insert", view=view, field=field, formatted=formatted)
+                    if req["source"] != key:
+                        self._copy_edits[key] = dict(ca=ca, view=view, message=message, token=req["token"],
+                                                     dst=self._store.copy_key(EDITS_KEY, key, uuid.uuid4().hex), last=None)
+                    else:
+                        self._copy_edits.pop(key, None)
+                    ca.showFieldPanelForEdit(True, message)
+                    self._post(100, lambda: self._finish_edit(key, req))
+                    scheduled = True
+                    return
+                if not req.get("queried") or (attempt >= 3 and req["queried"] == 1):
+                    req.update(phase="lookup", queried=req.get("queried", 0) + 1)
+                    self._lookup(key, req["token"], self._account(ca), self._dialog_id(ca), mid)
+                    scheduled = True
+                    return
+            if attempt < len(delays):
+                self._post(delays[attempt], lambda: self._restore_edit(key, req, attempt + 1))
+                scheduled = True
+        finally:
+            if not scheduled:
+                self._end_restore(key, req)
+
+    def _offer_plain(self, ca, key, source, edit):
+        life = self._life
+
+        def confirm(*_):
+            if (life is self._life and self._current(ca, key) and self._edits_on()
+                    and self._store.is_current(EDITS_KEY, source, edit)):
+                self._start_edit(ca, key, edit, source, plain=True)
+
+        dialog = AlertDialogBuilder(ca.getParentActivity()).set_title(
+            _tr("Форматирование недоступно", "Formatting is unavailable"))
+        dialog.set_message(_tr(
+            "Открыть только текст? Исходная копия останется в меню.",
+            "Open text only? The original copy will remain in the menu.",
+        ))
+        dialog.set_positive_button(_tr("Открыть текст", "Open text"), confirm).set_negative_button(
+            _tr("Отмена", "Cancel"), None).show()
+
+    def _finish_edit(self, key, req):
+        if self._restoring.get(key) is not req or req["phase"] != "insert":
+            return
+        ca, edit, view, field = req["ca"], req["edit"], req["view"], req["field"]
+        scheduled = False
+        try:
+            if (not self._valid_edit(key, req) or self._enter_view(ca) != view or view.getEditField() != field
+                    or not field.isAttachedToWindow() or self._field_text(ca) not in req["allowed"]):
+                return
+            editing = self._editing(ca)
+            if editing is not None and int(editing.getId()) != edit["message_id"]:
+                return
+            if editing is None or not field.hasWindowFocus() or _field(view, "setTextFieldRunnable") is not None:
+                self._post(100, lambda: self._finish_edit(key, req))
+                scheduled = True
+                return
+            entities = edit.get("entities", [])
+            if not self._write_text(ca, key, "edit", edit["text"], req["formatted"]) or not self._valid_edit(key, req):
+                return
+            if req["plain"]:
+                return
+            restored = self._capture_edit(ca)
+            if not restored["complete"] or restored["text"] != edit["text"] or restored["entities"] != entities:
+                BulletinHelper.show_error(_tr(
+                    "Проверьте текст и форматирование. Исходная копия осталась в меню.",
+                    "Check the text and formatting. The original copy remains in the menu.",
+                ))
+                return
+            if req["source"] != key:
+                return
+            if (self._valid_edit(key, req) and self._enter_view(ca) == view and view.getEditField() == field
+                    and self._editing(ca) == editing and self._field_text(ca) == edit["text"]):
+                # Showing an edit is not a submit. Retain the exact revision until editing ends.
+                self._live_edits[key] = ca, view, edit
+                req["restored"] = True
+                self._interrupted.pop(key, None)
+        finally:
+            if not scheduled:
+                self._end_restore(key, req)
+
+    # The visible attachment belongs to one exact composer, never to a text prefix.
+    def _cleanup_ui(self, action):
+        try:
+            if Looper.myLooper() == Looper.getMainLooper():
+                action()
+            elif not Handler(Looper.getMainLooper()).post(_Cleanup(action)):
+                self._log("UI cleanup rejected")
+        except Exception as exc:
+            self._log("UI cleanup: " + type(exc).__name__)
+
+    @staticmethod
+    def _normal_input(view):
+        if view is None:
+            return False
+        for method in ("isEditingMessage", "hasAudioToSend", "isRecordingAudioVideo",
+                       "isRichDraftActive", "isEphemeralMessageVisible"):
+            check = getattr(view, method, None)
+            if check and check():
+                return False
+        delegate = _field(view, "delegate")
+        return not (delegate and delegate.hasForwardingMessages())
+
+    def _owns_fold(self, fold):
+        return (fold is not None and self._fold is fold and self._media_on()
+                and self._current(fold.ca, fold.key) and self._enter_view(fold.ca) == fold.view
+                and fold.view.getEditField() == fold.field and self._editing(fold.ca) is None
+                and self._normal_input(fold.view))
+
+    def _force_changed(self, view):
+        if self._fold and self._fold.view == view:
+            # A later client request (e.g. forwarding) owns the flag from now on.
+            self._fold.forced = False
+
+    def _hide_fold(self):
+        fold, self._fold = self._fold, None
+        if fold:
+            self._unwatch(fold.key, fold.ca)
+            self._cleanup_ui(fold.detach)
+
+    def _show_fold(self, ca, key, source, entry):
+        self._hide_fold()
+        fold = _Fold(ca, key, self._enter_view(ca), source, entry)
+
+        def remove(_):
+            if self._fold is fold and self._current(ca, key):
+                self._remember_fold(key, None)
+                self._hide_fold()
+
+        try:
+            fold.attach(lambda _: self._open_fold(fold), remove)
+        except Exception:
+            self._cleanup_ui(fold.detach)
+            BulletinHelper.show_error(_tr(
+                "Не удалось показать фото в поле ввода. Копия есть в меню чата.",
+                "Could not show the photos in the input field. A copy is in the chat menu.",
+            ))
+            return False
+        self._fold = fold
+        self._remember_fold(key, source, entry)
+        self._cancel_restore(ca, key)
+        self._watch(ca, key, fold.view, fold)
+        return True
+
+    def _sync_fold(self, fold):
+        ca, old = fold.ca, fold.entry
+        if (self._fold is not fold or self._key_of(ca) != fold.key or self._enter_view(ca) != fold.view
+                or fold.view.getEditField() != fold.field or self._editing(ca) is not None
+                or not self._normal_input(fold.view) or not self._store.is_current(MEDIA_KEY, fold.source, old)):
+            return False
+        caption, reply = self._field_text(ca), self._reply_id(ca)
+        if caption is None:
+            return False
+        if caption == old["caption"] and reply == old.get("reply_id", 0):
+            return True
+        items = old["items"]
+        if caption != old["caption"] and items[0].get("caption"):
+            # An empty caption makes the client skip applyCaption(). Don't revive the old one.
+            items = [dict(items[0], caption=""), *items[1:]]
+        entry = dict(old, items=items, caption=caption, reply_id=reply, rev=uuid.uuid4().hex, at=time.time())
+        if not self._store.change(MEDIA_KEY, fold.source, entry, old, queue_failure=False):
+            return False
+        fold.entry = entry
+        self._remember_fold(fold.key, fold.source, entry)
+        return True
+
+    def _remember_fold(self, key, source, entry=None):
+        # Only this exact saved revision may reappear in the composer.
+        name = "active_media." + key
+        try:
+            marker = {"source": source, "rev": entry["rev"]} if source else {}
+            if self.get_setting(name, None) != json.dumps(marker, separators=(",", ":")):
+                self._store._write(name, marker)
+        except Exception as exc:
+            self._store._error(MEDIA_KEY, exc)
+
+    def _resume_fold(self, ca, key=None, attempt=0):
+        if not self._fold_ready or self._sheet_ca == ca:
+            return False
+        key = key or self._key_of(ca)
+        if self._paused.get(key) == ca:
+            self._paused.pop(key)
+        if self._fold and self._fold.ca == ca and self._fold.key == key:
+            return True
+        raw = self.get_setting("active_media." + key, None)
+        if not raw or raw == "{}" or not self._media_on():
+            return False
+        marker = self._store._decode(raw)
+        source = marker.get("source")
+        if not isinstance(source, str) or source.partition("#")[0] != key:
+            return False
+        if self._editing(ca) is not None:
+            return False
+        view = self._enter_view(ca)
+        field = view.getEditField() if view is not None else None
+        if (field is None or not self._current(ca, key)
+                or not getattr(field, 'isAttachedToWindow', lambda: True)()):
+            if attempt < len(RESTORE_RETRY_DELAYS) and key not in self._media_wait:
+                token = self._media_wait[key] = object()
+
+                def retry():
+                    if self._media_wait.get(key) is not token:
+                        return
+                    self._media_wait.pop(key)
+                    if (self._paused.get(key) != ca and self._key_of(ca) == key
+                            and self.get_setting('active_media.' + key, None) == raw):
+                        self._resume_fold(ca, key, attempt + 1)
+                self._post(RESTORE_RETRY_DELAYS[attempt], retry)
+            return True
+        self._media_wait.pop(key, None)
+        if not self._normal_input(view):
+            return False
+        entry = self._store.for_restore(MEDIA_KEY, source)
+        if (not entry or not marker.get("rev") or entry.get("rev") != marker["rev"]
+                or entry.get("status") == "pending" or self._reply_id(ca) != entry.get("reply_id", 0)):
+            return False
+        text = self._field_text(ca)
+        if text != entry["caption"]:
+            if text != "" or not self._write_text(ca, key, "caption", entry["caption"]):
+                return False
+        return self._show_fold(ca, key, source, entry)
+
+    def _send_fold(self, param):
+        fold = self._fold
+        if not fold or param.thisObject != fold.view or not self._media_on():
+            return
+        if not self._owns_fold(fold):
+            self._hide_fold()
+            return
+        # Both Java methods return boolean. Never let the caption go out on its own.
+        param.setResult(False)
+        self._open_fold(fold, send=not len(param.args))
+
+    def _open_fold(self, fold, send=False):
+        if not self._owns_fold(fold) or self._checking or self._opening or self._sheet_ca is not None:
+            return
+        if not self._sync_fold(fold):
+            BulletinHelper.show_error(_tr(
+                "Не удалось обновить вложения. Проверьте черновик в меню чата.",
+                "Could not update the attachments. Check the draft in the chat menu.",
+            ))
+            return
+        self._reopen_media(fold.ca, fold.key, fold.source, fold.entry, fold, send)
+
+    def _reopen_media(self, ca, key, source, entry, fold=None, send=False):
+        if not self._media_on():
+            BulletinHelper.show_error(_tr(
+                "Сохранение вложений выключено или недоступно в этой сборке.",
+                "Attachment saving is disabled or unavailable in this build.",
+            ))
+            return
+        if self._opening or self._checking or self._sheet_ca is not None or not self._current(ca, key):
+            return
+        if fold is None and self._fold:
+            if self._fold.ca == ca and self._fold.source == source:
+                self._open_fold(self._fold)
+            else:
+                BulletinHelper.show_error(_tr(
+                    "Сначала уберите текущие вложения кнопкой ×.",
+                    "Remove the current attachments with × first.",
+                ))
+            return
+        initial = entry["caption"] if fold or self._field_text(ca) == entry["caption"] else ""
+        if self._field_text(ca) != initial or self._editing(ca) is not None:
+            BulletinHelper.show_error(_tr(
+                "Сначала завершите ввод текста в чате.",
+                "Finish entering text in the chat first.",
+            ))
+            return
+        if self._reply_id(ca) != entry.get("reply_id", 0):
+            BulletinHelper.show_error(_tr(
+                "Сначала выберите прежнее сообщение для ответа.",
+                "Select the original message to reply to first.",
+            ))
+            return
+        life, epoch = self._life, self._sheet_epoch
+        opening = ca, key, source, entry, fold
+        until = time.monotonic() + 3 if send else 0
+        self._checking = opening
+
+        def expire():
+            if self._opening is opening:
+                self._opening = None
+            if self._checking is opening:
+                self._checking = None
+
+        def show(ready):
+            if self._checking is not opening:
+                return
+            self._checking = None
+            if (not self._media_on() or not self._current(ca, key) or self._field_text(ca) != initial
+                    or self._editing(ca) is not None or self._reply_id(ca) != entry.get("reply_id", 0)
+                    or not self._store.is_current(MEDIA_KEY, source, entry)
+                    or (fold and (not self._owns_fold(fold) or not fold.field.hasWindowFocus()))):
+                return
+            if not ready:
+                BulletinHelper.show_error(_tr(
+                    "Часть файлов недоступна. Альбом остался в меню чата.",
+                    "Some files are unavailable. The album remains in the chat menu.",
+                ))
+                return
+            self._opening = opening
+            try:
+                self._enter_view(ca).getAttachButton().performClick()
+                # ChatActivity opens and populates the dialog synchronously. Only this
+                # original click can submit it. No delayed task or retry ever sends.
+                if (send and self._sheet_fold is fold and self._sheet_entry == entry
+                        and self._sheet_apply and time.monotonic() < until):
+                    self._sheet_apply()
+                    if (self._sheet_injected and self._sheet_fold is fold and self._owns_fold(fold)
+                            and time.monotonic() < until and not self._sheet_dirty
+                            and self._sheet_alert.isShowing() and not self._sheet_alert.isDismissed()):
+                        button = _field(self._sheet_alert, "writeButton")
+                        if button is not None and button.isEnabled():
+                            button.performClick()
+            finally:
+                if self._opening is opening:
+                    expire()
+                    BulletinHelper.show_error(_tr(
+                        "Не удалось открыть вложения. Попробуйте ещё раз.",
+                        "Could not open the attachments. Try again.",
+                    ))
+
+        def check():
+            try:
+                ready = self._files_ready(entry["items"])
+            except Exception:
+                ready = False
+            self._post(0, lambda: show(ready), epoch, life)
+        self._post(MEDIA_CHECK_TIMEOUT_MS, expire, epoch)
+        run_on_queue(check)
+
+    def _sheet_visible(self):
+        alert = self._sheet_alert
+        return alert is not None and alert.isShowing() and not alert.isDismissed()
+
+    def _checkpoint_sheet(self, ca, key):
+        alert = self._sheet_alert
+        if (self._closing or self._key_of(ca) != key or not self._sheet_visible() or self._editing(ca) is not None
+                or _flag(alert, "buttonPressed") or not self._can_fold(ca, alert)):
+            return
+        if self._sheet_dirty and self._order() == ():
+            if self._sheet_saved or self._sheet_injected:
+                self._remember_fold(key, None)
+            return
+        snapshot = self._snapshot_sheet(ca, alert, quiet=True)
+        if snapshot is None or not self._allowed_selection(alert, snapshot[0]["items"]):
+            return
+        stage = self._stage_fold(key, snapshot[0])
+        if stage:
+            source, entry, _ = stage
+            self._sheet_saved = source, entry
+            self._remember_fold(key, source, entry)
+
+    def _sheet_reset(self):
+        closing = getattr(self, "_closing", None)
+        if closing and closing.get("stage"):
+            self._rollback_fold(self._sheet_alert, closing["stage"])
+        pair = getattr(self, "_watcher", None)
+        self._watcher = None
+        self._sheet_epoch = object()
+        self._sheet_ca = self._sheet_key = self._sheet_alert = None
+        self._sheet_entry = self._sheet_source = self._sheet_primary = None
+        self._sheet_saved = None
+        self._sheet_due = 0
+        self._sheet_fold = self._sheet_apply = self._sheet_input = self._sheet_field = None
+        self._sheet_dirty = self._sheet_injected = False
+        self._closing = None
+        if pair:
+            if hasattr(pair[1], 'notify'):
+                pair[1].notify = None
+            self._cleanup_ui(lambda: pair[0].removeTextChangedListener(pair[1]))
+
+    def _on_attach_init(self, alert):
+        self._sheet_reset()
+        opening, self._opening, self._checking = self._opening, None, None
+        if not self._media_on():
+            return
+        ca = _field(alert, "baseFragment")
+        if not _Client.is_instance(self._chat_cls, ca) or self._editing(ca) is not None:
+            return
+        key = self._key_of(ca)
+        if not self._current(ca, key) or self._attach_alert(ca) != alert:
+            return
+        view = self._enter_view(ca)
+        if view is None or not self._gallery(alert):
+            return
+        self._sheet_ca, self._sheet_key, self._sheet_alert = ca, key, alert
+        self._sheet_field, self._sheet_input = view.getEditField(), self._field_text(ca)
+        self._sheet_primary = self._entry_for(key)
+        try:
+            field = alert.getCommentView().getEditText()
+            watcher = _CaptionWatcher(self._sheet_input, self._queue_sheet_save)
+            field.addTextChangedListener(watcher)
+            self._watcher = field, watcher
+        except Exception as exc:
+            self._log('gallery listener: ' + type(exc).__name__)
+        if not opening and self._owns_fold(self._fold) and self._sync_fold(self._fold):
+            # The normal paperclip also opens the folded selection.
+            opening = ca, key, self._fold.source, self._fold.entry, self._fold
+        if not opening or opening[:2] != (ca, key):
+            return
+        source, entry, fold = opening[2:]
+        if (self._sheet_input not in ((entry["caption"],) if fold else ("", entry["caption"])) or self._reply_id(ca) != entry.get("reply_id", 0)
+                or not self._store.is_current(MEDIA_KEY, source, entry) or (fold and not self._owns_fold(fold))):
+            return
+        self._sheet_source, self._sheet_entry, self._sheet_fold = source, entry, fold
+        try:
+            if not self._allowed_selection(alert, entry["items"]):
+                BulletinHelper.show_error(_tr(
+                    "В этот чат нельзя добавить все выбранные вложения.",
+                    "These attachments cannot all be added to this chat.",
+                ))
+                return
+            if alert.isCaptionAbove() != entry.get("above", False):
+                alert.setCaptionAbove(entry.get("above", False), False)
+            if not self._watcher:
+                raise RuntimeError('caption watcher')
+            entries = [_Client.photo(item) for item in entry["items"]]
+        except Exception:
+            BulletinHelper.show_error(_tr(
+                "Восстановление недоступно. Альбом остался в меню чата.",
+                "Restoration is unavailable. The album remains in the chat menu.",
+            ))
+            return
+        self._sheet_tick(entries, 0)
+
+    @staticmethod
+    def _gallery(alert):
+        layout = alert.getCurrentAttachLayout()
+        return (layout is not None and (layout == alert.getPhotoLayout() or layout == alert.getPhotoPreviewLayout())
+                and alert.getEditingMessageObject() is None and not _flag(alert, "isPhotoPicker")
+                and not _flag(alert, "isStickerMode") and not _flag(alert, "storyMediaPicker"))
+
+    def _allowed_selection(self, alert, items):
+        limit = _field(alert, "maxSelectedPhotos")
+        return (self._gallery(alert) and limit is not None and (_number(limit) < 0 or len(items) <= _number(limit))
+                and (all(i.get("isVideo") for i in items) or _flag(alert, "photosEnabled") is True)
+                and (not any(i.get("isVideo") for i in items) or _flag(alert, "videosEnabled") is True))
+
+    def _sheet_tick(self, entries, attempt):
+        ca, key, alert, epoch = self._sheet_ca, self._sheet_key, self._sheet_alert, self._sheet_epoch
+        source, entry = self._sheet_source, self._sheet_entry
+        field, watcher = self._watcher
+        fold = getattr(self, "_sheet_fold", None)
+
+        def valid():
+            return (epoch is self._sheet_epoch and self._sheet_alert == alert and not self._sheet_dirty
+                    and self._media_on() and self._current(ca, key) and self._attach_alert(ca) == alert
+                    and self._store.is_current(MEDIA_KEY, source, entry) and self._editing(ca) is None
+                    and self._field_text(ca) == (self._sheet_input or "")
+                    and (not fold or self._owns_fold(fold)) and self._reply_id(ca) == entry.get("reply_id", 0)
+                    and alert.getCommentView().getEditText() == field)
+
+        def apply():
+            if not valid() or watcher.changed or self._sheet_injected:
+                return
+            if not alert.isShowing() or self._photo_layout(ca) is None:
+                if attempt < 3:
+                    self._sheet_tick(entries, attempt + 1)
+                return
+            expected = tuple(i["imageId"] for i in entry["items"])
+            order = self._order()
+            if order == ():
+                if (not self._allowed_selection(alert, entry["items"]) or not self._inject_selection(ca, entries)
+                        or not valid()):
+                    return
+                alert.updateCountButton(0)
+                order = self._order()
+            if order != expected or not self._matches_items(order, entry):
+                return
+            caption = self._dismiss_caption(alert)
+            if caption != entry["caption"]:
+                if caption != "" or watcher.changed:
+                    return
+                watcher.writing = True
+                try:
+                    alert.getCommentView().setText(entry["caption"])
+                finally:
+                    watcher.writing = False
+            if (valid() and not watcher.changed and alert.isShowing() and self._dismiss_caption(alert) == entry["caption"]
+                    and self._matches_items(expected, entry)):
+                self._sheet_injected = True
+            else:
+                BulletinHelper.show_error(_tr(
+                    "Проверьте подпись и фотографии. Исходная копия сохранена.",
+                    "Check the caption and photos. The original copy was saved.",
+                ))
+        self._sheet_apply = apply
+        self._post(100 if fold else 250, apply, epoch)
+
+    def _matches_items(self, order, entry):
+        items = self._capture_media(order)
+        if not items or self._paths(items) != self._paths(entry["items"]):
+            return False
+        def signatures(values):
+            return [(i["imageId"], i.get("caption", ""), i.get("hasSpoiler", False), i.get("isVideo", False))
+                    for i in values]
+        return signatures(items) == signatures(entry["items"])
+
+    def _on_user_select(self, layout):
+        if self._sheet_ca is not None and self._photo_layout(self._sheet_ca) == layout:
+            self._sheet_dirty = True
+            self._queue_sheet_save()
+
+    def _queue_sheet_save(self):
+        if self._closing or not (self._sheet_dirty or self._sheet_injected):
+            return
+        now = time.monotonic()
+        if self._sheet_due:
+            self._sheet_due = min(now + 0.3, self._sheet_limit)
+            return
+        self._sheet_due, self._sheet_limit = now + 0.3, now + 1.5
+        epoch, ca, key = self._sheet_epoch, self._sheet_ca, self._sheet_key
+
+        def save():
+            remaining = self._sheet_due - time.monotonic()
+            if remaining > 0.001:
+                self._post(int(remaining * 1000) + 1, save, epoch)
+                return
+            self._sheet_due = 0
+            if self._paused.get(key) != ca and self._current(ca, key) and self._media_on():
+                self._checkpoint_sheet(ca, key)
+        self._post(300, save, epoch)
+
+    def _can_fold(self, ca, alert):
+        view = self._enter_view(ca)
+        return (self._fold_ready and self._attach_alert(ca) == alert and self._gallery(alert)
+                and self._normal_input(view) and view.getEditField() == self._sheet_field
+                and self._sheet_input is not None and self._field_text(ca) == self._sheet_input
+                and not _flag(alert, "confirmationAlertShown")
+                and not _flag(alert.getPhotoLayout(), "cameraOpened")
+                and not _flag(alert.getPhotoLayout(), "cameraAnimationInProgress"))
+
+    def _stage_fold(self, key, entry):
+        # The client decides whether to prompt inside dismiss(). The album has to
+        # survive a verified round trip first. A rejected close undoes only this write.
+        source, previous = key, self._sheet_primary
+        if self._sheet_saved:
+            source, previous = self._sheet_saved
+        elif self._sheet_injected and self._sheet_fold:
+            source, previous = self._sheet_source, self._sheet_entry
+        elif self._sheet_source is not None or previous is not None or not self._store.is_current(MEDIA_KEY, key, None):
+            source = self._store.copy_key(MEDIA_KEY, key, entry["rev"])
+            previous = None
+        if not self._store.is_current(MEDIA_KEY, source, previous):
+            return None
+        if self._same_album(previous, entry):
+            return source, previous, previous
+        if self._store.change(MEDIA_KEY, source, entry, previous, queue_failure=False):
+            return source, entry, previous
+        return None
+
+    def _rollback_fold(self, alert, stage):
+        source, entry, previous = stage
+        try:
+            set_private_field(alert, "allowPassConfirmationAlert", False)
+        finally:
+            if previous != entry and self._store.is_current(MEDIA_KEY, source, entry):
+                self._store.change(MEDIA_KEY, source, previous, entry, queue_failure=False)
+
+    def _before_close(self, param):
+        # dismiss(boolean) only forwards to dismiss(). The argument skips a dialog,
+        # it is not an acknowledgement. setButtonPressed(true) follows validation.
+        alert = param.thisObject
+        if len(param.args) or self._sheet_alert != alert or alert.isDismissed():
+            return
+        epoch = self._sheet_epoch
+        closing = self._closing = dict(epoch=epoch)
+        ca, key = self._sheet_ca, self._sheet_key
+        if not self._media_on() or not self._current(ca, key) or self._editing(ca) is not None:
+            return
+        sending = _flag(alert, "buttonPressed")
+        bypass = _flag(alert, "allowPassConfirmationAlert")
+        closing["submitted"] = sending or bypass
+        if bypass and not sending:
+            return
+        snapshot = self._snapshot_sheet(ca, alert)
+        if epoch is not self._sheet_epoch:
+            return
+        if sending:
+            closing["send"] = snapshot
+            return
+        if (sending is not False or bypass is not False or not self._can_fold(ca, alert)):
+            return
+        if snapshot is None:
+            if (self._sheet_injected or self._sheet_saved) and self._sheet_dirty and self._order() == ():
+                closing["cleared"] = self._dismiss_caption(alert)
+            return
+        entry, _ = snapshot
+        if (not self._allowed_selection(alert, entry["items"])
+                or int(alert.getCurrentAttachLayout().getSelectedItemsCount()) != len(entry["items"])):
+            return
+        stage = self._stage_fold(key, entry)
+        if not stage:
+            return
+        closing["stage"] = stage
+        # The flag belongs to this single zero-argument dismissal, including when
+        # the client closes only its camera or declines to dismiss the sheet.
+        try:
+            if (epoch is self._sheet_epoch and self._current(ca, key) and self._media_on()
+                    and set_private_field(alert, "allowPassConfirmationAlert", True)
+                    and _flag(alert, "allowPassConfirmationAlert") is True):
+                return
+        except Exception:
+            pass
+        closing.pop("stage", None)
+        self._rollback_fold(alert, stage)
+
+    def _snapshot_sheet(self, ca, alert, quiet=False):
+        order, caption = self._order(), self._dismiss_caption(alert)
+        if not order or caption is None:
+            return None
+        if not (self._sheet_dirty or self._sheet_injected or (self._watcher and self._watcher[1].changed)):
+            return None
+        items = self._capture_media(order)
+        if not items:
+            if quiet:
+                return None
+            BulletinHelper.show_error(_tr(
+                "Не удалось получить все вложения. Предыдущая копия сохранена.",
+                "Could not read all attachments. The previous copy was saved.",
+            ))
+            return None
+        sending = _flag(alert, "buttonPressed") is True
+        if not sending and not caption and items[0].get("caption") and not any(i.get("caption") for i in items[1:]):
+            items[0]["caption"] = ""
+        entry = dict(items=items, caption=caption, at=time.time(), rev=uuid.uuid4().hex,
+                     above=bool(alert.isCaptionAbove()), reply_id=self._reply_id(ca))
+        return entry, sending
+
+    def _put_caption(self, ca, key, alert, caption):
+        view = self._enter_view(ca)
+        if (not self._current(ca, key) or not self._normal_input(view) or self._editing(ca) is not None
+                or view.getEditField() != self._sheet_field or self._field_text(ca) != self._sheet_input):
+            return False
+        if self._sheet_input == caption:
+            return True
+        formatted = alert.getCommentView().getText()
+        if str(formatted or "") != caption:
+            formatted = None
+        return self._write_text(ca, key, "caption", caption, formatted)
+
+    def _after_close(self, param):
+        alert = param.thisObject
+        if len(param.args) or self._sheet_alert != alert or not self._closing:
+            return
+        closing, self._closing = self._closing, None
+        epoch, stage = closing["epoch"], closing.get("stage")
+        # BottomSheet marks an accepted dismissal synchronously, before animating.
+        if epoch is not self._sheet_epoch or not alert.isDismissed():
+            if stage:
+                self._rollback_fold(alert, stage)
+            return
+        try:
+            ca, key = self._sheet_ca, self._sheet_key
+            if stage:
+                set_private_field(alert, "allowPassConfirmationAlert", False)
+            if not self._media_on():
+                return
+            if closing.get("submitted"):
+                if self._sheet_saved or self._sheet_fold:
+                    self._remember_fold(key, None)
+                if self._fold and self._fold.ca == ca and self._fold.key == key:
+                    self._hide_fold()
+                if closing.get("send"):
+                    self._save_sheet(key, *closing["send"])
+            elif stage:
+                source, entry, _ = stage
+                if (self._store.is_current(MEDIA_KEY, source, entry)
+                        and self._put_caption(ca, key, alert, entry["caption"])):
+                    self._show_fold(ca, key, source, entry)
+                else:
+                    self._hide_fold()
+                    BulletinHelper.show_info(_tr(
+                        "Поле ввода изменилось. Фото сохранены в меню чата.",
+                        "The input field changed. The photos were saved in the chat menu.",
+                    ))
+            elif closing.get("cleared") is not None:
+                self._remember_fold(key, None)
+                if self._fold and self._sheet_fold is self._fold:
+                    self._hide_fold()
+                self._put_caption(ca, key, alert, closing["cleared"])
+        finally:
+            if epoch is self._sheet_epoch:
+                self._sheet_reset()
+
+    @staticmethod
+    def _same_album(a, b):
+        return bool(a and b and a.get("reply_id", 0) == b.get("reply_id", 0)
+                    and a.get("above", False) == b.get("above", False)
+                    and a["caption"] == b["caption"] and a["items"] == b["items"])
+
+    def _save_sheet(self, key, entry, sending):
+        old, source, original = self._entry_for(key), self._sheet_source, self._sheet_entry
+        if self._sheet_saved:
+            source, original = self._sheet_saved
+        verified = (source == key and (self._sheet_injected or self._sheet_saved is not None) and old == original
+                    and original is not None and original.get("reply_id", 0) == entry["reply_id"])
+        separate = (source is not None and not verified) or (old is not None and not verified)
+        if not sending and self._same_album(original or old, entry):
+            # Reverting an edit supersedes any failed write for this revision.
+            if verified:
+                self._store.change(MEDIA_KEY, key, old, old)
+            return
+        if (sending or separate or old != self._sheet_primary
+                or (source is None and not self._store.is_current(MEDIA_KEY, key, old))):
+            operation = uuid.uuid4().hex
+            value = dict(entry, operation=operation, status="pending" if sending else "recovered")
+            dst = self._store.copy_key(MEDIA_KEY, key, operation)
+            saved = self._store.change(MEDIA_KEY, dst, value, None)
+            if saved and sending and verified:
+                self._store.change(MEDIA_KEY, key, None, old)
+        else:
+            saved = self._store.change(MEDIA_KEY, key, entry, old)
+        if saved:
+            BulletinHelper.show_info(_tr(
+                "Копия доступна в меню чата. Проверьте отправку." if sending else
+                "Черновик сохранён в меню чата.",
+                "A copy is available in the chat menu. Check whether it was sent." if sending else
+                "The draft was saved in the chat menu.",
+            ))
+        else:
+            BulletinHelper.show_error(_tr(
+                "Не удалось сохранить новую копию альбома.",
+                "Could not save a new copy of the album.",
+            ))
+
+    def _draft_menu(self, *args):
+        ca = get_last_fragment()
+        if not self._active or not _Client.is_instance(self._chat_cls, ca):
+            return
+        key, life = self._key_of(ca), self._life
+        self._retry_writes(key)
+        history = ((section, source, entry) for section in (EDITS_KEY, MEDIA_KEY)
+                   for source, entry in self._store.history(section, key))
+        self._draft_page(ca, key, life, history, 1)
+
+    def _draft_page(self, ca, key, life, history, number):
+        page = list(islice(history, PAGE_SIZE + 1))
+        more = len(page) > PAGE_SIZE
+        rows = []
+        invalid = 0
+        for section, source, entry in page[:PAGE_SIZE]:
+            if entry is None:
+                invalid += 1
+                continue
+            if section == EDITS_KEY:
+                label = _tr("Правка сообщения", "Message edit") if source == key else _tr(
+                    "Копия правки", "Edit copy")
+                if not entry.get("complete", True):
+                    label += _tr(" · неполное форматирование", " · incomplete formatting")
+            else:
+                label = _tr("Черновик", "Draft") if source == key else _tr(
+                    "Отдельная копия", "Separate copy")
+                if entry.get("status") == "pending":
+                    label = _tr("Проверьте отправку", "Check whether it was sent")
+                label += " · " + _media_label(entry["items"])
+            rows.append((label + " · " + _display_time(entry.get("at")), section, source, entry))
+        if invalid:
+            BulletinHelper.show_error(_tr(
+                f"Не удалось прочитать часть записей ({invalid}). Данные сохранены.",
+                f"Could not read some entries ({invalid}). The data was saved.",
+            ))
+        if not rows and not more:
+            if self._store.errors:
+                BulletinHelper.show_error(_tr(
+                    "Не удалось прочитать или сохранить все черновики. Повторите открытие.",
+                    "Could not read or save all drafts. Open the menu again.",
+                ))
+            elif not invalid:
+                BulletinHelper.show_info(_tr(
+                    "В этом чате нет локальных черновиков",
+                    "There are no local drafts in this chat",
+                ))
+            return
+
+        def choose(_, index):
+            if life is not self._life or not self._current(ca, key):
+                return
+            if more and index == len(rows):
+                self._draft_page(ca, key, life, chain(page[PAGE_SIZE:], history), number + 1)
+                return
+            if not 0 <= index < len(rows):
+                return
+            label, section, source, entry = rows[index]
+
+            def act(remove):
+                if (life is not self._life or not self._current(ca, key)
+                        or self._store.get(section, source) != entry):
+                    return
+                if not self._store.is_current(section, source, entry):
+                    BulletinHelper.show_error(_tr(
+                        "Есть несохранённые изменения. Повторите открытие позднее.",
+                        "There are unsaved changes. Open the menu again later.",
+                    ))
+                elif remove:
+                    if not self._store.acknowledge_restore(section, source, entry):
+                        BulletinHelper.show_error(_tr(
+                            "Удалить копию не удалось.",
+                            "Could not delete the copy.",
+                        ))
+                    elif section == MEDIA_KEY:
+                        if self._fold and self._fold.source == source:
+                            self._hide_fold()
+                        marker = self._store._decode(self.get_setting("active_media." + key, None))
+                        if marker.get("source") == source:
+                            self._remember_fold(key, None)
+                elif section == MEDIA_KEY:
+                    self._reopen_media(ca, key, source, entry)
+                elif self._edits_on():
+                    self._start_edit(ca, key, entry, source)
+                else:
+                    BulletinHelper.show_error(_tr(
+                        "Восстановление правок отключено или недоступно.",
+                        "Edit restoration is disabled or unavailable.",
+                    ))
+            dialog = AlertDialogBuilder(ca.getParentActivity()).set_title(label)
+            message = _tr("Открыть или удалить локальный черновик?", "Open or delete this local draft?")
+            if section == MEDIA_KEY and source != key:
+                message = _tr(
+                    "Изменения сохранятся отдельной копией. Перед удалением проверьте отправку.",
+                    "Changes will be saved as a separate copy. Check whether it was sent before deleting it.",
+                )
+            elif source != key:
+                message = _tr(
+                    "Изменения сохранятся отдельной копией. Исходная правка останется в меню.",
+                    "Changes will be saved as a separate copy. The original edit will remain in the menu.",
+                )
+            dialog.set_message(_preview(entry) + "\n\n" + message)
+            dialog.set_positive_button(_tr("Открыть", "Open"), lambda *_: act(False))
+            dialog.set_neutral_button(_tr("Удалить копию", "Delete copy"), lambda *_: act(True))
+            dialog.set_negative_button(_tr("Отмена", "Cancel"), None).show()
+        title = (_tr(f"Черновики чата · стр. {number}", f"Chat drafts · page {number}")
+                 if more or number > 1 else
+                 _tr(f"Черновики чата ({len(rows)})", f"Chat drafts ({len(rows)})"))
+        labels = [row[0] for row in rows]
+        if more:
+            labels.append(_tr("Следующая страница →", "Next page →"))
+        context = ca.getParentActivity()
+        dialog = AlertDialogBuilder(context).set_title(title)
+        try:
+            dialog.set_view(_DraftUI(context).history(dialog, rows, more, choose))
+        except Exception as exc:
+            self._log("draft list: " + type(exc).__name__)
+            dialog.set_items(labels, choose)
+        dialog.set_negative_button(_tr("Закрыть", "Close"), None).show()
+
+    def _paths(self, items):
+        return tuple((i.get("path"), i.get("imagePath") or "") for i in items)
+
+    def _files_ready(self, items):
+        return bool(items) and all(path and os.path.isfile(path) and (not image or os.path.isfile(image))
+                                   for path, image in self._paths(items))
+
+    def _order(self):
+        try:
+            order = self._selected_order()
+            if order is not None:
+                return tuple(_number(order.get(i)) for i in range(int(order.size())))
+        except Exception:
+            pass
+        return None
+
+    def _capture_media(self, order):
+        try:
+            photos = self._selected_photos()
+            if not order or photos is None or int(photos.size()) != len(order):
+                return None
+            index = {int(item.imageId): item for item in photos.values().toArray()}
+            if len(index) != len(order) or set(index) != set(order):
+                return None
+            items = []
+            for image_id in order:
+                entry = index[image_id]
+                # Camera files are removed by clearSelectedPhotos on the next init.
+                # A reconstructed PhotoEntry must represent the entire selection.
+                if (image_id < 0 or entry.canDeleteAfter or entry.ttl or entry.starsAmount or entry.isMuted
+                        or entry.isFiltered or entry.isCropped or entry.isPainted or entry.editedInfo is not None
+                        or entry.coverPath or entry.coverPhoto is not None or entry.emojiMarkup is not None):
+                    return None
+                items.append({
+                    "imageId": image_id,
+                    "path": str(entry.path or ""),
+                    "imagePath": str(entry.imagePath or ""),
+                    "thumbPath": str(entry.thumbPath or ""),
+                    "isVideo": bool(entry.isVideo),
+                    "width": int(entry.width),
+                    "height": int(entry.height),
+                    "size": int(entry.size),
+                    "duration": int(entry.duration),
+                    "orientation": int(entry.orientation),
+                    "invert": int(entry.invert),
+                    "highQuality": _boolean(getattr(entry, "highQuality", None)),
+                    "discardLivePhoto": _boolean(getattr(entry, "discardLivePhoto", None)),
+                    "hasSpoiler": bool(entry.hasSpoiler),
+                    "caption": str(entry.caption or ""),
+                })
+            if order == self._order() and all(item["path"] for item in items):
+                return items
+        except Exception as exc:
+            self._log("album: " + type(exc).__name__)
+        return None
+
+    def _inject_selection(self, ca, entries):
+        if HashMap is None or ArrayList is None or JInteger is None:
+            return False
+        layout = self._photo_layout(ca)
+        if layout is None:
+            return False
+        try:
+            photo_map = HashMap()
+            photo_order = ArrayList()
+            for entry in entries:
+                key = JInteger(int(entry.imageId))
+                photo_map.put(key, entry)
+                photo_order.add(key)
+            layout.updateSelected(photo_map, photo_order, True)
+            return True
+        except Exception:
+            self._log("updateSelected failed: ")
+            return False
+
+    # ----------------------------------------------------------------- entities
+
+    def _entity_map(self):
+        if self._entities:
+            return self._entities
+        from org.telegram.tgnet import TLRPC
+        for suffix in ("Bold", "Italic", "Code", "Strike", "Underline", "Spoiler",
+                       "Blockquote", "TextUrl", "MentionName", "CustomEmoji"):
+            kind = "TL_messageEntity" + suffix
+            self._entities[kind] = getattr(TLRPC, kind, None)
+        return self._entities
+
+    def _entity_kind(self, entity):
+        try:
+            name = LAYER_SUFFIX_RE.sub("", str(entity.getClass().getSimpleName()))
+        except Exception:
+            return None
+        entities = self._entity_map()
+        if name == "TL_inputMessageEntityMentionName":
+            return "TL_messageEntityMentionName"
+        return name if name in entities else None
+
+    def _serialize_entity(self, entity):
+        kind = self._entity_kind(entity)
+        if kind is None:
+            return None
+        try:
+            offset = int(entity.offset)
+            length = int(entity.length)
+        except Exception:
+            return None
+        if length <= 0:
+            return None
+        item = {"t": kind, "o": offset, "l": length}
+        try:
+            if kind == "TL_messageEntityTextUrl":
+                item["u"] = str(entity.url or "")
+                if not item["u"]:
+                    return None
+            elif kind == "TL_messageEntityBlockquote":
+                item["c"] = 1 if entity.collapsed else 0
+            elif kind == "TL_messageEntityMentionName":
+                item["uid"] = int(entity.user_id)
+                if not item["uid"]:
+                    return None
+            elif kind == "TL_messageEntityCustomEmoji":
+                item["doc"] = int(entity.document_id)
+                item["loc"] = 1 if entity.local else 0
+                if not item["doc"]:
+                    return None
+        except Exception:
+            return None
+        return item
+
+    def _capture_edit(self, ca):
+        data = {"text": self._field_text(ca), "entities": [], "complete": False}
+        enter_view = self._enter_view(ca)
+        if enter_view is None:
+            return data
+        try:
+            text = enter_view.getFieldText()
+        except Exception:
+            return data
+        if text is None and data["text"] == "":
+            data["complete"] = True
+            return data
+        if text is None or JArray is None:
+            return data
+        try:
+            arr = JArray.newInstance(_Client.resolve("java.lang.CharSequence"), 1)
+            JArray.set(arr, 0, text)
+        except Exception:
+            return data
+        mdc = self._media_controller(ca)
+        if mdc is None:
+            return data
+        try:
+            entities = _Client.entities(mdc, arr)
+        except Exception:
+            self._log("getEntities failed: ")
+            return data
+        try:
+            value = JArray.get(arr, 0)
+            if value is None:
+                return data
+            data["text"] = str(value)
+        except Exception:
+            return data
+        # MediaDataController.getEntities explicitly uses null for plain text.
+        try:
+            count = 0 if entities is None else int(entities.size())
+            for i in range(count):
+                item = self._serialize_entity(entities.get(i))
+                if item is None:
+                    data["entities"] = []
+                    return data
+                data["entities"].append(item)
+            data["complete"] = _valid_spans(data["text"], data["entities"])
+            if not data["complete"]:
+                data["entities"] = []
+        except Exception:
+            data["entities"] = []
+        return data
+
+    def _deserialize_entities(self, data):
+        if ArrayList is None or not data:
+            return None
+        entities = self._entity_map()
+        out = ArrayList()
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("t")
+            cls = entities.get(kind)
+            if cls is None:
+                continue
+            try:
+                entity = cls()
+                entity.offset = int(item.get("o", 0) or 0)
+                entity.length = int(item.get("l", 0) or 0)
+                if entity.length <= 0:
+                    continue
+                if kind == "TL_messageEntityTextUrl":
+                    entity.url = str(item.get("u", "") or "")
+                elif kind == "TL_messageEntityBlockquote":
+                    entity.collapsed = bool(item.get("c"))
+                elif kind == "TL_messageEntityMentionName":
+                    entity.user_id = int(item.get("uid", 0) or 0)
+                elif kind == "TL_messageEntityCustomEmoji":
+                    entity.document_id = int(item.get("doc", 0) or 0)
+                    if "loc" in item:
+                        entity.local = bool(item.get("loc"))
+                out.add(entity)
+            except Exception:
+                self._log("entity restore failed: ")
+        return out if out.size() else None
+
+    def _apply_entities(self, enter_view, text, data):
+        if not data:
+            return text
+        try:
+            entities = self._deserialize_entities(data)
+            if entities is None or int(entities.size()) != len(data):
+                return None
+            if any(self._serialize_entity(entities.get(i)) != item for i, item in enumerate(data)):
+                return None
+            metrics = enter_view.getEditField().getPaint().getFontMetricsInt()
+            return _Client.format(entities, text, metrics)
+        except Exception:
+            self._log("applyMessageEntities failed")
+            return None
+
+    # ---------------------------------------------------------------- accessors
+
+    def _selected_photos(self):
+        if self._sheet_alert is not None:
+            return self._sheet_alert.getPhotoLayout().getSelectedPhotos()
+        if self._photo_cls is None:
+            return None
+        try:
+            return get_static_private_field(self._photo_cls, "selectedPhotos")
+        except Exception:
+            return None
+
+    def _selected_order(self):
+        if self._sheet_alert is not None:
+            return self._sheet_alert.getPhotoLayout().getSelectedPhotosOrder()
+        if self._photo_cls is None:
+            return None
+        try:
+            return get_static_private_field(self._photo_cls, "selectedPhotosOrder")
+        except Exception:
+            return None
+
+    def _photo_layout(self, ca):
+        alert = self._attach_alert(ca)
+        if alert is None:
+            return None
+        try:
+            return alert.getPhotoLayout()
+        except Exception:
+            return None
+
+    def _attach_alert(self, ca):
+        return _field(ca, "chatAttachAlert")
+
+    def _dismiss_caption(self, alert):
+        try:
+            value = alert.getCommentView().getText()
+            return "" if value is None else str(value)
+        except Exception:
+            return None
+
+    def _editing(self, ca):
+        try:
+            return ca.editingMessageObject
+        except AttributeError:
+            return _field(ca, "editingMessageObject")
+
+    def _enter_view(self, ca):
+        try:
+            return ca.getChatActivityEnterView()
+        except Exception:
+            return None
+
+    def _field_text(self, ca):
+        try:
+            field = self._enter_view(ca).getEditField()
+            text = field.getText()
+            return "" if text is None else str(text)
+        except Exception:
+            return None
+
+    def _reply_id(self, ca):
+        reply = self._enter_view(ca).getReplyingMessageObject()
+        return int(reply.getId()) if reply is not None else 0
+
+    def _account(self, ca):
+        return int(ca.getCurrentAccount())
+
+    def _dialog_id(self, ca):
+        return int(ca.getDialogId())
+
+    def _thread_id(self, ca):
+        return int(ca.getThreadId())
+
+    def _key_of(self, ca):
+        return "%s:%s:%s" % (self._account(ca), self._dialog_id(ca), self._thread_id(ca))
+
+    def _media_controller(self, ca):
+        try:
+            return ca.getMediaDataController()
+        except Exception:
+            try:
+                return MediaDataController.getInstance(self._account(ca))
+            except Exception:
+                return None
+
+    def _entry_for(self, key):
+        return self._store.get(MEDIA_KEY, key)
