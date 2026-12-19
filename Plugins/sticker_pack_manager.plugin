@@ -6,9 +6,11 @@ import math
 import os
 import random
 import re
+import struct
 import sys
 import threading
 import time
+import zlib
 import types
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -91,7 +93,7 @@ __id__ = "sticker_pack_manager"
 __name__ = "Sticker Pack Manager"
 __description__ = """Многофункциональный менеджер стикер- и эмодзи-паков: создание из фото, видео, GIF и чужих стикеров, глобальный поиск и просмотр паков, клонирование, ручная и автосортировка, автоподбор эмодзи, смена иконки, перенос и массовое удаление."""
 __author__ = "@palas_si"
-__version__ = "3.3"
+__version__ = "3.8"
 __icon__ = "PereezdovyeStickery/105"
 __app_version__ = ">=13.1.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -105,6 +107,9 @@ MAX_STICKER_BYTES = 512 * 1024
 MAX_VIDEO_STICKER_BYTES = 256 * 1024
 MAX_VIDEO_EMOJI_BYTES = 64 * 1024
 MAX_VIDEO_STICKER_DURATION_MS = 2950
+MAX_SPOOF_VIDEO_DURATION_MS = 12000
+MAX_SPOOF_EMOJI_DURATION_MS = 8000
+SPOOF_REPORTED_DURATION_SEC = 2.9
 VIDEO_STICKER_FPS = 24
 VP9_MIME = "video/x-vnd.on2.vp9"
 _PIL_AVAILABLE: Optional[bool] = None
@@ -122,31 +127,140 @@ PACKS_MEMORY_CACHE_TTL = 180.0
 FULL_SET_CACHE_TTL = 180.0
 ML_INPUT_MAX_DIM = 320
 URI_READ_MAX_BYTES = 32 * 1024 * 1024
-BATCH_PREPARE_WORKERS = 2
+BATCH_PREPARE_WORKERS = 3
 
 
 def _calc_video_target_size(
-    raw_w: int, raw_h: int, is_emoji_pack: bool = False
+    raw_w: int, raw_h: int, is_emoji_pack: bool = False, crop_mode: int = 0
 ) -> Tuple[int, int]:
     raw_w, raw_h = int(raw_w), int(raw_h)
     if raw_w <= 0 or raw_h <= 0:
         raise ValueError(_l("Некорректные размеры видео", 'Invalid video dimensions'))
     if is_emoji_pack:
         return EMOJI_DIMENSION, EMOJI_DIMENSION
+    if crop_mode in (1, 2):
+        return MAX_STICKER_DIMENSION, MAX_STICKER_DIMENSION
     if raw_w >= raw_h:
-        return MAX_STICKER_DIMENSION, max(
-            2, (int(round(raw_h * (MAX_STICKER_DIMENSION / float(raw_w)))) // 2) * 2
+        h = max(
+            16,
+            min(
+                MAX_STICKER_DIMENSION,
+                int(round((raw_h * (MAX_STICKER_DIMENSION / float(raw_w))) / 16.0)) * 16,
+            ),
         )
-    return (
-        max(2, (int(round(raw_w * (MAX_STICKER_DIMENSION / float(raw_h)))) // 2) * 2),
-        MAX_STICKER_DIMENSION,
+        return MAX_STICKER_DIMENSION, h
+    w = max(
+        16,
+        min(
+            MAX_STICKER_DIMENSION,
+            int(round((raw_w * (MAX_STICKER_DIMENSION / float(raw_h))) / 16.0)) * 16,
+        ),
     )
+    return w, MAX_STICKER_DIMENSION
+
+
+def _read_ebml_vint(data: bytes, pos: int, keep_marker: bool) -> Tuple[Optional[int], int]:
+    if pos >= len(data):
+        return None, pos
+    b0 = data[pos]
+    if b0 == 0:
+        return None, pos
+    length = 1
+    mask = 0x80
+    while length <= 8 and (b0 & mask) == 0:
+        mask >>= 1
+        length += 1
+    if length > 8 or pos + length > len(data):
+        return None, pos
+    val = b0 if keep_marker else (b0 & (mask - 1))
+    for i in range(1, length):
+        val = (val << 8) | data[pos + i]
+    if not keep_marker:
+        all_ones = (1 << (7 * length)) - 1
+        if val == all_ones:
+            return None, pos + length
+    return val, pos + length
+
+
+def _patch_webm_duration(
+    data: bytes, target_sec: float = SPOOF_REPORTED_DURATION_SEC
+) -> Tuple[bytes, bool]:
+    """Подменяет тег EBML Duration (0x4489) внутри Segment -> Info на месте."""
+    if not data or len(data) < 16 or not data.startswith(b"\x1a\x45\xdf\xa3"):
+        return data, False
+    n = len(data)
+    pos = 0
+    while pos < n:
+        eid, p1 = _read_ebml_vint(data, pos, keep_marker=True)
+        if eid is None:
+            return data, False
+        size, p2 = _read_ebml_vint(data, p1, keep_marker=False)
+        if eid == 0x18538067:
+            seg_end = n if size is None else min(n, p2 + size)
+            cur = p2
+            while cur < seg_end:
+                cid, c1 = _read_ebml_vint(data, cur, keep_marker=True)
+                if cid is None:
+                    break
+                csize, c2 = _read_ebml_vint(data, c1, keep_marker=False)
+                if cid == 0x1549A966:
+                    info_end = seg_end if csize is None else min(seg_end, c2 + csize)
+                    ts_scale = 1_000_000
+                    dur_pos = -1
+                    dur_size = 0
+                    ip = c2
+                    while ip < info_end:
+                        iid, i1 = _read_ebml_vint(data, ip, keep_marker=True)
+                        if iid is None:
+                            break
+                        isize, i2 = _read_ebml_vint(data, i1, keep_marker=False)
+                        if isize is None or i2 + isize > info_end:
+                            break
+                        if iid == 0x2AD7B1 and 1 <= isize <= 8:
+                            parsed_ts = int.from_bytes(data[i2 : i2 + isize], "big")
+                            if parsed_ts > 0:
+                                ts_scale = parsed_ts
+                        elif iid == 0x4489 and isize in (4, 8):
+                            dur_pos, dur_size = i2, isize
+                        ip = i2 + isize
+                    if dur_pos >= 0 and dur_size in (4, 8):
+                        ticks = (float(target_sec) * 1_000_000_000.0) / float(ts_scale)
+                        packed = struct.pack(">f", ticks) if dur_size == 4 else struct.pack(">d", ticks)
+                        out = bytearray(data)
+                        out[dur_pos : dur_pos + dur_size] = packed
+                        return bytes(out), True
+                    return data, False
+                if csize is None:
+                    break
+                cur = c2 + csize
+            return data, False
+        if size is None:
+            return data, False
+        pos = p2 + size
+    return data, False
 
 def _picker_mode_labels() -> List[str]:
     return [_l("Встроенная галерея Telegram", "Telegram built-in gallery"), _l("Галерея устройства (Android)", "Device gallery (Android)"), _l("Файловый менеджер", "File manager")]
 
 def _video_long_mode_labels() -> List[str]:
-    return [_l("Всегда обрезать до 3 сек", "Always trim to 3s"), _l("Всегда ускорять до 3 сек", "Always speed up to 3s"), _l("Спрашивать каждый раз", "Ask every time")]
+    return [
+        _l("Всегда обрезать до 3 сек", "Always trim to 3s"),
+        _l("Всегда ускорять до 3 сек", "Always speed up to 3s"),
+        _l("Спрашивать каждый раз", "Ask every time"),
+        _l(
+            "Сохранять длину (экспериментально)",
+            "Keep full length (experimental)",
+        ),
+    ]
+
+
+def _media_crop_mode_labels() -> List[str]:
+    return [
+        _l("Сохранять пропорции", "Keep aspect ratio"),
+        _l("Обрезать до 1:1", "Crop to 1:1"),
+        _l("Растянуть до 1:1", "Stretch to 1:1"),
+        _l("Спрашивать каждый раз", "Ask every time"),
+    ]
 
 # Карта меток ML Kit -> эмодзи
 ML_LABEL_TO_EMOJI: Dict[str, str] = {
@@ -227,23 +341,36 @@ _CYRILLIC_TRANSLIT: Dict[str, str] = {
 
 _TL_CLASS_CACHE: Dict[str, Any] = {}
 _JAVA_CLASS_CACHE: Dict[str, Any] = {}
+_LANG_CACHE: Dict[str, Any] = {"ts": 0.0, "ru": False}
 
 
 def _is_ru() -> bool:
+    now = time.monotonic()
+    if (now - _LANG_CACHE["ts"]) < 2.0:
+        return bool(_LANG_CACHE["ru"])
+    is_ru = False
     try:
-        from org.telegram.messenger import LocaleController
-        inst = LocaleController.getInstance()
+        lc_cls = _cached_find_class("org.telegram.messenger.LocaleController")
+        inst = lc_cls.getInstance() if lc_cls is not None else None
         info = inst.getCurrentLocaleInfo() if inst is not None else None
-        code = (getattr(info, "shortName", None) or (info.getLangCode() if info is not None and hasattr(info, "getLangCode") else None) or (inst.getSystemLocaleStringIso639() if inst is not None and hasattr(inst, "getSystemLocaleStringIso639") else None))
+        code = (
+            getattr(info, "shortName", None)
+            or (info.getLangCode() if info is not None and hasattr(info, "getLangCode") else None)
+            or (inst.getSystemLocaleStringIso639() if inst is not None and hasattr(inst, "getSystemLocaleStringIso639") else None)
+        )
         if code:
-            return str(code).split("_")[0].split("-")[0].lower() == "ru"
+            is_ru = str(code).split("_")[0].split("-")[0].lower() == "ru"
+        else:
+            raise RuntimeError("empty locale")
     except Exception:
-        pass
-    try:
-        from java.util import Locale
-        return str(Locale.getDefault().getLanguage() or "en").split("_")[0].split("-")[0].lower() == "ru"
-    except Exception:
-        return False
+        try:
+            from java.util import Locale
+            is_ru = str(Locale.getDefault().getLanguage() or "en").split("_")[0].split("-")[0].lower() == "ru"
+        except Exception:
+            is_ru = False
+    _LANG_CACHE["ts"] = now
+    _LANG_CACHE["ru"] = is_ru
+    return is_ru
 
 
 def _l(ru: str, en: str) -> str:
@@ -799,9 +926,12 @@ class _PersistentJsonCache:
             self._dup_fp[key] = val
         try:
             ar, b64_str, rgb = val
+            raw = base64.b64decode(str(b64_str))
+            if len(raw) != 1024:
+                raw = zlib.decompress(raw)
             return (
                 float(ar),
-                base64.b64decode(str(b64_str)),
+                raw,
                 (int(rgb[0]), int(rgb[1]), int(rgb[2])),
             )
         except Exception:
@@ -814,7 +944,7 @@ class _PersistentJsonCache:
             ar, lum, rgb = fp
             entry = [
                 round(float(ar), 4),
-                base64.b64encode(bytes(lum)).decode("ascii"),
+                base64.b64encode(zlib.compress(bytes(lum), 6)).decode("ascii"),
                 [int(rgb[0]), int(rgb[1]), int(rgb[2])],
             ]
         except Exception:
@@ -1105,6 +1235,8 @@ class StickerPackManagerPlugin(BasePlugin):
         self._pack_covers: Dict[int, Any] = {}
         self._pack_covered: Dict[int, Any] = {}
         self._active_sheet_listeners: List[Any] = []
+        self._active_sorter_listeners: List[Any] = []
+        self._active_browser_listeners: List[Any] = []
         self._cache = _PersistentJsonCache()
         self._packs_mem_cache: Dict[int, Tuple[float, List[Any]]] = {}
         self._packs_cache_lock = threading.RLock()
@@ -1212,7 +1344,7 @@ class StickerPackManagerPlugin(BasePlugin):
         self.logger.info("Sticker Pack Manager loaded (API v1 registered)")
 
     def on_plugin_unload(self):
-        self._cache.save_sync()
+        self._cache.save_async()
         self._unregister_public_api()
         self._pending_picker_callback = None
         self._pending_picker_cancel = None
@@ -1236,6 +1368,8 @@ class StickerPackManagerPlugin(BasePlugin):
         self._pack_covers.clear()
         self._pack_covered.clear()
         self._active_sheet_listeners.clear()
+        self._active_sorter_listeners.clear()
+        self._active_browser_listeners.clear()
         self._open_sheets.clear()
         self._invalidate_packs_cache()
         for unhook in self._activity_result_unhooks:
@@ -1394,13 +1528,26 @@ class StickerPackManagerPlugin(BasePlugin):
                 )
             )
 
+    def _get_media_crop_mode(self) -> int:
+        try:
+            mode = int(self.get_setting("media_crop_mode", 0) or 0)
+            return mode if mode in (0, 1, 2, 3) else 0
+        except Exception:
+            return 0
+
+    def _effective_crop_mode(self, crop_mode: Optional[int]) -> int:
+        if crop_mode in (0, 1, 2):
+            return int(crop_mode)
+        mode = self._get_media_crop_mode()
+        return mode if mode in (0, 1, 2) else 0
+
     def _get_video_long_mode(self) -> int:
         val = self.get_setting("video_long_mode", None)
         if val is None:
             return 1 if bool(self.get_setting("speed_up_video", False)) else 0
         try:
             mode = int(val)
-            return mode if mode in (0, 1, 2) else 0
+            return mode if mode in (0, 1, 2, 3) else 0
         except Exception:
             return 0
 
@@ -1409,6 +1556,9 @@ class StickerPackManagerPlugin(BasePlugin):
 
         for original_source in sources or []:
             source = self._normalize_media_source(original_source)
+            source_name = str(source).split("?", 1)[0].split("#", 1)[0].lower()
+            if source_name.endswith((".jpg", ".jpeg", ".png", ".heic", ".heif", ".avif", ".bmp", ".jfif", ".dng")):
+                continue
             mime = self._get_source_mime(activity, source)
             if mime.startswith("image/") and mime not in ("image/gif", "image/webp"):
                 continue
@@ -1416,10 +1566,7 @@ class StickerPackManagerPlugin(BasePlugin):
             try:
                 if self._is_video_source(activity, source):
                     retriever = MediaMetadataRetriever()
-                    if isinstance(source, str):
-                        retriever.setDataSource(source)
-                    else:
-                        retriever.setDataSource(activity, source)
+                    self._set_media_data_source(retriever, activity, source)
                     duration = retriever.extractMetadata(
                         MediaMetadataRetriever.METADATA_KEY_DURATION
                     )
@@ -1485,77 +1632,177 @@ class StickerPackManagerPlugin(BasePlugin):
                         pass
         return False
 
-    def _resolve_video_speed_up(
+    def _effective_long_mode(self, long_mode: Optional[str]) -> str:
+        if long_mode in ("trim", "speed", "keep"):
+            return str(long_mode)
+        return {0: "trim", 1: "speed", 3: "keep"}.get(self._get_video_long_mode(), "trim")
+
+    def _resolve_video_long_mode(
         self,
         sources: List[Any],
-        on_ready: Callable[[bool], None],
+        on_ready: Callable[[str], None],
         on_cancel: Optional[Callable[[], None]] = None,
     ):
         mode = self._get_video_long_mode()
         if mode == 0:
-            on_ready(False)
+            on_ready("trim")
             return
         if mode == 1:
-            on_ready(True)
+            on_ready("speed")
+            return
+        if mode == 3:
+            on_ready("keep")
             return
         activity = self._get_activity()
         if not activity:
-            on_ready(False)
+            on_ready("trim")
             return
-
-        def _check_worker():
-            return self._has_long_animated_media(activity, sources)
-
-        def _done(is_long: bool):
-            if not is_long:
-                on_ready(False)
-                return
-            builder = AlertDialogBuilder(activity)
-            handled = {"done": False}
-            builder.set_title(_l("Длинное видео (> 3 сек)", 'Long video (> 3 sec)'))
-            builder.set_message(_l("Видео или GIF длиннее 3 секунд. Как его обработать?", 'Video or GIF longer than 3 seconds. How should it be processed?'))
-            builder.set_positive_button(
-                _l("Ускорить до 3 сек", 'Speed up to 3 sec'),
-                lambda b, _w: (
-                    handled.__setitem__("done", True),
-                    b.dismiss(),
-                    on_ready(True),
-                ),
-            )
-            builder.set_negative_button(
-                _l("Обрезать до 3 сек", 'Trim to 3 sec'),
-                lambda b, _w: (
-                    handled.__setitem__("done", True),
-                    b.dismiss(),
-                    on_ready(False),
-                ),
-            )
-            builder.set_neutral_button(
-                _l("Отмена", 'Cancel'),
-                lambda b, _w: (
-                    handled.__setitem__("done", True),
-                    b.dismiss(),
-                    on_cancel() if on_cancel is not None else None,
-                ),
-            )
-            try:
-                builder.set_on_dismiss_listener(
-                    lambda _b: on_cancel()
-                    if (not handled["done"] and on_cancel is not None)
-                    else None
-                )
-            except Exception:
-                pass
-            builder.show()
 
         def _worker():
             try:
-                is_long = _check_worker()
+                is_long = self._has_long_animated_media(activity, sources)
             except Exception:
                 is_long = False
-            self._safe_ui(lambda: _done(is_long))
-
+            def _show():
+                if not is_long:
+                    on_ready("trim")
+                    return
+                sheet, root = self._create_native_sheet(
+                    activity,
+                    _l("Длинное видео (> 3 сек)", "Long video (> 3s)"),
+                    subtitle=_l("Выберите способ обработки видео или GIF", "Choose how to process the video or GIF"),
+                )
+                state = {"chosen": False}
+                def _choose(value: str):
+                    if state["chosen"]:
+                        return
+                    state["chosen"] = True
+                    sheet.dismiss()
+                    self._safe_ui(lambda: on_ready(value), 30)
+                rows = (
+                    (_l("Обрезать до 3 сек", "Trim to 3s"), _l("Оставить первые 3 секунды ролика", "Keep the first 3 seconds"), ("msg_video", "msg_cut"), "trim"),
+                    (_l("Ускорить до 3 сек", "Speed up to 3s"), _l("Уместить ролик целиком за счёт ускорения", "Fit the entire clip by speeding it up"), ("msg_speed", "msg_video"), "speed"),
+                    (_l("Сохранить длину (экспериментально)", "Keep full length (experimental)"), _l("До 12 сек для стикеров / 8 сек для эмодзи (в пределах 256 / 64 КБ)", "Up to 12s for stickers / 8s for emoji (within 256 / 64 KB)"), ("msg_media", "msg_video"), "keep"),
+                )
+                for row_title, row_sub, icons, value in rows:
+                    root.addView(self._make_sheet_row(activity, row_title, lambda v=value: _choose(v), subtext=row_sub, icon_names=icons), _lp_linear())
+                def _cancel():
+                    if state["chosen"]:
+                        return
+                    state["chosen"] = True
+                    sheet.dismiss()
+                    if on_cancel is not None:
+                        self._safe_ui(on_cancel, 15)
+                root.addView(self._make_sheet_button(activity, _l("Отмена", "Cancel"), _cancel, primary=False), _lp_linear(top_dp=6))
+                def _dismiss():
+                    if not state["chosen"] and on_cancel is not None:
+                        state["chosen"] = True
+                        on_cancel()
+                self._set_sheet_dismiss_handler(sheet, _dismiss)
+                self._set_sheet_back_handler(sheet, _cancel)
+                sheet.show()
+            self._safe_ui(_show)
         run_on_queue(_worker, PLUGINS_QUEUE)
+
+    def _has_non_square_media(self, activity: Activity, sources: List[Any]) -> bool:
+        from android.media import MediaMetadataRetriever
+        from android.graphics import BitmapFactory
+        for original in sources or []:
+            source = self._normalize_media_source(original)
+            if self._is_video_source(activity, source):
+                retriever = None
+                try:
+                    retriever = MediaMetadataRetriever()
+                    self._set_media_data_source(retriever, activity, source)
+                    w = int(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH) or 0)
+                    h = int(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT) or 0)
+                    if w <= 0 or h <= 0 or abs(w - h) > 2:
+                        return True
+                except Exception:
+                    return True
+                finally:
+                    if retriever is not None:
+                        try: retriever.release()
+                        except Exception: pass
+                continue
+            opts = BitmapFactory.Options()
+            opts.inJustDecodeBounds = True
+            stream = None
+            try:
+                if isinstance(source, str):
+                    BitmapFactory.decodeFile(source, opts)
+                else:
+                    stream = activity.getContentResolver().openInputStream(source)
+                    BitmapFactory.decodeStream(stream, None, opts)
+                if int(opts.outWidth or 0) <= 0 or int(opts.outHeight or 0) <= 0:
+                    return True
+                if abs(int(opts.outWidth) - int(opts.outHeight)) > 2:
+                    return True
+            except Exception:
+                return True
+            finally:
+                if stream is not None:
+                    try: stream.close()
+                    except Exception: pass
+        return False
+
+    def _resolve_media_crop_mode(
+        self,
+        sources: List[Any],
+        on_ready: Callable[[int], None],
+        on_cancel: Optional[Callable[[], None]] = None,
+    ):
+        mode = self._get_media_crop_mode()
+        if mode in (0, 1, 2):
+            on_ready(mode)
+            return
+        activity = self._get_activity()
+        if not activity:
+            on_ready(0)
+            return
+        try:
+            if not self._has_non_square_media(activity, sources):
+                on_ready(0)
+                return
+        except Exception:
+            pass
+        sheet, root = self._create_native_sheet(
+            activity,
+            _l("Пропорции медиа", "Media aspect ratio"),
+            subtitle=_l(
+                "Выберите способ подгонки фото, видео или GIF",
+                "Choose how to fit the photo, video, or GIF",
+            ),
+        )
+        state = {"chosen": False}
+        def _choose(value: int):
+            if state["chosen"]:
+                return
+            state["chosen"] = True
+            sheet.dismiss()
+            self._safe_ui(lambda: on_ready(value), 30)
+        def _cancel():
+            if state["chosen"]:
+                return
+            state["chosen"] = True
+            sheet.dismiss()
+            if on_cancel is not None:
+                self._safe_ui(on_cancel, 15)
+        rows = (
+            (_l("Сохранять пропорции", "Keep aspect ratio"), _l("Вписать целиком без обрезки и искажений", "Fit completely without cropping or distortion"), ("msg_media", "msg_photos"), 0),
+            (_l("Обрезать до 1:1", "Crop to 1:1"), _l("Вырезать центральный квадрат по центру", "Crop a centered square without distortion"), ("msg_photo_cropfix", "msg_photos"), 1),
+            (_l("Растянуть до 1:1", "Stretch to 1:1"), _l("Вместить целиком в квадрат с изменением пропорций", "Stretch to fit a square completely"), ("msg_zoomin", "msg_media"), 2),
+        )
+        for title, subtext, icons, value in rows:
+            root.addView(self._make_sheet_row(activity, title, lambda v=value: _choose(v), subtext=subtext, icon_names=icons), _lp_linear())
+        root.addView(self._make_sheet_button(activity, _l("Отмена", "Cancel"), _cancel, primary=False), _lp_linear(top_dp=6))
+        def _dismiss():
+            if not state["chosen"] and on_cancel is not None:
+                state["chosen"] = True
+                on_cancel()
+        self._set_sheet_dismiss_handler(sheet, _dismiss)
+        self._set_sheet_back_handler(sheet, _cancel)
+        sheet.show()
 
     def create_settings(self) -> List[Any]:
         if self._menu_lang is not None and self._menu_lang != _is_ru():
@@ -1624,6 +1871,13 @@ class StickerPackManagerPlugin(BasePlugin):
                 default=0,
                 items=_video_long_mode_labels(),
                 icon="msg_speed",
+            ),
+            Selector(
+                key="media_crop_mode",
+                text=_l("Пропорции медиа", "Media aspect ratio"),
+                default=0,
+                items=_media_crop_mode_labels(),
+                icon="msg_media",
             ),
             Switch(
                 key="show_drawer_item",
@@ -1840,7 +2094,7 @@ class StickerPackManagerPlugin(BasePlugin):
                     return
                 detected = self._detect_emoji_for_bitmap(bmp, force_auto=True)
                 self._cache.set_ml_emoji(doc_id, detected)
-                self._cache.save_sync()
+                self._cache.save_async()
             finally:
                 _recycle_bitmap(bmp)
 
@@ -2364,11 +2618,12 @@ class StickerPackManagerPlugin(BasePlugin):
         set_obj: Any,
         cover_doc: Any,
         size_dp: int,
+        defer_animation: bool = False,
     ) -> BackupImageView:
         """
         Displays the actual sticker pack icon (custom from set_obj.thumbs
         via ImageLocation.getForSticker(thumb, cover_doc, thumb_version)),
-        or, if itâs missing, the first sticker in the pack (cover_doc).
+        or, if it's missing, the first sticker in the pack (cover_doc).
         """
         thumb = BackupImageView(activity)
         thumb.setAspectFit(True)
@@ -2415,6 +2670,15 @@ class StickerPackManagerPlugin(BasePlugin):
 
         if thumb_loc is not None:
             try:
+                if defer_animation:
+                    try:
+                        rec = thumb.getImageReceiver()
+                        if hasattr(rec, "setAllowStartAnimation"):
+                            rec.setAllowStartAnimation(False)
+                        if hasattr(rec, "setAllowStartLottieAnimation"):
+                            rec.setAllowStartLottieAnimation(False)
+                    except Exception:
+                        pass
                 thumb.setImage(
                     thumb_loc,
                     f"{size_dp}_{size_dp}",
@@ -2488,11 +2752,18 @@ class StickerPackManagerPlugin(BasePlugin):
                     candidates.append(fl.getPathToAttach(doc, encrypted))
                 except Exception:
                     pass
+            for cache_only in (True, False):
+                try:
+                    candidates.append(fl.getPathToAttach(doc, None, cache_only))
+                except Exception:
+                    pass
         for candidate in candidates:
             try:
                 if candidate is None:
                     continue
                 path = str(candidate) if isinstance(candidate, str) else str(candidate.getAbsolutePath())
+                if path.lower().endswith((".temp", ".part")):
+                    continue
                 if os.path.isfile(path) and os.path.getsize(path) > 0:
                     return path
                 if hasattr(candidate, "exists") and candidate.exists() and candidate.length() > 0:
@@ -2527,22 +2798,29 @@ class StickerPackManagerPlugin(BasePlugin):
                 self._open_add_source_to_pack(account=account, local_path=file_path)
                 return
             if doc is None:
-                self._notify("info", _l("Сначала загрузите фото/видео/GIF, затем повторите попытку.", 'Upload a photo/video/GIF first, then try again.'))
+                self._notify("info", _l("Сначала загрузите фото/видео/GIF, затем повторите попытку.", 'Download the photo/video/GIF first, then try again.'))
                 return
             mime = str(getattr(doc, "mime_type", None) or getattr(doc, "mimeType", None) or "").lower()
             if mime == "application/x-tgsticker":
-                self._notify("info", _l("Сначала загрузите фото/видео/GIF, затем повторите попытку.", 'Upload a photo/video/GIF first, then try again.'))
+                self._notify("info", _l("Сначала загрузите фото/видео/GIF, затем повторите попытку.", 'Download the photo/video/GIF first, then try again.'))
                 return
 
             def _load_worker():
                 if fl is None or not hasattr(fl, "loadFile"):
-                    return None, _l("Файловый загрузчик недоступен", 'File uploader unavailable')
+                    return None, _l("Файловый загрузчик недоступен", 'File loader unavailable')
                 try:
-                    fl.loadFile(doc, message, 1, 0)
+                    run_on_ui_thread(lambda: fl.loadFile(doc, message, 3, 1))
                 except Exception as exc:
                     return None, str(exc)
                 deadline = time.monotonic() + 15.0
+                fallback_started = False
                 while time.monotonic() < deadline:
+                    if not fallback_started and time.monotonic() >= deadline - 10.0:
+                        fallback_started = True
+                        try:
+                            run_on_ui_thread(lambda: fl.loadFile(doc, message, 3, 0))
+                        except Exception:
+                            pass
                     path = self._probe_message_media_path(fl, message, doc)
                     if path:
                         return path, None
@@ -2554,10 +2832,10 @@ class StickerPackManagerPlugin(BasePlugin):
                 if path:
                     self._open_add_source_to_pack(account=account, local_path=path)
                 else:
-                    self._notify("info", _l("Сначала загрузите фото/видео/GIF, затем повторите попытку.", 'Upload a photo/video/GIF first, then try again.'))
+                    self._notify("info", _l("Сначала загрузите фото/видео/GIF, затем повторите попытку.", 'Download the photo/video/GIF first, then try again.'))
 
             self._run_with_spinner(
-                _l("Загрузка медиа", 'Media upload'),
+                _l("Загрузка медиа", 'Loading media'),
                 _l("Загрузка GIF/видео из Telegram...", 'Downloading GIF/video from Telegram...'),
                 _load_worker,
                 _load_done,
@@ -2735,14 +3013,23 @@ class StickerPackManagerPlugin(BasePlugin):
         else:
             intent.setType("image/*")
 
-    def _build_gallery_intent(self, title: str, allow_video: bool = True) -> Intent:
+    def _build_gallery_intent(self, title: str, allow_video: bool = True, allow_multiple: bool = True) -> Intent:
         intent = (
             Intent(Intent.ACTION_PICK)
             if allow_video
             else Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
         )
         self._apply_media_mime_types(intent, allow_video)
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
+        if allow_multiple:
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
+        return Intent.createChooser(intent, title)
+
+    def _build_get_content_intent(self, title: str, allow_video: bool = True, allow_multiple: bool = True) -> Intent:
+        intent = Intent(Intent.ACTION_GET_CONTENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        self._apply_media_mime_types(intent, allow_video)
+        if allow_multiple:
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
         return Intent.createChooser(intent, title)
 
     def _build_photo_picker_intent(
@@ -2752,12 +3039,13 @@ class StickerPackManagerPlugin(BasePlugin):
             MediaStore, "ACTION_PICK_IMAGES", "android.provider.action.PICK_IMAGES"
         )
         intent = Intent(action)
-        self._apply_media_mime_types(intent, allow_video)
+        if not allow_video:
+            intent.setType("image/*")
         try:
             sys_max = int(MediaStore.getPickImagesMaxLimit())
         except Exception:
             sys_max = 100
-        effective_max = min(max(1, int(max_count)), max(2, sys_max))
+        effective_max = min(int(max_count), max(2, sys_max))
         if effective_max >= 2:
             extra_max = getattr(
                 MediaStore,
@@ -2767,11 +3055,12 @@ class StickerPackManagerPlugin(BasePlugin):
             intent.putExtra(extra_max, jint(effective_max))
         return intent
 
-    def _build_documents_intent(self, title: str, allow_video: bool = True) -> Intent:
+    def _build_documents_intent(self, title: str, allow_video: bool = True, allow_multiple: bool = True) -> Intent:
         intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
         self._apply_media_mime_types(intent, allow_video)
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
+        if allow_multiple:
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
         return Intent.createChooser(intent, title)
 
     def _on_telegram_gallery_destroyed(self, picker_obj: Any):
@@ -2808,6 +3097,7 @@ class StickerPackManagerPlugin(BasePlugin):
         allow_video: bool = True,
         on_cancel: Optional[Callable[[], None]] = None,
     ) -> bool:
+        max_count = max(1, int(max_count))
         fragment = get_last_fragment()
         if fragment is None:
             return False
@@ -2819,10 +3109,16 @@ class StickerPackManagerPlugin(BasePlugin):
             self._active_gallery_cancel = on_cancel
             self._gallery_session_id += 1
             self._active_gallery_session_id = self._gallery_session_id
-            try:
-                picker.setMaxSelectedPhotos(int(max_count), True)
-            except Exception:
-                pass
+            max_set = False
+            for args in ((jint(max_count), bool(max_count > 1)), (int(max_count), bool(max_count > 1)), (jint(max_count),)):
+                try:
+                    picker.setMaxSelectedPhotos(*args)
+                    max_set = True
+                    break
+                except Exception:
+                    continue
+            if not max_set:
+                self.logger.debug(f"setMaxSelectedPhotos fallback failed for max_count={max_count}")
             delegate = _GalleryPickerDelegate(
                 self,
                 on_selected=callback,
@@ -2857,18 +3153,13 @@ class StickerPackManagerPlugin(BasePlugin):
 
         self._pending_picker_callback = callback
         self._pending_picker_cancel = on_cancel
-        candidates: List[Callable[[], Intent]] = [
-            lambda: self._build_gallery_intent(title, allow_video=allow_video),
-        ]
+        allow_multiple = int(max_count) > 1
+        candidates: List[Callable[[], Intent]] = []
         if Build.VERSION.SDK_INT >= 33:
-            candidates.append(
-                lambda: self._build_photo_picker_intent(
-                    max_count, allow_video=allow_video
-                )
-            )
-        candidates.append(
-            lambda: self._build_documents_intent(title, allow_video=allow_video)
-        )
+            candidates.append(lambda: self._build_photo_picker_intent(max_count, allow_video=allow_video))
+        candidates.append(lambda: self._build_get_content_intent(title, allow_video=allow_video, allow_multiple=allow_multiple))
+        candidates.append(lambda: self._build_documents_intent(title, allow_video=allow_video, allow_multiple=allow_multiple))
+        candidates.append(lambda: self._build_gallery_intent(title, allow_video=allow_video, allow_multiple=allow_multiple))
 
         last_exc: Optional[Exception] = None
         for build_intent in candidates:
@@ -3041,7 +3332,7 @@ class StickerPackManagerPlugin(BasePlugin):
             dec.inPreferredConfig = Bitmap.Config.ARGB_8888
             bmp = BitmapFactory.decodeFile(path, dec)
         if bmp is None:
-            bmp = self._decode_bitmap_pil_fallback(self._get_activity(), path)
+            bmp = self._decode_bitmap_pil_fallback(None, path)
         if bmp is None:
             return None
         try:
@@ -3165,35 +3456,39 @@ class StickerPackManagerPlugin(BasePlugin):
                 _recycle_bitmap(tmp)
 
     def _convert_bitmap_to_sticker_webp(
-        self, src_bmp: Bitmap, is_emoji_pack: bool = False
+        self, src_bmp: Bitmap, is_emoji_pack: bool = False,
+        crop_mode: Optional[int] = None
     ) -> Tuple[bytes, int, int]:
         scaled: Optional[Bitmap] = None
         baos: Optional[Any] = None
         try:
-            if is_emoji_pack:
+            eff_crop = self._effective_crop_mode(crop_mode)
+            dim = EMOJI_DIMENSION if is_emoji_pack else MAX_STICKER_DIMENSION
+            w, h = int(src_bmp.getWidth()), int(src_bmp.getHeight())
+            if eff_crop in (1, 2):
+                target_w = target_h = dim
+                if eff_crop == 1:
+                    from android.graphics import Rect
+                    side = min(w, h)
+                    x0, y0 = (w - side) // 2, (h - side) // 2
+                    scaled = Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888)
+                    canvas = Canvas(scaled)
+                    paint = Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG)
+                    canvas.drawBitmap(src_bmp, Rect(x0, y0, x0 + side, y0 + side), Rect(0, 0, dim, dim), paint)
+                else:
+                    scaled = src_bmp if (w == dim and h == dim) else Bitmap.createScaledBitmap(src_bmp, dim, dim, True)
+            elif is_emoji_pack:
                 scaled = self._scale_to_square_bitmap(src_bmp, EMOJI_DIMENSION)
-                target_w = EMOJI_DIMENSION
-                target_h = EMOJI_DIMENSION
-                max_bytes = MAX_STICKER_BYTES
+                target_w = target_h = EMOJI_DIMENSION
             else:
-                w, h = int(src_bmp.getWidth()), int(src_bmp.getHeight())
                 if w >= h:
                     target_w = MAX_STICKER_DIMENSION
-                    target_h = max(
-                        1, int(round(h * (MAX_STICKER_DIMENSION / float(w))))
-                    )
+                    target_h = max(1, int(round(h * (MAX_STICKER_DIMENSION / float(w)))))
                 else:
                     target_h = MAX_STICKER_DIMENSION
-                    target_w = max(
-                        1, int(round(w * (MAX_STICKER_DIMENSION / float(h))))
-                    )
-                if max(w, h) == MAX_STICKER_DIMENSION:
-                    scaled = src_bmp
-                else:
-                    scaled = Bitmap.createScaledBitmap(
-                        src_bmp, target_w, target_h, True
-                    )
-                max_bytes = MAX_STICKER_BYTES
+                    target_w = max(1, int(round(w * (MAX_STICKER_DIMENSION / float(h)))))
+                scaled = src_bmp if max(w, h) == MAX_STICKER_DIMENSION else Bitmap.createScaledBitmap(src_bmp, target_w, target_h, True)
+            max_bytes = MAX_STICKER_BYTES
 
             webp_fmt = (
                 Bitmap.CompressFormat.WEBP_LOSSY
@@ -3406,13 +3701,13 @@ class StickerPackManagerPlugin(BasePlugin):
         mime = self._get_source_mime(activity, source)
         if mime.startswith("video/"):
             return True
-        if mime.startswith("image/"):
+        if mime.startswith("image/") and mime not in ("image/gif", "image/webp"):
             return False
         try:
             source_name = str(source).split("?", 1)[0].split("#", 1)[0].lower()
             if source_name.endswith(VIDEO_EXTENSIONS):
                 return True
-            if source_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".avif", ".bmp", ".jfif", ".dng")):
+            if source_name.endswith((".jpg", ".jpeg", ".png", ".heic", ".heif", ".avif", ".bmp", ".jfif", ".dng")):
                 return False
         except Exception:
             pass
@@ -3424,6 +3719,30 @@ class StickerPackManagerPlugin(BasePlugin):
             return brand not in (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1", b"avif", b"avis", b"miaf")
         return False
 
+    def _set_media_data_source(
+        self, target: Any, activity: Activity, source: Any, is_extractor: bool = False
+    ):
+        source = self._normalize_media_source(source)
+        if isinstance(source, str):
+            try:
+                target.setDataSource(source)
+                return
+            except Exception:
+                from java.io import FileInputStream
+                fis = FileInputStream(source)
+                try:
+                    target.setDataSource(fis.getFD())
+                finally:
+                    try:
+                        fis.close()
+                    except Exception:
+                        pass
+            return
+        if is_extractor:
+            target.setDataSource(activity, source, None)
+        else:
+            target.setDataSource(activity, source)
+
     def _is_valid_ready_webm(
         self,
         activity: Activity,
@@ -3432,6 +3751,8 @@ class StickerPackManagerPlugin(BasePlugin):
         raw_h: int,
         duration_ms: int,
         is_emoji_pack: bool,
+        allow_long: bool = False,
+        crop_mode: int = 0,
     ) -> bool:
         ex = None
         try:
@@ -3439,20 +3760,19 @@ class StickerPackManagerPlugin(BasePlugin):
                 (raw_w == EMOJI_DIMENSION and raw_h == EMOJI_DIMENSION)
                 if is_emoji_pack
                 else (
-                    max(raw_w, raw_h) == MAX_STICKER_DIMENSION
-                    and 0 < min(raw_w, raw_h) <= MAX_STICKER_DIMENSION
+                    (raw_w == MAX_STICKER_DIMENSION and raw_h == MAX_STICKER_DIMENSION)
+                    if crop_mode in (1, 2)
+                    else (max(raw_w, raw_h) == MAX_STICKER_DIMENSION and 0 < min(raw_w, raw_h) <= MAX_STICKER_DIMENSION)
                 )
             )
-            if not dims_ok or not (0 < duration_ms <= 3000):
+            max_dur_ms = (MAX_SPOOF_EMOJI_DURATION_MS if is_emoji_pack else MAX_SPOOF_VIDEO_DURATION_MS) if allow_long else 3000
+            if not dims_ok or not (0 < duration_ms <= max_dur_ms):
                 return False
             from android.media import MediaExtractor
 
             source = self._normalize_media_source(source)
             ex = MediaExtractor()
-            if isinstance(source, str):
-                ex.setDataSource(source)
-            else:
-                ex.setDataSource(activity, source, None)
+            self._set_media_data_source(ex, activity, source, is_extractor=True)
             if int(ex.getTrackCount()) != 1:
                 return False
             fmt = ex.getTrackFormat(0)
@@ -3478,7 +3798,8 @@ class StickerPackManagerPlugin(BasePlugin):
         cancel_flag: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
         is_emoji_pack: bool = False,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ) -> Tuple[bool, Optional[bytes], int, int, float, Optional[Bitmap], Optional[str]]:
         not_animated = (False, None, 0, 0, 0.0, None, None)
         img = None
@@ -3568,11 +3889,24 @@ class StickerPackManagerPlugin(BasePlugin):
                 report(0.02 + 0.06 * ((idx + 1) / float(n_frames)), _l(f"Анимация: чтение кадров {idx + 1}/{n_frames}...", f"Animation: reading frames {idx + 1}/{n_frames}..."))
             src_dur = max(0.02, sum(delays) / 1000.0)
             max_dur = MAX_VIDEO_STICKER_DURATION_MS / 1000.0
-            use_speed_up = (self._get_video_long_mode() == 1) if speed_up is None else bool(speed_up)
-            out_dur = min(max(0.3, src_dur), max_dur)
-            target_w, target_h = _calc_video_target_size(raw_w, raw_h, is_emoji_pack)
-            num_frames = max(2, int(round(out_dur * VIDEO_STICKER_FPS)))
-            sampling_ms = int(round(src_dur * 1000.0)) if use_speed_up and src_dur > max_dur else int(round(out_dur * 1000.0))
+            eff_mode = self._effective_long_mode(long_mode)
+            use_speed_up = eff_mode == "speed"
+            want_keep_long = eff_mode == "keep"
+            is_keep_long = want_keep_long and (src_dur > max_dur)
+            max_keep_sec = (MAX_SPOOF_EMOJI_DURATION_MS if is_emoji_pack else MAX_SPOOF_VIDEO_DURATION_MS) / 1000.0
+            out_dur = min(max(0.3, src_dur), max_keep_sec if is_keep_long else max_dur)
+            eff_crop = self._effective_crop_mode(crop_mode)
+            target_w, target_h = _calc_video_target_size(raw_w, raw_h, is_emoji_pack, eff_crop)
+            anim_fps = VIDEO_STICKER_FPS
+            if is_keep_long:
+                if out_dur > 7.0:
+                    anim_fps = 12 if is_emoji_pack else 15
+                elif out_dur > 4.5:
+                    anim_fps = 14 if is_emoji_pack else 18
+                else:
+                    anim_fps = 16 if is_emoji_pack else 20
+            num_frames = max(2, int(round(out_dur * anim_fps)))
+            sampling_ms = int(round(out_dur * 1000.0)) if is_keep_long else (int(round(src_dur * 1000.0)) if use_speed_up and src_dur > max_dur else int(round(out_dur * 1000.0)))
             ends, total = [], 0
             for delay in delays:
                 total += delay
@@ -3596,7 +3930,8 @@ class StickerPackManagerPlugin(BasePlugin):
                     frame = img.convert("RGBA")
                     try:
                         if max(frame.size) > max(target_w, target_h):
-                            frame.thumbnail((target_w, target_h))
+                            thumb_lim = max(target_w, target_h) * 2 if eff_crop == 1 else max(target_w, target_h)
+                            frame.thumbnail((thumb_lim, thumb_lim))
                         bmp = _pil_rgba_to_bitmap(frame)
                     finally:
                         frame.close()
@@ -3607,17 +3942,29 @@ class StickerPackManagerPlugin(BasePlugin):
             raw_target_br = int((max_bytes * 0.85 * 8.0) / max(0.35, out_dur))
             max_br = 180_000 if is_emoji_pack else 1_250_000
             min_br = 36_000 if is_emoji_pack else 240_000
+            min_br = (22_000 if is_emoji_pack else 45_000) if is_keep_long else min_br
             bitrate = min(max_br, max(min_br, raw_target_br))
             last_err = None
+            cur_fps = anim_fps
+            last_bytes = None
             for attempt in range(3):
+                num_frames = max(2, int(round(out_dur * cur_fps)))
                 check_cancel()
                 label = "" if attempt == 0 else _l(f"сжатие {attempt + 1}", f"compression {attempt + 1}")
-                data, err = self._encode_frames_to_vp9_webm(
-                    activity, None, target_w, target_h, int(round(out_dur * 1000.0)), VIDEO_STICKER_FPS,
-                    bitrate, cancel_flag=cancel_flag, on_progress=on_progress,
-                    pass_label=label, bitmap_iter=bitmap_frames(), sample_span_ms=sampling_ms,
-                    max_bytes=max_bytes,
-                )
+                acquired_lock = False
+                while not acquired_lock:
+                    check_cancel()
+                    acquired_lock = self._video_encode_lock.acquire(timeout=0.05)
+                try:
+                    data, err = self._encode_frames_to_vp9_webm(
+                        activity, None, target_w, target_h, int(round(out_dur * 1000.0)), cur_fps,
+                        bitrate, cancel_flag=cancel_flag, on_progress=on_progress,
+                        pass_label=label, bitmap_iter=bitmap_frames(), sample_span_ms=sampling_ms,
+                        max_bytes=max_bytes, allow_long=is_keep_long, crop_mode=eff_crop,
+                    )
+                finally:
+                    if acquired_lock:
+                        self._video_encode_lock.release()
                 if _is_cancelled_err(err):
                     return True, None, target_w, target_h, out_dur, first_bmp, err
                 if err:
@@ -3625,8 +3972,20 @@ class StickerPackManagerPlugin(BasePlugin):
                 else:
                     if data and len(data) <= max_bytes:
                         report(1.0, _l("Анимация: WebM-стикер готов", 'Animation: WebM sticker ready'), force=True)
+                        if is_keep_long:
+                            patched, ok = _patch_webm_duration(data, SPOOF_REPORTED_DURATION_SEC)
+                            if not ok:
+                                return True, None, target_w, target_h, out_dur, first_bmp, _l("Не удалось подменить длительность в заголовке WebM", "Failed to patch duration in WebM header")
+                            return True, patched, target_w, target_h, SPOOF_REPORTED_DURATION_SEC, first_bmp, None
                         return True, data, target_w, target_h, out_dur, first_bmp, None
-                bitrate = max(min_br, int(bitrate * 0.72))
+                if data is not None and len(data) > max_bytes:
+                    last_bytes = data
+                    bitrate = max((20_000 if is_emoji_pack else 32_000) if is_keep_long else min_br, int(bitrate * 0.78 * max_bytes / float(len(data))))
+                    cur_fps = max(8, int(cur_fps * 0.78)) if is_keep_long else min(12 if is_emoji_pack else 16, cur_fps)
+                else:
+                    bitrate = max(min_br, int(bitrate * 0.72))
+            if last_bytes is not None and len(last_bytes) > max_bytes:
+                return True, None, target_w, target_h, out_dur, first_bmp, _l(f"Видео-стикер превышает {max_bytes // 1024} КБ ({len(last_bytes) // 1024} КБ)", f"Video sticker exceeds {max_bytes // 1024} KB ({len(last_bytes) // 1024} KB)")
             return True, None, target_w, target_h, out_dur, first_bmp, last_err or _l("Не удалось конвертировать анимацию", 'Failed to convert animation')
         except Exception as exc:
             if _is_cancelled_err(exc) or (cancel_flag is not None and cancel_flag.is_set()):
@@ -3668,10 +4027,15 @@ class StickerPackManagerPlugin(BasePlugin):
     def _yuv_image_to_bitmap(
         self, img: Any, rotation: int = 0
     ) -> Optional[Bitmap]:
-        from android.graphics import ImageFormat, YuvImage
+        from android.graphics import ImageFormat, Rect, YuvImage
 
         try:
             w, h = int(img.getWidth()), int(img.getHeight())
+            even_w = (w // 2) * 2
+            even_h = (h // 2) * 2
+            if even_w <= 0 or even_h <= 0:
+                return None
+            cw, ch = even_w // 2, even_h // 2
             planes = img.getPlanes()
             p0, p1, p2 = planes[0], planes[1], planes[2]
 
@@ -3682,56 +4046,42 @@ class StickerPackManagerPlugin(BasePlugin):
                 buf.get(arr)
                 return bytes(arr)
 
-            y_buf = _buffer_bytes(p0)
-            u_buf = _buffer_bytes(p1)
-            v_buf = _buffer_bytes(p2)
+            y_buf, u_buf, v_buf = (_buffer_bytes(p) for p in (p0, p1, p2))
             y_rs = int(p0.getRowStride())
-            u_rs = int(p1.getRowStride())
-            v_rs = int(p2.getRowStride())
-            u_ps = max(1, int(p1.getPixelStride()))
-            v_ps = max(1, int(p2.getPixelStride()))
-
-            if y_rs == w:
-                y_data = y_buf[: w * h]
-            else:
-                y_rows = bytearray(w * h)
-                dst = 0
-                for r in range(h):
-                    start = r * y_rs
-                    y_rows[dst : dst + w] = y_buf[start : start + w]
-                    dst += w
-                y_data = bytes(y_rows)
-
-            cw, ch = w // 2, h // 2
+            u_rs, v_rs = int(p1.getRowStride()), int(p2.getRowStride())
+            u_ps, v_ps = max(1, int(p1.getPixelStride())), max(1, int(p2.getPixelStride()))
+            y_data = bytearray(even_w * even_h)
+            for r in range(even_h):
+                row = y_buf[r * y_rs : r * y_rs + even_w]
+                dst = r * even_w
+                y_data[dst : dst + len(row)] = row
             vu = bytearray(cw * ch * 2)
             dst = 0
             for r in range(ch):
                 vr, ur = r * v_rs, r * u_rs
-                vu[dst : dst + w : 2] = v_buf[vr : vr + cw * v_ps : v_ps]
-                vu[dst + 1 : dst + w : 2] = u_buf[ur : ur + cw * u_ps : u_ps]
-                dst += w
+                v_row = v_buf[vr : vr + cw * v_ps : v_ps]
+                u_row = u_buf[ur : ur + cw * u_ps : u_ps]
+                v_row = (v_row + b"\x80" * max(0, cw - len(v_row)))[:cw]
+                u_row = (u_row + b"\x80" * max(0, cw - len(u_row)))[:cw]
+                vu[dst : dst + even_w : 2] = v_row
+                vu[dst + 1 : dst + even_w : 2] = u_row
+                dst += even_w
 
             baos = ByteArrayOutputStream()
             try:
-                yuv = YuvImage(
-                    y_data + bytes(vu), ImageFormat.NV21, w, h, None
-                )
-                yuv.compressToJpeg(img.getCropRect(), 85, baos)
+                yuv = YuvImage(bytes(y_data) + bytes(vu), ImageFormat.NV21, even_w, even_h, None)
+                yuv.compressToJpeg(Rect(0, 0, even_w, even_h), 85, baos)
                 jpeg = bytes(baos.toByteArray())
             finally:
                 baos.close()
             bmp = BitmapFactory.decodeByteArray(jpeg, 0, len(jpeg))
             if bmp is None:
-                bmp = BitmapFactory.decodeByteArray(
-                    jarray(jbyte)(jpeg), 0, len(jpeg)
-                )
+                bmp = BitmapFactory.decodeByteArray(jarray(jbyte)(jpeg), 0, len(jpeg))
             if bmp is None or rotation not in (90, 180, 270):
                 return bmp
             matrix = Matrix()
             matrix.postRotate(float(rotation))
-            rotated = Bitmap.createBitmap(
-                bmp, 0, 0, int(bmp.getWidth()), int(bmp.getHeight()), matrix, True
-            )
+            rotated = Bitmap.createBitmap(bmp, 0, 0, int(bmp.getWidth()), int(bmp.getHeight()), matrix, True)
             if rotated is not bmp:
                 _recycle_bitmap(bmp)
             return rotated
@@ -3747,7 +4097,7 @@ class StickerPackManagerPlugin(BasePlugin):
         rotation: int = 0,
         cancel_flag: Optional[threading.Event] = None,
     ):
-        from android.media import MediaCodec, MediaExtractor, MediaFormat
+        from android.media import MediaCodec, MediaCodecInfo, MediaExtractor, MediaFormat
 
         ex = None
         dec = None
@@ -3755,24 +4105,24 @@ class StickerPackManagerPlugin(BasePlugin):
         input_done = False
         output_done = False
         cur_target = 0
+        base_pts_us = None
         started_at = time.monotonic()
         target_us = [
             int((i / float(max(1, num_frames))) * sampling_ms * 1000.0)
             for i in range(num_frames)
         ]
 
+        decode_timeout = 65.0 if sampling_ms > 4000 else 40.0
+
         def _check_cancel():
             if cancel_flag is not None and cancel_flag.is_set():
                 raise RuntimeError(_cancelled_text())
-            if time.monotonic() - started_at > 40.0:
-                raise RuntimeError(_l("Декодирование видео превысило 40 секунд", 'Video decoding exceeded 40 seconds'))
+            if time.monotonic() - started_at > decode_timeout:
+                raise RuntimeError(_l(f"Декодирование видео превысило {int(decode_timeout)} секунд", f"Video decoding exceeded {int(decode_timeout)} seconds"))
 
         try:
             ex = MediaExtractor()
-            if isinstance(source, str):
-                ex.setDataSource(source)
-            else:
-                ex.setDataSource(activity, source, None)
+            self._set_media_data_source(ex, activity, source, is_extractor=True)
             track_idx = -1
             fmt = None
             for idx in range(int(ex.getTrackCount())):
@@ -3787,6 +4137,10 @@ class StickerPackManagerPlugin(BasePlugin):
             ex.selectTrack(track_idx)
             mime = str(fmt.getString(MediaFormat.KEY_MIME))
             dec = MediaCodec.createDecoderByType(mime)
+            try:
+                fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            except Exception:
+                pass
             dec.configure(fmt, None, None, 0)
             dec.start()
             info = MediaCodec.BufferInfo()
@@ -3825,9 +4179,12 @@ class StickerPackManagerPlugin(BasePlugin):
                 bmp = None
                 try:
                     pts_us = int(info.presentationTimeUs)
+                    if base_pts_us is None:
+                        base_pts_us = pts_us
+                    rel_pts_us = max(0, pts_us - base_pts_us)
                     if (
                         cur_target < num_frames
-                        and pts_us + 1000 >= target_us[cur_target]
+                        and rel_pts_us + 1000 >= target_us[cur_target]
                     ):
                         img = None
                         try:
@@ -3844,7 +4201,7 @@ class StickerPackManagerPlugin(BasePlugin):
                             _recycle_bitmap(last_bmp)
                             last_bmp = bmp.copy(Bitmap.Config.ARGB_8888, False)
                             pending_outputs = []
-                            while cur_target < num_frames and pts_us + 1000 >= target_us[cur_target]:
+                            while cur_target < num_frames and rel_pts_us + 1000 >= target_us[cur_target]:
                                 cur_target += 1
                                 pending_outputs.append(
                                     bmp.copy(Bitmap.Config.ARGB_8888, False)
@@ -3899,6 +4256,9 @@ class StickerPackManagerPlugin(BasePlugin):
         sample_span_ms: Optional[int] = None,
         bitmap_iter: Optional[Any] = None,
         max_bytes: int = MAX_VIDEO_STICKER_BYTES,
+        force_sw_encoder: Optional[bool] = None,
+        allow_long: bool = False,
+        crop_mode: int = 0,
     ) -> Tuple[Optional[bytes], Optional[str]]:
         from android.graphics import Rect
         from android.media import (
@@ -3917,7 +4277,7 @@ class StickerPackManagerPlugin(BasePlugin):
         track_idx = -1
         completed = False
         bytes_written = 0
-        min_dyn_br = 28_000 if max_bytes <= MAX_VIDEO_EMOJI_BYTES else 55_000
+        min_dyn_br = (22_000 if allow_long else 28_000) if max_bytes <= MAX_VIDEO_EMOJI_BYTES else (35_000 if allow_long else 55_000)
         cur_dyn_br = max(min_dyn_br, int(bitrate))
 
         def _check_cancel():
@@ -3931,31 +4291,115 @@ class StickerPackManagerPlugin(BasePlugin):
                 str(cache_dir.getAbsolutePath()),
                 f"spm_vid_{random.getrandbits(48)}.webm",
             )
-            fmt = MediaFormat.createVideoFormat("video/x-vnd.on2.vp9", target_w, target_h)
-            fmt.setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-            )
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, int(cur_dyn_br))
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, int(fps))
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
-            try:
-                fmt.setInteger(
-                    MediaFormat.KEY_BITRATE_MODE,
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+            def _build_vp9_format(use_vbr: bool):
+                f_obj = MediaFormat.createVideoFormat(VP9_MIME, target_w, target_h)
+                f_obj.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
                 )
+                f_obj.setInteger(MediaFormat.KEY_BIT_RATE, int(cur_dyn_br))
+                f_obj.setInteger(MediaFormat.KEY_FRAME_RATE, int(fps))
+                f_obj.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
+                if use_vbr:
+                    try:
+                        f_obj.setInteger(
+                            MediaFormat.KEY_BITRATE_MODE,
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                        )
+                    except Exception:
+                        pass
+                return f_obj
+
+            sw_names: List[str] = []
+            hw_names: List[str] = []
+            try:
+                from android.media import MediaCodecList
+                codec_list = MediaCodecList(MediaCodecList.ALL_CODECS)
+                for c_info in codec_list.getCodecInfos():
+                    try:
+                        if not c_info.isEncoder():
+                            continue
+                        sup_types = [str(t).lower() for t in c_info.getSupportedTypes()]
+                        if VP9_MIME not in sup_types:
+                            continue
+                        c_name = str(c_info.getName())
+                        low_name = c_name.lower()
+                        is_sw = low_name.startswith(("c2.android.", "omx.google."))
+                        if not is_sw and hasattr(c_info, "isSoftwareOnly"):
+                            try:
+                                is_sw = bool(c_info.isSoftwareOnly())
+                            except Exception:
+                                pass
+                        if is_sw:
+                            if c_name not in sw_names:
+                                sw_names.append(c_name)
+                        else:
+                            if c_name not in hw_names:
+                                hw_names.append(c_name)
+                    except Exception:
+                        continue
             except Exception:
                 pass
 
-            codec = MediaCodec.createEncoderByType("video/x-vnd.on2.vp9")
-            codec.configure(fmt, None, None, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            surface = codec.createInputSurface()
-            codec.start()
+            for fallback_sw in ("c2.android.vp9.encoder", "OMX.google.vp9.encoder"):
+                if fallback_sw not in sw_names:
+                    sw_names.append(fallback_sw)
+
+            if force_sw_encoder is True:
+                prefer_sw = True
+            elif force_sw_encoder is False:
+                prefer_sw = False
+            else:
+                prefer_sw = (target_w % 16 != 0) or (target_h % 16 != 0) or (min(target_w, target_h) <= 128)
+            candidate_names: List[Optional[str]] = (
+                (sw_names + hw_names + [None]) if prefer_sw else (hw_names + sw_names + [None])
+            )
+
+            last_cfg_exc = None
+            for cand_name in candidate_names:
+                for use_vbr in (True, False):
+                    trial_codec = None
+                    trial_surface = None
+                    try:
+                        trial_codec = (
+                            MediaCodec.createByCodecName(cand_name)
+                            if cand_name is not None
+                            else MediaCodec.createEncoderByType(VP9_MIME)
+                        )
+                        trial_codec.configure(
+                            _build_vp9_format(use_vbr),
+                            None,
+                            None,
+                            MediaCodec.CONFIGURE_FLAG_ENCODE,
+                        )
+                        trial_surface = trial_codec.createInputSurface()
+                        trial_codec.start()
+                        codec = trial_codec
+                        surface = trial_surface
+                        break
+                    except Exception as cfg_exc:
+                        last_cfg_exc = cfg_exc
+                        if trial_surface is not None:
+                            try:
+                                trial_surface.release()
+                            except Exception:
+                                pass
+                        if trial_codec is not None:
+                            try:
+                                trial_codec.release()
+                            except Exception:
+                                pass
+                if codec is not None:
+                    break
+            if codec is None or surface is None:
+                raise (last_cfg_exc or RuntimeError(_l("Не удалось инициализировать VP9-кодер", 'Failed to initialize VP9 encoder')))
 
             muxer = MediaMuxer(tmp_path, MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM)
             buf_info = MediaCodec.BufferInfo()
             frame_dur_us = int(1_000_000 // max(1, fps))
-            num_frames = max(2, min(int(fps * 3), int(round((clip_ms / 1000.0) * fps))))
+            max_keep_ms = MAX_SPOOF_EMOJI_DURATION_MS if max_bytes <= MAX_VIDEO_EMOJI_BYTES else MAX_SPOOF_VIDEO_DURATION_MS
+            max_frames = int(fps * (max_keep_ms / 1000.0)) + 2 if allow_long else int(fps * 3)
+            num_frames = max(2, min(max_frames, int(round((clip_ms / 1000.0) * fps))))
             sampling_ms = max(int(clip_ms), int(sample_span_ms or clip_ms))
             stretch_sampling = sampling_ms > clip_ms
             out_frame_idx = 0
@@ -3992,9 +4436,13 @@ class StickerPackManagerPlugin(BasePlugin):
                 _check_cancel()
                 if end_of_stream:
                     codec.signalEndOfInputStream()
-                timeout_us = 12000 if end_of_stream else 0
-                max_loops = 200 if end_of_stream else 16
-                for _ in range(max_loops):
+                eos_deadline = time.monotonic() + (25.0 if allow_long else 15.0) if end_of_stream else None
+                first_drain = True
+                while True:
+                    timeout_us = 25000 if end_of_stream else (2000 if first_drain else 0)
+                    first_drain = False
+                    if end_of_stream and time.monotonic() >= eos_deadline:
+                        break
                     _check_cancel()
                     idx = int(codec.dequeueOutputBuffer(buf_info, timeout_us))
                     if idx == MediaCodec.INFO_TRY_AGAIN_LATER:
@@ -4019,7 +4467,8 @@ class StickerPackManagerPlugin(BasePlugin):
                                     raise RuntimeError(_l("VP9-кодер не сообщил формат видео", 'VP9 encoder did not report the video format'))
                                 out_buf.position(buf_info.offset)
                                 out_buf.limit(buf_info.offset + buf_info.size)
-                                buf_info.presentationTimeUs = out_frame_idx * frame_dur_us
+                                pts_us = out_frame_idx * frame_dur_us
+                                buf_info.presentationTimeUs = pts_us if allow_long else min(2_980_000, pts_us)
                                 muxer.writeSampleData(track_idx, out_buf, buf_info)
                                 bytes_written += int(buf_info.size)
                                 out_frame_idx += 1
@@ -4029,32 +4478,46 @@ class StickerPackManagerPlugin(BasePlugin):
                     if is_eos:
                         output_eos = True
                         break
-                if end_of_stream and not output_eos:
+                if end_of_stream and not output_eos and out_frame_idx < 2:
                     raise RuntimeError(_l("VP9-кодер не завершил выдачу кадров", 'VP9 encoder did not finish outputting frames'))
 
             def _push_bitmap(frame_bmp: Bitmap):
                 nonlocal input_frame_count, cur_dyn_br
                 _check_cancel()
+                draw_bmp = frame_bmp
+                temp_sw_bmp = None
+                try:
+                    if frame_bmp.getConfig() != Bitmap.Config.ARGB_8888:
+                        temp_sw_bmp = frame_bmp.copy(Bitmap.Config.ARGB_8888, False)
+                        if temp_sw_bmp is not None:
+                            draw_bmp = temp_sw_bmp
+                except Exception:
+                    pass
                 canvas = surface.lockCanvas(None)
                 try:
                     canvas.drawColor(Color.BLACK)
-                    fw, fh = int(frame_bmp.getWidth()), int(frame_bmp.getHeight())
+                    fw, fh = int(draw_bmp.getWidth()), int(draw_bmp.getHeight())
                     if fw <= 0 or fh <= 0:
                         raise RuntimeError(_l("Не удалось прочитать размеры видеокадра", 'Failed to read video frame dimensions'))
-                    if target_w == target_h == EMOJI_DIMENSION and (fw != target_w or fh != target_h):
+                    if crop_mode == 1:
+                        side = min(fw, fh)
+                        x0, y0 = (fw - side) // 2, (fh - side) // 2
+                        src_rect = Rect(x0, y0, x0 + side, y0 + side)
+                        canvas.drawBitmap(draw_bmp, src_rect, dst_rect, paint)
+                    elif crop_mode == 2:
+                        src_rect = Rect(0, 0, fw, fh)
+                        canvas.drawBitmap(draw_bmp, src_rect, dst_rect, paint)
+                    elif target_w == target_h == EMOJI_DIMENSION and (fw != target_w or fh != target_h):
                         scale = min(target_w / float(fw), target_h / float(fh))
-                        dw = max(1, int(round(fw * scale)))
-                        dh = max(1, int(round(fh * scale)))
-                        left = (target_w - dw) // 2
-                        top = (target_h - dh) // 2
-                        fit_rect = Rect(left, top, left + dw, top + dh)
-                        src_rect = Rect(0, 0, fw, fh)
-                        canvas.drawBitmap(frame_bmp, src_rect, fit_rect, paint)
+                        dw, dh = max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))
+                        left, top = (target_w - dw) // 2, (target_h - dh) // 2
+                        canvas.drawBitmap(draw_bmp, Rect(0, 0, fw, fh), Rect(left, top, left + dw, top + dh), paint)
                     else:
-                        src_rect = Rect(0, 0, fw, fh)
-                        canvas.drawBitmap(frame_bmp, src_rect, dst_rect, paint)
+                        canvas.drawBitmap(draw_bmp, Rect(0, 0, fw, fh), dst_rect, paint)
                 finally:
                     surface.unlockCanvasAndPost(canvas)
+                    if temp_sw_bmp is not None:
+                        _recycle_bitmap(temp_sw_bmp)
                 input_frame_count += 1
                 _check_cancel()
                 _drain(False)
@@ -4097,13 +4560,13 @@ class StickerPackManagerPlugin(BasePlugin):
                     finally:
                         _recycle_bitmap(frame_bmp)
                     _report(f_idx + 1)
-                if input_frame_count != num_frames:
-                    raise RuntimeError(_l("Не все кадры анимации переданы VP9-кодеру", 'Not all animation frames were passed to the VP9 encoder'))
+                if input_frame_count < 2:
+                    raise RuntimeError(_l("Слишком мало кадров анимации передано VP9-кодеру", 'Too few animation frames were passed to the VP9 encoder'))
             else:
                 # Android 9+: пакетно получаем кадры через getFramesAtIndex чанками по 12.
                 pos_ptr = 0
-                if Build.VERSION.SDK_INT >= 28:
-                    eff_fps = src_fps if 1.0 <= src_fps <= 120.0 else 30.0
+                if Build.VERSION.SDK_INT >= 28 and frame_count >= 2:
+                    eff_fps = src_fps if 1.0 <= src_fps <= 120.0 else (frame_count / max(0.001, sampling_ms / 1000.0))
                     est_frames = max(2, int(round((sampling_ms / 1000.0) * eff_fps)))
                     clip_src_frames = min(frame_count, est_frames) if frame_count >= 2 else est_frames
                     target_src_indices = [
@@ -4181,48 +4644,63 @@ class StickerPackManagerPlugin(BasePlugin):
                         pass
 
                 # Fallback for Android < 9, unsupported batch APIs, or speed-up sampling.
-                for f_idx in range(pos_ptr, num_frames):
-                    _check_cancel()
-                    t_us = (
-                        int((f_idx / float(num_frames)) * sampling_ms * 1000.0)
-                        if stretch_sampling
-                        else f_idx * frame_dur_us
-                    )
-                    frame_bmp = None
-                    try:
-                        if Build.VERSION.SDK_INT >= 27:
-                            try:
-                                frame_bmp = retriever.getScaledFrameAtTime(
-                                    t_us,
-                                    MediaMetadataRetriever.OPTION_CLOSEST,
-                                    target_w,
-                                    target_h,
+                last_good_bmp = None
+                try:
+                    for f_idx in range(pos_ptr, num_frames):
+                        _check_cancel()
+                        t_us = (
+                            int((f_idx / float(num_frames)) * sampling_ms * 1000.0)
+                            if stretch_sampling
+                            else f_idx * frame_dur_us
+                        )
+                        frame_bmp = None
+                        try:
+                            if Build.VERSION.SDK_INT >= 27:
+                                try:
+                                    frame_bmp = retriever.getScaledFrameAtTime(
+                                        t_us,
+                                        MediaMetadataRetriever.OPTION_CLOSEST,
+                                        target_w * 2 if crop_mode == 1 else target_w,
+                                        target_h * 2 if crop_mode == 1 else target_h,
+                                    )
+                                except Exception:
+                                    frame_bmp = None
+                            _check_cancel()
+                            if frame_bmp is None:
+                                frame_bmp = retriever.getFrameAtTime(
+                                    t_us, MediaMetadataRetriever.OPTION_CLOSEST
                                 )
-                            except Exception:
+                            _check_cancel()
+                            if frame_bmp is None:
+                                frame_bmp = retriever.getFrameAtTime(
+                                    t_us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                                )
+                            if frame_bmp is None:
+                                if last_good_bmp is None:
+                                    raise RuntimeError(_l(f"Не удалось декодировать видеокадр {f_idx + 1}/{num_frames}", f"Failed to decode video frame {f_idx + 1}/{num_frames}"))
+                                _push_bitmap(last_good_bmp)
+                            else:
+                                _push_bitmap(frame_bmp)
+                                _recycle_bitmap(last_good_bmp)
+                                last_good_bmp = frame_bmp
                                 frame_bmp = None
-                        _check_cancel()
-                        if frame_bmp is None:
-                            frame_bmp = retriever.getFrameAtTime(
-                                t_us, MediaMetadataRetriever.OPTION_CLOSEST
-                            )
-                        _check_cancel()
-                        if frame_bmp is None:
-                            frame_bmp = retriever.getFrameAtTime(
-                                t_us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                            )
-                        if frame_bmp is None:
-                            raise RuntimeError(_l(f"Не удалось декодировать видеокадр {f_idx + 1}/{num_frames}", f"Failed to decode video frame {f_idx + 1}/{num_frames}"))
-                        _push_bitmap(frame_bmp)
-                    finally:
-                        _recycle_bitmap(frame_bmp)
-                    _report(f_idx + 1)
+                        finally:
+                            _recycle_bitmap(frame_bmp)
+                        _report(f_idx + 1)
+                finally:
+                    _recycle_bitmap(last_good_bmp)
 
-            if input_frame_count != num_frames:
-                raise RuntimeError(_l("Не все видеокадры переданы VP9-кодеру", 'Not all video frames were passed to the VP9 encoder'))
+                if input_frame_count != num_frames:
+                    raise RuntimeError(_l("Не все видеокадры переданы VP9-кодеру", 'Not all video frames were passed to the VP9 encoder'))
             _drain(True)
             _check_cancel()
-            if out_frame_idx != num_frames:
-                raise RuntimeError(_l(f"VP9-кодер вернул {out_frame_idx} кадров вместо {num_frames}", f"VP9 encoder returned {out_frame_idx} frames instead of {num_frames}"))
+            if out_frame_idx < 2:
+                raise RuntimeError(
+                    _l(
+                        f"VP9-кодер вернул слишком мало кадров ({out_frame_idx})",
+                        f"VP9 encoder returned too few frames ({out_frame_idx})",
+                    )
+                )
             _report(num_frames, force=True)
             completed = True
         except Exception as exc:
@@ -4293,7 +4771,8 @@ class StickerPackManagerPlugin(BasePlugin):
         cancel_flag: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
         is_emoji_pack: bool = False,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ) -> Tuple[Optional[bytes], int, int, float, Optional[Bitmap], Optional[str]]:
         from android.media import MediaMetadataRetriever
 
@@ -4319,13 +4798,12 @@ class StickerPackManagerPlugin(BasePlugin):
         try:
             _check_cancel()
             source = self._normalize_media_source(source)
-            use_speed_up = (self._get_video_long_mode() == 1) if speed_up is None else bool(speed_up)
+            eff_mode = self._effective_long_mode(long_mode)
+            use_speed_up = eff_mode == "speed"
+            want_keep_long = eff_mode == "keep"
             retriever = MediaMetadataRetriever()
             _report(0.02, _l("Видео: чтение метаданных...", 'Video: reading metadata...'))
-            if isinstance(source, str):
-                retriever.setDataSource(source)
-            else:
-                retriever.setDataSource(activity, source)
+            self._set_media_data_source(retriever, activity, source)
             _check_cancel()
 
             dur_str = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
@@ -4394,6 +4872,7 @@ class StickerPackManagerPlugin(BasePlugin):
             _check_cancel()
             if (raw_w <= 0 or raw_h <= 0) and first_bmp is not None:
                 raw_w, raw_h = int(first_bmp.getWidth()), int(first_bmp.getHeight())
+
             if raw_w <= 0 or raw_h <= 0:
                 return None, 0, 0, 0.0, first_bmp, _l("Не удалось прочитать параметры видео", 'Failed to read video parameters')
 
@@ -4406,62 +4885,76 @@ class StickerPackManagerPlugin(BasePlugin):
                 or source_header == b"\x1a\x45\xdf\xa3"
             )
             max_bytes = MAX_VIDEO_EMOJI_BYTES if is_emoji_pack else MAX_VIDEO_STICKER_BYTES
-            duration_unknown = duration_ms <= 0
-            if duration_unknown:
-                duration_ex = None
+            eff_crop = self._effective_crop_mode(crop_mode)
+            if raw_w <= 0 or raw_h <= 0 or duration_ms <= 0:
+                meta_ex = None
+                wh_from_meta = raw_w <= 0 or raw_h <= 0
                 try:
                     from android.media import MediaExtractor, MediaFormat
-                    duration_ex = MediaExtractor()
-                    if isinstance(source, str):
-                        duration_ex.setDataSource(source)
-                    else:
-                        duration_ex.setDataSource(activity, source, None)
-                    for duration_idx in range(int(duration_ex.getTrackCount())):
-                        duration_fmt = duration_ex.getTrackFormat(duration_idx)
-                        duration_mime = str(
-                            duration_fmt.getString(MediaFormat.KEY_MIME) or ""
-                        )
-                        if duration_mime.startswith("video/") and duration_fmt.containsKey(MediaFormat.KEY_DURATION):
-                            duration_ms = max(0, int(duration_fmt.getLong(MediaFormat.KEY_DURATION)) // 1000)
-                            break
+                    meta_ex = MediaExtractor()
+                    self._set_media_data_source(meta_ex, activity, source, is_extractor=True)
+                    for meta_idx in range(int(meta_ex.getTrackCount())):
+                        meta_fmt = meta_ex.getTrackFormat(meta_idx)
+                        meta_mime = str(meta_fmt.getString(MediaFormat.KEY_MIME) or "")
+                        if not meta_mime.startswith("video/"):
+                            continue
+                        if raw_w <= 0 and meta_fmt.containsKey(MediaFormat.KEY_WIDTH):
+                            raw_w = int(meta_fmt.getInteger(MediaFormat.KEY_WIDTH))
+                        if raw_h <= 0 and meta_fmt.containsKey(MediaFormat.KEY_HEIGHT):
+                            raw_h = int(meta_fmt.getInteger(MediaFormat.KEY_HEIGHT))
+                        if duration_ms <= 0 and meta_fmt.containsKey(MediaFormat.KEY_DURATION):
+                            duration_ms = max(0, int(meta_fmt.getLong(MediaFormat.KEY_DURATION)) // 1000)
+                        if meta_fmt.containsKey(MediaFormat.KEY_ROTATION):
+                            rot = int(meta_fmt.getInteger(MediaFormat.KEY_ROTATION)) % 360
+                        break
                 except Exception:
                     pass
                 finally:
-                    if duration_ex is not None:
+                    if meta_ex is not None:
                         try:
-                            duration_ex.release()
+                            meta_ex.release()
                         except Exception:
                             pass
+                if wh_from_meta and rot in (90, 270):
+                    raw_w, raw_h = raw_h, raw_w
             if is_webm and self._is_valid_ready_webm(
-                activity, source, raw_w, raw_h, duration_ms, is_emoji_pack
+                activity, source, raw_w, raw_h, duration_ms, is_emoji_pack, allow_long=want_keep_long, crop_mode=eff_crop
             ):
                 _check_cancel()
                 orig_bytes = self._read_source_bytes(activity, source)
                 _check_cancel()
                 if orig_bytes and len(orig_bytes) <= max_bytes:
                     _report(1.0, _l("Готовый WebM-стикер", 'WebM sticker ready'))
-                    return (
-                        orig_bytes,
-                        raw_w,
-                        raw_h,
-                        duration_ms / 1000.0,
-                        first_bmp,
-                        None,
-                    )
+                    if duration_ms > 3000:
+                        patched, ok = _patch_webm_duration(orig_bytes, SPOOF_REPORTED_DURATION_SEC)
+                        if ok:
+                            return patched, raw_w, raw_h, SPOOF_REPORTED_DURATION_SEC, first_bmp, None
+                    else:
+                        return orig_bytes, raw_w, raw_h, duration_ms / 1000.0, first_bmp, None
 
             src_dur_sec = (duration_ms / 1000.0) if duration_ms > 0 else 3.0
             max_dur_sec = MAX_VIDEO_STICKER_DURATION_MS / 1000.0
-            out_dur = min(max(0.3, src_dur_sec), max_dur_sec)
+            is_keep_long = want_keep_long and (src_dur_sec > max_dur_sec)
+            max_keep_sec = (MAX_SPOOF_EMOJI_DURATION_MS if is_emoji_pack else MAX_SPOOF_VIDEO_DURATION_MS) / 1000.0
+            out_dur = min(max(0.3, src_dur_sec), max_keep_sec if is_keep_long else max_dur_sec)
             clip_ms = int(round(out_dur * 1000.0))
-            max_bytes = MAX_VIDEO_EMOJI_BYTES if is_emoji_pack else MAX_VIDEO_STICKER_BYTES
-            target_w, target_h = _calc_video_target_size(raw_w, raw_h, is_emoji_pack)
+            eff_crop = self._effective_crop_mode(crop_mode)
+            target_w, target_h = _calc_video_target_size(raw_w, raw_h, is_emoji_pack, eff_crop)
 
             target_fps = (
                 min(VIDEO_STICKER_FPS, max(12, int(round(src_fps))))
                 if src_fps > 0
                 else VIDEO_STICKER_FPS
             )
-            if use_speed_up and src_dur_sec > max_dur_sec:
+            if is_keep_long:
+                sample_span_ms = None
+                if out_dur > 7.0:
+                    target_fps = min(target_fps, 12 if is_emoji_pack else 15)
+                elif out_dur > 4.5:
+                    target_fps = min(target_fps, 14 if is_emoji_pack else 18)
+                else:
+                    target_fps = min(target_fps, 16 if is_emoji_pack else 20)
+            elif use_speed_up and src_dur_sec > max_dur_sec:
                 sample_span_ms = int(round(src_dur_sec * 1000.0))
             else:
                 sample_span_ms = None
@@ -4469,13 +4962,15 @@ class StickerPackManagerPlugin(BasePlugin):
             _check_cancel()
             raw_target_br = int((max_bytes * 0.82 * 8.0) / max(0.35, out_dur))
             max_br = 180_000 if is_emoji_pack else 1_150_000
-            min_br = 36_000 if is_emoji_pack else 220_000
+            min_br = (22_000 if is_emoji_pack else 45_000) if is_keep_long else (36_000 if is_emoji_pack else 220_000)
             cur_br = min(max_br, max(min_br, raw_target_br))
             cur_fps = target_fps
             last_bytes = None
             last_err = None
-            use_mediacodec_decode = is_webm or duration_unknown
-            for attempt in range(2):
+            use_mediacodec_decode = is_webm or duration_ms <= 0
+            retriever_failed = False
+            force_sw_encoder = None
+            for attempt in range(3):
                 _check_cancel()
                 p_lbl = "" if attempt == 0 else _l(f"резервное сжатие {attempt + 1}", f"fallback compression {attempt + 1}")
                 bitmap_iter = None
@@ -4484,7 +4979,7 @@ class StickerPackManagerPlugin(BasePlugin):
                     n_f = max(
                         2,
                         min(
-                            int(cur_fps * 3),
+                            (int(cur_fps * (MAX_SPOOF_EMOJI_DURATION_MS / 1000.0)) + 2) if is_keep_long and is_emoji_pack else ((int(cur_fps * (MAX_SPOOF_VIDEO_DURATION_MS / 1000.0)) + 2) if is_keep_long else int(cur_fps * 3)),
                             int(round((clip_ms / 1000.0) * cur_fps)),
                         ),
                     )
@@ -4512,26 +5007,43 @@ class StickerPackManagerPlugin(BasePlugin):
                     sample_span_ms=sample_span_ms,
                     bitmap_iter=bitmap_iter,
                     max_bytes=max_bytes,
+                    force_sw_encoder=force_sw_encoder,
+                    allow_long=is_keep_long,
+                    crop_mode=eff_crop,
                 )
                 if _cancelled() or _is_cancelled_err(err):
                     return None, 0, 0, 0.0, first_bmp, _l("Операция отменена", 'Operation canceled')
                 if err:
                     last_err = err
+                    if not use_mediacodec_decode and not retriever_failed:
+                        use_mediacodec_decode = True
+                        retriever_failed = True
+                        continue
                     if use_mediacodec_decode:
                         use_mediacodec_decode = False
                         continue
+                    force_sw_encoder = not bool(force_sw_encoder) if force_sw_encoder is not None else True
                     cur_br = max(28_000 if is_emoji_pack else 45_000, int(cur_br * 0.72))
                     continue
                 last_bytes = data
                 if data is not None and len(data) <= max_bytes:
                     _report(1.0, _l("Видео: готово", 'Video: ready'))
+                    if is_keep_long:
+                        patched, ok = _patch_webm_duration(data, SPOOF_REPORTED_DURATION_SEC)
+                        if not ok:
+                            return None, 0, 0, 0.0, first_bmp, _l("Не удалось подменить длительность в заголовке WebM", "Failed to patch duration in WebM header")
+                        return patched, target_w, target_h, SPOOF_REPORTED_DURATION_SEC, first_bmp, None
                     return data, target_w, target_h, out_dur, first_bmp, None
                 if data is not None and len(data) > max_bytes:
                     cur_br = max(
                         28_000 if is_emoji_pack else 45_000,
-                        int(cur_br * 0.85 * max_bytes / float(len(data))),
+                        int(cur_br * 0.78 * max_bytes / float(len(data))),
                     )
-                    cur_fps = min(15 if is_emoji_pack else 18, cur_fps)
+                    if is_keep_long:
+                        cur_br = max(20_000 if is_emoji_pack else 32_000, cur_br)
+                        cur_fps = max(8, int(cur_fps * 0.75))
+                    else:
+                        cur_fps = min(12 if is_emoji_pack else 14, cur_fps)
 
             if last_bytes is not None and len(last_bytes) > max_bytes:
                 return (
@@ -4570,7 +5082,8 @@ class StickerPackManagerPlugin(BasePlugin):
         seen_lock: Optional[threading.Lock] = None,
         meta_out: Optional[Dict[str, Any]] = None,
         is_emoji_pack: bool = False,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ) -> Tuple[Optional[Any], Optional[str]]:
         def _check_cancel():
             if cancel_flag is not None and cancel_flag.is_set():
@@ -4584,34 +5097,36 @@ class StickerPackManagerPlugin(BasePlugin):
 
         try:
             _check_cancel()
-            if isinstance(source, str) and source.lower().startswith("content://"):
-                from android.net import Uri
-
-                source = Uri.parse(source)
+            source = self._normalize_media_source(source)
             _check_cancel()
             first_bmp = None
             is_video = self._is_video_source(activity, source)
             acquired = False
             try:
-                while not acquired:
-                    _check_cancel()
-                    acquired = self._video_encode_lock.acquire(timeout=0.05)
-                _check_cancel()
                 if is_video:
+                    while not acquired:
+                        _check_cancel()
+                        acquired = self._video_encode_lock.acquire(timeout=0.05)
+                    _check_cancel()
                     webm_bytes, w, h, dur_sec, first_bmp, vid_err = self._convert_video_to_sticker_webm(
                         activity, source, cancel_flag=cancel_flag,
                         on_progress=(lambda f, msg: _report(0.05 + f * 0.77, msg)) if on_progress is not None else None,
                         is_emoji_pack=is_emoji_pack,
-                        speed_up=speed_up,
+                        long_mode=long_mode,
+                        crop_mode=crop_mode,
                     )
                     media_err = vid_err
                     is_animated = True
                 else:
+                    if acquired:
+                        self._video_encode_lock.release()
+                        acquired = False
                     is_animated, webm_bytes, w, h, dur_sec, first_bmp, media_err = self._try_convert_animated_image_to_webm(
                         activity, source, cancel_flag=cancel_flag,
                         on_progress=(lambda f, msg: _report(0.05 + f * 0.77, msg)) if on_progress is not None else None,
                         is_emoji_pack=is_emoji_pack,
-                        speed_up=speed_up,
+                        long_mode=long_mode,
+                        crop_mode=crop_mode,
                     )
                 _check_cancel()
                 if is_animated:
@@ -4690,7 +5205,7 @@ class StickerPackManagerPlugin(BasePlugin):
                         meta_out["emoji"] = sticker_emoji
                 _report(0.68, _l("Сжатие в WebP...", 'Compressing to WebP...'))
                 webp_bytes, w, h = self._convert_bitmap_to_sticker_webp(
-                    bmp, is_emoji_pack=is_emoji_pack
+                    bmp, is_emoji_pack=is_emoji_pack, crop_mode=crop_mode
                 )
                 _check_cancel()
             except Exception as exc:
@@ -4716,7 +5231,7 @@ class StickerPackManagerPlugin(BasePlugin):
             )
             _check_cancel()
             if up_err or inp_doc is None:
-                return None, up_err or _l("Ошибка загрузки", 'Loading error')
+                return None, up_err or _l("Ошибка загрузки", 'Upload error')
 
             item = _tl_new("TL_inputStickerSetItem")
             item.document = inp_doc
@@ -4741,7 +5256,8 @@ class StickerPackManagerPlugin(BasePlugin):
         seen_dups: Optional[List[Any]] = None,
         seen_lock: Optional[threading.Lock] = None,
         is_emoji_pack: bool = False,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ):
         """
         Pipeline preparation (decoding, ML Kit, compression, uploadMedia) in a pool
@@ -4768,7 +5284,8 @@ class StickerPackManagerPlugin(BasePlugin):
                 seen_lock=seen_lock,
                 meta_out=meta,
                 is_emoji_pack=is_emoji_pack,
-                speed_up=speed_up,
+                long_mode=long_mode,
+                crop_mode=crop_mode,
             )
             yield idx, item, err, meta
             return
@@ -4796,7 +5313,8 @@ class StickerPackManagerPlugin(BasePlugin):
                 seen_lock=seen_lock,
                 meta_out=meta,
                 is_emoji_pack=is_emoji_pack,
-                speed_up=speed_up,
+                long_mode=long_mode,
+                crop_mode=crop_mode,
             )
             return item, err, meta
 
@@ -4903,6 +5421,7 @@ class StickerPackManagerPlugin(BasePlugin):
         account: Optional[int] = None,
         on_success_fn: Optional[Callable[[Any, Any], None]] = None,
         on_retry_fn: Optional[Callable[[Any, str], Optional[Any]]] = None,
+        max_workers: int = 1,
     ):
         """
         Universal batch executor for TL requests with progress,
@@ -4988,6 +5507,11 @@ class StickerPackManagerPlugin(BasePlugin):
                             )
 
                     if err:
+                        flood_wait = _parse_flood_wait(str(err))
+                        if flood_wait is not None and flood_wait > 300:
+                            self.logger.warning(f"{title}: long FLOOD_WAIT {flood_wait}s")
+                            errors += 1
+                            break
                         if self._cancel_batch_flag.is_set():
                             break
                         self.logger.warning(f"{title} failed ({idx + 1}/{total}): {err}")
@@ -5002,8 +5526,9 @@ class StickerPackManagerPlugin(BasePlugin):
                                 pass
 
                     if idx + 1 < total and not self._cancel_batch_flag.is_set():
-                        delay = 0.55 if hit_flood else (0.35 if idx >= 45 else 0.14)
-                        time.sleep(delay)
+                        delay = 0.55 if hit_flood else (0.35 if idx >= 55 else (0.20 if idx >= 35 else 0.0))
+                        if delay > 0.0:
+                            time.sleep(delay)
 
                 self._set_progress_state(progress, _l("Завершение...", 'Finishing...'), 100)
                 if last_resp is not None:
@@ -5168,8 +5693,9 @@ class StickerPackManagerPlugin(BasePlugin):
                 return cached, None
 
         sets: List[Any] = []
+        seen_ids = set()
         offset_id = 0
-        while True:
+        for _page in range(50):
             req = _tl_new("TL_messages_getMyStickers")
             req.offset_id = offset_id
             req.limit = 100
@@ -5177,35 +5703,33 @@ class StickerPackManagerPlugin(BasePlugin):
             if err:
                 return [], err
             batch = getattr(resp, "sets", None)
-            if not batch or batch.size() == 0:
+            batch_size = int(batch.size()) if batch is not None else 0
+            if batch_size == 0:
                 break
             last_id = offset_id
-            for i in range(batch.size()):
+            added_in_batch = 0
+            for i in range(batch_size):
                 cov = batch.get(i)
                 st = getattr(cov, "set", None)
-                if st is not None:
-                    sets.append(st)
-                    last_id = st.id
-                    self._pack_covered[int(st.id)] = cov
-                    thumb_doc_id = int(getattr(st, "thumb_document_id", 0) or 0)
-                    cover_doc = None
-                    covers = getattr(cov, "covers", None)
-                    if covers is None or covers.size() == 0:
-                        covers = getattr(cov, "documents", None)
-                    if covers is not None and covers.size() > 0:
-                        if thumb_doc_id:
-                            for j in range(covers.size()):
-                                c_doc = covers.get(j)
-                                if int(getattr(c_doc, "id", 0) or 0) == thumb_doc_id:
-                                    cover_doc = c_doc
-                                    break
-                        if cover_doc is None:
-                            cover_doc = covers.get(0)
-                    if cover_doc is None:
-                        cover_doc = getattr(cov, "cover", None)
-                    if cover_doc is not None:
-                        self._pack_covers[int(st.id)] = cover_doc
-            if batch.size() < 100 or last_id == offset_id:
+                if st is None:
+                    continue
+                sid = int(st.id)
+                last_id = st.id
+                if sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                sets.append(st)
+                added_in_batch += 1
+                self._pack_covered[sid] = cov
+                cover_doc = self._extract_pack_cover_doc(st, cov)
+                if cover_doc is not None:
+                    self._pack_covers[sid] = cover_doc
+            total_count = int(getattr(resp, "count", 0) or 0)
+            if (
+                added_in_batch == 0
+                or last_id == offset_id
+                or (total_count > 0 and len(sets) >= total_count)
+            ):
                 break
             offset_id = last_id
 
@@ -5619,6 +6143,9 @@ class StickerPackManagerPlugin(BasePlugin):
         return listener
 
     def _set_sheet_back_handler(self, sheet: Any, on_back: Callable[[], None]):
+        old = getattr(sheet, "_spm_back_listener", None)
+        if old in self._active_sheet_listeners:
+            self._active_sheet_listeners.remove(old)
         kl = _BackKeyListener(on_back)
         self._active_sheet_listeners.append(kl)
         try:
@@ -5628,24 +6155,51 @@ class StickerPackManagerPlugin(BasePlugin):
             pass
         return kl
 
-    def _create_grid_anim_controller(self, scroll: Any, is_closed_fn: Callable[[], bool]):
-        controller = {"rows_thumbs": [], "active_rows": set(), "anim_gen": 0, "row_h": 0}
+    def _create_grid_anim_controller(self, scroll: Any, is_closed_fn: Callable[[], bool], resume_delay_ms: int = 60):
+        controller = {"entries": [], "active_rows": set(), "anim_gen": 0, "row_h": 0}
 
         def _set_row(row_index: int, active: bool):
-            thumbs = controller["rows_thumbs"][row_index] if 0 <= row_index < len(controller["rows_thumbs"]) else []
+            if row_index < 0 or row_index >= len(controller["entries"]):
+                return
+            _row, thumbs = controller["entries"][row_index]
             for thumb in thumbs:
                 try:
-                    receiver = thumb.getImageReceiver()
-                    if receiver is None:
+                    rec = thumb.getImageReceiver()
+                    if rec is None:
                         continue
-                    if hasattr(receiver, "setAllowStartAnimation"):
-                        receiver.setAllowStartAnimation(bool(active))
-                    if hasattr(receiver, "setAllowStartLottieAnimation"):
-                        receiver.setAllowStartLottieAnimation(bool(active))
-                    if active and hasattr(receiver, "startAnimation"):
-                        receiver.startAnimation()
-                    elif not active and hasattr(receiver, "stopAnimation"):
-                        receiver.stopAnimation()
+                    if hasattr(rec, "setAllowStartAnimation"):
+                        rec.setAllowStartAnimation(bool(active))
+                    if hasattr(rec, "setAllowStartLottieAnimation"):
+                        rec.setAllowStartLottieAnimation(bool(active))
+                    if active:
+                        if hasattr(rec, "startAnimation"):
+                            rec.startAnimation()
+                        try:
+                            anim = rec.getAnimation() if hasattr(rec, "getAnimation") else None
+                            if anim is not None and hasattr(anim, "isRunning") and not anim.isRunning() and hasattr(anim, "start"):
+                                anim.start()
+                        except Exception:
+                            pass
+                        try:
+                            lottie = rec.getLottieAnimation() if hasattr(rec, "getLottieAnimation") else None
+                            if lottie is not None and hasattr(lottie, "isRunning") and not lottie.isRunning() and hasattr(lottie, "start"):
+                                lottie.start()
+                        except Exception:
+                            pass
+                        try:
+                            thumb.invalidate()
+                        except Exception:
+                            pass
+                    else:
+                        if hasattr(rec, "stopAnimation"):
+                            rec.stopAnimation()
+                        for getter in ("getAnimation", "getLottieAnimation"):
+                            try:
+                                obj = getattr(rec, getter)() if hasattr(rec, getter) else None
+                                if obj is not None and hasattr(obj, "isRunning") and obj.isRunning() and hasattr(obj, "stop"):
+                                    obj.stop()
+                            except Exception:
+                                pass
                 except Exception:
                     pass
             if active:
@@ -5656,52 +6210,79 @@ class StickerPackManagerPlugin(BasePlugin):
         def visible_range():
             try:
                 sy = max(0, int(scroll.getScrollY()))
-                h = max(1, int(scroll.getHeight()))
+                sh = max(_dp(360), int(scroll.getHeight() or 0))
                 rh = max(1, int(controller["row_h"] or _dp(78)))
-                return max(0, sy // rh - 1), min(
-                    len(controller["rows_thumbs"]) - 1, (sy + h) // rh + 1
-                )
+                pad = rh
+                visible_set = set()
+                for i, (row_view, _thumbs) in enumerate(controller["entries"]):
+                    if row_view is not None and int(row_view.getHeight()) > 0:
+                        top = float(row_view.getTop()) + float(row_view.getTranslationY())
+                        bottom = top + float(row_view.getHeight())
+                    else:
+                        top = float(i * rh)
+                        bottom = top + float(rh)
+                    if bottom >= (sy - pad) and top <= (sy + sh + pad):
+                        visible_set.add(i)
+                return visible_set
             except Exception:
-                return (0, len(controller["rows_thumbs"]) - 1)
+                return set(range(len(controller["entries"])))
 
         def activate_visible_now():
             if is_closed_fn():
                 return
-            first, last = visible_range()
+            vis = visible_range()
             for idx in list(controller["active_rows"]):
-                if idx < first or idx > last:
+                if idx not in vis:
                     _set_row(idx, False)
-            for idx in range(first, last + 1):
-                _set_row(idx, True)
+            for idx in vis:
+                if idx not in controller["active_rows"]:
+                    _set_row(idx, True)
+
+        def schedule_post_layout():
+            run_on_ui_thread(activate_visible_now, 80)
 
         def on_scroll(_sy=0):
             if is_closed_fn():
                 return
-            first, last = visible_range()
+            vis = visible_range()
             for idx in list(controller["active_rows"]):
-                if idx < first or idx > last:
+                if idx not in vis:
                     _set_row(idx, False)
+            if resume_delay_ms <= 0:
+                for idx in vis:
+                    if idx not in controller["active_rows"]:
+                        _set_row(idx, True)
+                return
             controller["anim_gen"] += 1
             generation = controller["anim_gen"]
             def delayed():
                 if generation == controller["anim_gen"] and not is_closed_fn():
                     activate_visible_now()
-            run_on_ui_thread(delayed, 120)
+            run_on_ui_thread(delayed, resume_delay_ms)
+
+        def add_row(thumbs, row_view=None):
+            controller["entries"].append((row_view, list(thumbs or [])))
+
+        def pop_last_row():
+            if controller["entries"]:
+                last_idx = len(controller["entries"]) - 1
+                _set_row(last_idx, False)
+                controller["active_rows"].discard(last_idx)
+                controller["entries"].pop()
 
         def reset(row_h=None):
             controller["anim_gen"] += 1
             for idx in list(controller["active_rows"]):
                 _set_row(idx, False)
-            controller["rows_thumbs"] = []
+            controller["entries"] = []
             controller["active_rows"] = set()
             controller["row_h"] = int(row_h or _dp(78))
 
-        def add_row(thumbs):
-            controller["rows_thumbs"].append(list(thumbs or []))
-
         controller.update({"visible_range": visible_range, "on_scroll": on_scroll,
-                           "activate_visible_now": activate_visible_now, "reset": reset,
-                           "add_row": add_row})
+                           "activate_visible_now": activate_visible_now,
+                           "schedule_post_layout": schedule_post_layout,
+                           "add_row": add_row, "pop_last_row": pop_last_row,
+                           "reset": reset})
         return controller
 
     def _bind_scroll_swipe_guard(
@@ -5713,27 +6294,36 @@ class StickerPackManagerPlugin(BasePlugin):
         try:
             sheet._spm_has_scroll_guard = True
             sheet.setCanDismissWithSwipe(False)
-            last_state = {"scroll_ts": 0.0}
+            last_state = {"scroll_ts": 0.0, "pending": False}
             if Build.VERSION.SDK_INT >= 23:
                 def _on_scroll_changed(sy):
-                    sy = int(sy)
-                    if on_scroll is not None:
-                        now = time.monotonic()
-                        if now - last_state["scroll_ts"] >= 0.10:
-                            last_state["scroll_ts"] = now
-                            on_scroll(sy)
-
+                    if on_scroll is None:
+                        return
+                    now = time.monotonic()
+                    if now - last_state["scroll_ts"] >= 0.08:
+                        last_state["scroll_ts"] = now
+                        last_state["pending"] = False
+                        on_scroll(int(sy))
+                    elif not last_state["pending"]:
+                        last_state["pending"] = True
+                        def _flush():
+                            last_state["pending"] = False
+                            last_state["scroll_ts"] = time.monotonic()
+                            try:
+                                if sheet.isShowing():
+                                    on_scroll(int(scroll.getScrollY()))
+                            except Exception:
+                                pass
+                        run_on_ui_thread(_flush, 90)
                 sl = _ScrollChangeListener(_on_scroll_changed)
                 self._active_sheet_listeners.append(sl)
                 sheet._spm_scroll_listener = sl
                 scroll.setOnScrollChangeListener(sl)
-
             def _touch(_view, event):
                 action = int(event.getActionMasked())
                 if action == MotionEvent.ACTION_UP and on_scroll is not None:
                     on_scroll(int(scroll.getScrollY()))
                 return False
-
             touch = _TouchListener(_touch)
             self._active_sheet_listeners.append(touch)
             sheet._spm_scroll_touch_listener = touch
@@ -5765,7 +6355,13 @@ class StickerPackManagerPlugin(BasePlugin):
         try:
             for s in reversed(list(self._open_sheets)):
                 try:
-                    if not s.isShowing() or s.getContainer() is None:
+                    is_dismissed = False
+                    if hasattr(s, "isDismissed"):
+                        try:
+                            is_dismissed = bool(s.isDismissed())
+                        except Exception:
+                            is_dismissed = False
+                    if is_dismissed or not s.isShowing() or s.getContainer() is None:
                         self._unregister_sheet(s)
                         continue
                     container = s.getContainer()
@@ -6321,6 +6917,8 @@ class StickerPackManagerPlugin(BasePlugin):
         if not activity:
             return
 
+        list_state = {"closed": False, "render_gen": 0}
+
         if self.get_setting("sort_recent_packs", True) and len(sets) > 1:
             sets = self._cache.sort_packs_by_usage(sets)
 
@@ -6328,8 +6926,6 @@ class StickerPackManagerPlugin(BasePlugin):
         text_color = _theme_color("key_dialogTextBlack", "#222222")
         sub_color = _theme_color("key_dialogTextGray2", "#8E8E93")
         accent_color = _theme_color("key_dialogButton", "#3390EC")
-        chip_bg = _theme_color("key_windowBackgroundGray", "#EFEFEF")
-
         search_et = None
         if show_search:
             sheet, root = self._create_native_sheet(
@@ -6393,6 +6989,16 @@ class StickerPackManagerPlugin(BasePlugin):
             )
 
         if not sets and not show_create_row:
+            if extra_top_row is not None:
+                et_title, et_sub, et_icons, et_action = extra_top_row
+                extra_row = self._make_sheet_row(
+                    activity,
+                    et_title,
+                    lambda: (self._unregister_sheet(sheet), sheet.dismiss(), self._safe_ui(et_action, 50)),
+                    subtext=et_sub,
+                    icon_names=et_icons,
+                )
+                root.addView(extra_row, _lp_linear())
             msg_tv = TextView(activity)
             msg_tv.setText(empty_message or _l("Стикерпаков пока нет.", 'There are no sticker packs yet.'))
             msg_tv.setTextColor(sub_color)
@@ -6405,13 +7011,15 @@ class StickerPackManagerPlugin(BasePlugin):
             list_box.setOrientation(LinearLayout.VERTICAL)
 
             def _render_pack_rows(query: str = ""):
+                list_state["render_gen"] += 1
+                my_gen = list_state["render_gen"]
                 list_box.removeAllViews()
                 q = query.strip().lower()
                 if show_create_row and on_create is not None and not q:
                     create_row = self._make_sheet_row(
                         activity,
                         _l("Создать новый стикерпак", 'Create a new sticker pack'),
-                        lambda: (sheet.dismiss(), self._safe_ui(on_create, 50)),
+                        lambda: (self._unregister_sheet(sheet), sheet.dismiss(), self._safe_ui(on_create, 50)),
                         subtext=_l("Собрать новый пак с нуля", 'Build a new pack from scratch'),
                         icon_names=("msg_add", "msg_sticker"),
                     )
@@ -6421,21 +7029,18 @@ class StickerPackManagerPlugin(BasePlugin):
                     extra_row = self._make_sheet_row(
                         activity,
                         et_title,
-                        lambda: (sheet.dismiss(), self._safe_ui(et_action, 50)),
+                        lambda: (self._unregister_sheet(sheet), sheet.dismiss(), self._safe_ui(et_action, 50)),
                         subtext=et_sub,
                         icon_names=et_icons,
                     )
                     list_box.addView(extra_row, _lp_linear())
 
-                shown = 0
-                for st in sets:
-                    if (
-                        q
-                        and q not in str(st.title).lower()
-                        and q not in str(st.short_name).lower()
-                    ):
-                        continue
-                    shown += 1
+                matching = [
+                    st for st in sets
+                    if not q or (q in str(st.title).lower() or q in str(st.short_name).lower())
+                ]
+
+                def _add_pack_row(st: Any):
                     cover = self._pack_covers.get(int(st.id))
                     kind = (
                         _l("Эмодзи-пак", 'Emoji pack')
@@ -6445,7 +7050,7 @@ class StickerPackManagerPlugin(BasePlugin):
                     row = self._make_sheet_row(
                         activity,
                         str(st.title),
-                        lambda s=st: (sheet.dismiss(), self._safe_ui(lambda: on_select(s), 50)),
+                        lambda selected=st: (self._unregister_sheet(sheet), sheet.dismiss(), self._safe_ui(lambda: on_select(selected), 50)),
                         subtext=f"{st.count}/{self._get_pack_limit(st)} · /{st.short_name} · {kind}",
                         icon_names=("msg_sticker",),
                         cover_doc=cover,
@@ -6453,7 +7058,19 @@ class StickerPackManagerPlugin(BasePlugin):
                     )
                     list_box.addView(row, _lp_linear())
 
-                if q and shown == 0:
+                for st in matching[:20]:
+                    _add_pack_row(st)
+                if len(matching) > 20:
+                    def _append_pack_rows(pos: int):
+                        if list_state["closed"] or my_gen != list_state["render_gen"]:
+                            return
+                        end_pos = min(len(matching), pos + 20)
+                        for st in matching[pos:end_pos]:
+                            _add_pack_row(st)
+                        if end_pos < len(matching):
+                            run_on_ui_thread(lambda: _append_pack_rows(end_pos), 16)
+                    run_on_ui_thread(lambda: _append_pack_rows(20), 16)
+                elif q and not matching:
                     empty_tv = TextView(activity)
                     empty_tv.setText(_l("Ничего не найдено", 'Nothing found'))
                     empty_tv.setTextColor(sub_color)
@@ -6533,24 +7150,18 @@ class StickerPackManagerPlugin(BasePlugin):
 
             self._active_sheet_listeners.extend(search_listeners)
 
-        if search_et is not None or on_cancel is not None:
-            def _on_pack_list_dismiss():
-                self._unregister_sheet(sheet)
-                if search_et is not None:
-                    try:
-                        AndroidUtilities.hideKeyboard(search_et)
-                    except Exception:
-                        pass
-                    for listener in search_listeners:
-                        if listener in self._active_sheet_listeners:
-                            self._active_sheet_listeners.remove(listener)
-                if dismiss_listener in self._active_sheet_listeners:
-                    self._active_sheet_listeners.remove(dismiss_listener)
-
-            dismiss_listener = _DismissListener(_on_pack_list_dismiss)
-            self._active_sheet_listeners.append(dismiss_listener)
-            sheet.setOnDismissListener(dismiss_listener)
-
+        def _on_pack_list_dismiss():
+            list_state["closed"] = True
+            list_state["render_gen"] += 1
+            if search_et is not None:
+                try:
+                    AndroidUtilities.hideKeyboard(search_et)
+                except Exception:
+                    pass
+                for listener in search_listeners:
+                    if listener in self._active_sheet_listeners:
+                        self._active_sheet_listeners.remove(listener)
+        self._set_sheet_dismiss_handler(sheet, _on_pack_list_dismiss)
         if on_cancel is not None:
             self._set_sheet_back_handler(sheet, _close_pack_list)
         sheet.show()
@@ -6899,13 +7510,9 @@ class StickerPackManagerPlugin(BasePlugin):
         root.addView(btn_row, _lp_linear(top_dp=10))
 
         def _on_sheet_dismiss():
-            self._unregister_sheet(sheet)
-            if dismiss_listener in self._active_sheet_listeners:
-                self._active_sheet_listeners.remove(dismiss_listener)
+            pass
 
-        dismiss_listener = _DismissListener(_on_sheet_dismiss)
-        self._active_sheet_listeners.append(dismiss_listener)
-        sheet.setOnDismissListener(dismiss_listener)
+        self._set_sheet_dismiss_handler(sheet, _on_sheet_dismiss)
         self._set_sheet_back_handler(sheet, _go_back)
         sheet.show()
 
@@ -6952,7 +7559,8 @@ class StickerPackManagerPlugin(BasePlugin):
             activity, title=_l("Иконка эмодзи-пака", 'Emoji pack icon'), subtitle=str(set_obj.title)
         )
         scroll = self._create_scroll_view(activity)
-        self._bind_scroll_swipe_guard(sheet, scroll)
+        anim_ctrl = self._create_grid_anim_controller(scroll, lambda: state["closed"], resume_delay_ms=0)
+        self._bind_scroll_swipe_guard(sheet, scroll, on_scroll=anim_ctrl["on_scroll"])
         grid = LinearLayout(activity)
         grid.setOrientation(LinearLayout.VERTICAL)
         scroll.addView(grid, _lp_frame())
@@ -6972,10 +7580,8 @@ class StickerPackManagerPlugin(BasePlugin):
             )
 
         def _on_dismiss():
+            anim_ctrl["reset"]()
             state["closed"] = True
-            self._unregister_sheet(sheet)
-            if dismiss_listener in self._active_sheet_listeners:
-                self._active_sheet_listeners.remove(dismiss_listener)
 
         def _add_rows(limit: int):
             if state["closed"]:
@@ -7037,10 +7643,10 @@ class StickerPackManagerPlugin(BasePlugin):
             self._make_sheet_button(activity, _l("Отмена", 'Cancel'), _go_back, primary=False),
             _lp_linear(),
         )
-        dismiss_listener = _DismissListener(_on_dismiss)
-        self._active_sheet_listeners.append(dismiss_listener)
-        sheet.setOnDismissListener(dismiss_listener)
+        self._set_sheet_dismiss_handler(sheet, _on_dismiss)
         self._set_sheet_back_handler(sheet, _go_back)
+        anim_ctrl["activate_visible_now"]()
+        anim_ctrl["schedule_post_layout"]()
         sheet.show()
 
     def _on_pack_avatar_click(self, set_obj: Any, account: Optional[int] = None):
@@ -7051,7 +7657,7 @@ class StickerPackManagerPlugin(BasePlugin):
                 return
             self._run_with_spinner(
                 _l("Загрузка эмодзи-пака", 'Loading emoji pack'),
-                _l("Загрузка эмодзи...", 'Uploading emoji...'),
+                _l("Загрузка эмодзи...", 'Loading emoji...'),
                 lambda: self._fetch_full_stickerset_sync(set_obj, account=account),
                 lambda sp, full_set, err: (
                     sp.dismiss(),
@@ -7138,14 +7744,7 @@ class StickerPackManagerPlugin(BasePlugin):
             ),
             _lp_linear(top_dp=8),
         )
-        def _on_avatar_dismiss():
-            self._unregister_sheet(sheet)
-            if dismiss_listener in self._active_sheet_listeners:
-                self._active_sheet_listeners.remove(dismiss_listener)
-
-        dismiss_listener = _DismissListener(_on_avatar_dismiss)
-        self._active_sheet_listeners.append(dismiss_listener)
-        sheet.setOnDismissListener(dismiss_listener)
+        self._set_sheet_dismiss_handler(sheet, lambda: None)
         self._set_sheet_back_handler(sheet, _go_back)
         sheet.show()
 
@@ -7286,6 +7885,7 @@ class StickerPackManagerPlugin(BasePlugin):
         root.addView(form_scroll, _lp_linear(weight=1.0))
 
         selected_thumb: Dict[str, Any] = {"source": None, "bmp": None}
+        picker_launching = {"done": False}
         pack_type = {"emojis": bool(initial_is_emoji_pack)}
 
         def _update_pack_type_ui():
@@ -7421,6 +8021,9 @@ class StickerPackManagerPlugin(BasePlugin):
         _update_pack_type_ui()
 
         def _pick_icon():
+            if picker_launching["done"]:
+                return
+            picker_launching["done"] = True
             draft_title = _get_edit_text_str(title_et)
             draft_short = _get_edit_text_str(short_et)
             p_nom, p_gen, _it_acc, _it_gen, _it_sg = self._pack_terms(
@@ -7487,6 +8090,9 @@ class StickerPackManagerPlugin(BasePlugin):
                 return
 
             def _proceed_create(validated_short_name: str):
+                if picker_launching["done"]:
+                    return
+                picker_launching["done"] = True
                 try:
                     AndroidUtilities.hideKeyboard(title_et)
                 except Exception:
@@ -7551,10 +8157,7 @@ class StickerPackManagerPlugin(BasePlugin):
                 _proceed_create,
             )
 
-        dismiss_listener = None
-
         def _on_dismiss():
-            self._unregister_sheet(sheet)
             _recycle_bitmap(selected_thumb.get("bmp"))
             selected_thumb["bmp"] = None
             if self._active_create_sheet is sheet:
@@ -7562,9 +8165,7 @@ class StickerPackManagerPlugin(BasePlugin):
             if dismiss_listener in self._active_sheet_listeners:
                 self._active_sheet_listeners.remove(dismiss_listener)
 
-        dismiss_listener = _DismissListener(_on_dismiss)
-        self._active_sheet_listeners.append(dismiss_listener)
-        sheet.setOnDismissListener(dismiss_listener)
+        self._set_sheet_dismiss_handler(sheet, _on_dismiss)
 
         btn_row = LinearLayout(activity)
         btn_row.setOrientation(LinearLayout.HORIZONTAL)
@@ -7672,14 +8273,26 @@ class StickerPackManagerPlugin(BasePlugin):
         local_path: Optional[str] = None,
         thumb_source: Any = None,
         is_emoji_pack: bool = False,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ):
-        if speed_up is None and doc is None and local_path is not None:
-            self._resolve_video_speed_up(
+        if crop_mode is None and doc is None and local_path is not None:
+            self._resolve_media_crop_mode(
                 [local_path],
                 lambda choice: self._create_pack_from_single_source(
                     title, raw_short_name, emoji, account, doc=doc, local_path=local_path,
-                    thumb_source=thumb_source, is_emoji_pack=is_emoji_pack, speed_up=choice
+                    thumb_source=thumb_source, is_emoji_pack=is_emoji_pack,
+                    long_mode=long_mode, crop_mode=choice
+                )
+            )
+            return
+        if long_mode is None and doc is None and local_path is not None:
+            self._resolve_video_long_mode(
+                [local_path],
+                lambda choice: self._create_pack_from_single_source(
+                    title, raw_short_name, emoji, account, doc=doc, local_path=local_path,
+                    thumb_source=thumb_source, is_emoji_pack=is_emoji_pack, long_mode=choice,
+                    crop_mode=crop_mode
                 ),
             )
             return
@@ -7778,7 +8391,8 @@ class StickerPackManagerPlugin(BasePlugin):
                     ),
                     meta_out=meta,
                     is_emoji_pack=is_emoji_pack,
-                    speed_up=speed_up,
+                    long_mode=long_mode,
+                    crop_mode=crop_mode,
                 )
                 if self._cancel_batch_flag.is_set():
                     run_on_ui_thread(
@@ -7853,8 +8467,9 @@ class StickerPackManagerPlugin(BasePlugin):
                 run_on_ui_thread(_finish_single_create)
             except Exception as exc:
                 self.logger.exception("Single create pack failed")
+                err_text = str(exc)
                 run_on_ui_thread(
-                    lambda: (progress.dismiss(), self._notify("error", _l(f"Ошибка: {exc}", f"Error: {exc}")))
+                    lambda m=err_text: (progress.dismiss(), self._notify("error", _l(f"Ошибка: {m}", f"Error: {m}")))
                 )
 
         run_on_queue(_worker, PLUGINS_QUEUE)
@@ -7908,14 +8523,26 @@ class StickerPackManagerPlugin(BasePlugin):
         account: Optional[int] = None,
         thumb_source: Any = None,
         is_emoji_pack: bool = False,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ):
-        if speed_up is None:
-            self._resolve_video_speed_up(
+        if crop_mode is None:
+            self._resolve_media_crop_mode(
                 uris,
                 lambda choice: self._run_batch_create_pack(
                     title, raw_short_name, emoji, uris, account=account,
-                    thumb_source=thumb_source, is_emoji_pack=is_emoji_pack, speed_up=choice
+                    thumb_source=thumb_source, is_emoji_pack=is_emoji_pack,
+                    long_mode=long_mode, crop_mode=choice
+                )
+            )
+            return
+        if long_mode is None:
+            self._resolve_video_long_mode(
+                uris,
+                lambda choice: self._run_batch_create_pack(
+                    title, raw_short_name, emoji, uris, account=account,
+                    thumb_source=thumb_source, is_emoji_pack=is_emoji_pack, long_mode=choice,
+                    crop_mode=crop_mode
                 ),
             )
             return
@@ -7990,7 +8617,8 @@ class StickerPackManagerPlugin(BasePlugin):
                     seen_dups=seen_dups,
                     seen_lock=seen_lock,
                     is_emoji_pack=is_emoji_pack,
-                    speed_up=speed_up,
+                    long_mode=long_mode,
+                    crop_mode=crop_mode,
                 ):
                     if self._cancel_batch_flag.is_set():
                         run_on_ui_thread(
@@ -8224,7 +8852,7 @@ class StickerPackManagerPlugin(BasePlugin):
             req.hash = 0
             resp, err = self._send_request_sync(req, account=account)
             if err or resp is None:
-                return None, err or _l("Не удалось загрузить стикерпак", 'Failed to upload sticker pack')
+                return None, err or _l("Не удалось загрузить стикерпак", 'Failed to load sticker pack')
             docs = getattr(resp, "documents", None)
             if docs is None or docs.size() == 0:
                 return None, _l("В исходном стикерпаке нет стикеров", 'There are no stickers in the source sticker pack')
@@ -8708,13 +9336,23 @@ class StickerPackManagerPlugin(BasePlugin):
         emoji: str,
         uris: List[Any],
         account: Optional[int] = None,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ):
-        if speed_up is None:
-            self._resolve_video_speed_up(
+        if crop_mode is None:
+            self._resolve_media_crop_mode(
                 uris,
                 lambda choice: self._run_batch_add_to_pack(
-                    set_obj, emoji, uris, account=account, speed_up=choice
+                    set_obj, emoji, uris, account=account, long_mode=long_mode, crop_mode=choice
+                ),
+                on_cancel=lambda: self._open_pack_actions_dialog(set_obj, account=account),
+            )
+            return
+        if long_mode is None:
+            self._resolve_video_long_mode(
+                uris,
+                lambda choice: self._run_batch_add_to_pack(
+                    set_obj, emoji, uris, account=account, long_mode=choice, crop_mode=crop_mode
                 ),
                 on_cancel=lambda: self._open_pack_actions_dialog(set_obj, account=account),
             )
@@ -8795,7 +9433,8 @@ class StickerPackManagerPlugin(BasePlugin):
                     seen_dups=seen_dups,
                     seen_lock=seen_lock,
                     is_emoji_pack=is_emoji_pack,
-                    speed_up=speed_up,
+                    long_mode=long_mode,
+                    crop_mode=crop_mode,
                 ):
                     if self._cancel_batch_flag.is_set():
                         break
@@ -9014,13 +9653,23 @@ class StickerPackManagerPlugin(BasePlugin):
         account: Optional[int],
         doc: Any = None,
         local_path: Optional[str] = None,
-        speed_up: Optional[bool] = None,
+        long_mode: Optional[str] = None,
+        crop_mode: Optional[int] = None,
     ):
-        if speed_up is None and doc is None and local_path is not None:
-            self._resolve_video_speed_up(
+        if crop_mode is None and doc is None and local_path is not None:
+            self._resolve_media_crop_mode(
                 [local_path],
                 lambda choice: self._add_single_source_to_pack(
-                    set_obj, account, doc=doc, local_path=local_path, speed_up=choice
+                    set_obj, account, doc=doc, local_path=local_path,
+                    long_mode=long_mode, crop_mode=choice
+                )
+            )
+            return
+        if long_mode is None and doc is None and local_path is not None:
+            self._resolve_video_long_mode(
+                [local_path],
+                lambda choice: self._add_single_source_to_pack(
+                    set_obj, account, doc=doc, local_path=local_path, long_mode=choice, crop_mode=crop_mode
                 ),
             )
             return
@@ -9085,23 +9734,26 @@ class StickerPackManagerPlugin(BasePlugin):
                     ),
                     meta_out=meta,
                     is_emoji_pack=is_emoji_pack,
-                    speed_up=speed_up,
+                    long_mode=long_mode,
+                    crop_mode=crop_mode,
                 )
                 if self._cancel_batch_flag.is_set():
                     run_on_ui_thread(
                         lambda: (
                             progress.dismiss(),
-                            self._notify("info", _l("Добавление отменено", 'Addition canceled')),
+                            self._safe_ui(
+                                lambda: self._notify("info", _l("Добавление отменено", 'Addition canceled')),
+                                80,
+                            ),
                         )
                     )
                     return
                 if prep_err or item is None:
+                    err_msg = prep_err or _l("Не удалось обработать медиа", 'Failed to process media')
                     run_on_ui_thread(
-                        lambda: (
+                        lambda m=err_msg: (
                             progress.dismiss(),
-                            self._notify("error", 
-                                prep_err or _l("Не удалось обработать медиа", 'Failed to process media')
-                            ),
+                            self._safe_ui(lambda msg=m: self._notify("error", msg), 80),
                         )
                     )
                     return
@@ -9114,10 +9766,11 @@ class StickerPackManagerPlugin(BasePlugin):
                     req, account=account, cancel_flag=self._cancel_batch_flag
                 )
                 if err:
+                    err_msg = _l(f"Ошибка добавления: {err}", f"Error adding: {err}")
                     run_on_ui_thread(
-                        lambda: (
+                        lambda m=err_msg: (
                             progress.dismiss(),
-                            self._notify("error", _l(f"Ошибка добавления: {err}", f"Error adding: {err}")),
+                            self._safe_ui(lambda msg=m: self._notify("error", msg), 80),
                         )
                     )
                     return
@@ -9126,17 +9779,24 @@ class StickerPackManagerPlugin(BasePlugin):
                 self._cache_added_sticker_meta(resp, meta)
                 self._refresh_local_stickerset(resp, account=account)
                 self._mark_pack_used(set_obj)
+                ok_msg = _l(f"Стикер добавлен в «{set_obj.title}»", f"Sticker added to «{set_obj.title}»")
                 run_on_ui_thread(
-                    lambda: (
+                    lambda m=ok_msg: (
                         progress.dismiss(),
-                        self._notify("success", _l(f"Стикер добавлен в «{set_obj.title}»", f"Sticker added to «{set_obj.title}»")),
+                        self._safe_ui(lambda msg=m: self._notify("success", msg), 80),
                     )
                 )
             except Exception as exc:
                 self.logger.exception("Single add to pack failed")
                 err_text = str(exc)
                 run_on_ui_thread(
-                    lambda: (progress.dismiss(), self._notify("error", _l(f"Ошибка: {err_text}", f"Error: {err_text}")))
+                    lambda m=err_text: (
+                        progress.dismiss(),
+                        self._safe_ui(
+                            lambda msg=m: self._notify("error", _l(f"Ошибка: {msg}", f"Error: {msg}")),
+                            80,
+                        ),
+                    )
                 )
 
         run_on_queue(_worker, PLUGINS_QUEUE)
@@ -9176,7 +9836,7 @@ class StickerPackManagerPlugin(BasePlugin):
         docs_java = getattr(full_set, "documents", None)
         if not docs_java or docs_java.size() == 0:
             self._notify("info", 
-                _l("В стикерпаке меньше 2 стикеров — сортировка не требуется", "The sticker pack has fewer than 2 stickers — sorting isn't needed")
+                _l("В этом паке пока нет стикеров", "This pack has no stickers yet")
             )
             return
 
@@ -9218,11 +9878,12 @@ class StickerPackManagerPlugin(BasePlugin):
         root.addView(clear_sel_btn, _lp_linear(bottom_dp=6))
 
         scroll = self._create_scroll_view(activity)
+        anim_ctrl = self._create_grid_anim_controller(scroll, lambda: state["closed"], resume_delay_ms=0)
         scroll_host = FrameLayout(activity)
         scroll.addView(scroll_host, _lp_frame())
         sheet_list_h = max(_dp(340), int(AndroidUtilities.displaySize.y * 0.56))
         root.addView(scroll, _lp_linear(height=sheet_list_h, bottom_dp=10))
-        self._bind_scroll_swipe_guard(sheet, scroll)
+        self._bind_scroll_swipe_guard(sheet, scroll, on_scroll=anim_ctrl["on_scroll"])
 
         item_views: Dict[int, View] = {}
         info_views: Dict[int, TextView] = {}
@@ -9972,11 +10633,12 @@ class StickerPackManagerPlugin(BasePlugin):
                     )
                 except Exception as exc:
                     self.logger.exception("Similarity sort failed")
+                    err_text = str(exc)
                     run_on_ui_thread(
-                        lambda: (
+                        lambda m=err_text: (
                             state.__setitem__("busy", False),
                             _refresh_status(),
-                            self._notify("error", _l(f"Ошибка сортировки: {exc}", f"Sorting error: {exc}")),
+                            self._notify("error", _l(f"Ошибка сортировки: {m}", f"Sorting error: {m}")),
                         )
                     )
                 finally:
@@ -10017,15 +10679,13 @@ class StickerPackManagerPlugin(BasePlugin):
         _rebuild_view()
 
         def _on_sorter_dismiss():
-            self._unregister_sheet(sheet)
+            anim_ctrl["reset"]()
             state["closed"] = True
             state["render_gen"] += 1
             _finish_drag()
             self._active_sorter_listeners = []
 
-        dismiss_listener = _DismissListener(_on_sorter_dismiss)
-        self._active_sorter_listeners.append(dismiss_listener)
-        sheet.setOnDismissListener(dismiss_listener)
+        self._set_sheet_dismiss_handler(sheet, _on_sorter_dismiss)
 
         def _on_save():
             _finish_drag()
@@ -10061,6 +10721,8 @@ class StickerPackManagerPlugin(BasePlugin):
         )
         root.addView(btn_row, _lp_linear())
         self._set_sheet_back_handler(sheet, _on_cancel)
+        anim_ctrl["activate_visible_now"]()
+        anim_ctrl["schedule_post_layout"]()
         sheet.show()
 
     def _apply_sticker_moves(
@@ -10509,7 +11171,8 @@ class StickerPackManagerPlugin(BasePlugin):
         root.addView(sel_bar, _lp_linear(bottom_dp=8))
 
         scroll = self._create_scroll_view(activity)
-        self._bind_scroll_swipe_guard(sheet, scroll)
+        anim_ctrl = self._create_grid_anim_controller(scroll, lambda: state["closed"], resume_delay_ms=0)
+        self._bind_scroll_swipe_guard(sheet, scroll, on_scroll=anim_ctrl["on_scroll"])
         container = LinearLayout(activity)
         container.setOrientation(LinearLayout.VERTICAL)
         scroll.addView(container, _lp_frame())
@@ -10537,14 +11200,23 @@ class StickerPackManagerPlugin(BasePlugin):
                 ),
             )
 
+        def _default_hint() -> str:
+            return (
+                _l(
+                    "Тап — открыть стикер, удержание — режим выбора.",
+                    "Tap to open a sticker, hold to enter selection mode.",
+                )
+                if state["grid"]
+                else _l(
+                    "Тап по эмодзи — изменить, по стикеру — меню, удержание — режим выбора.",
+                    "Tap an emoji to edit, tap a sticker for menu, hold to select.",
+                )
+            )
+
         def _update_mode_icon():
             _set_mode_icon(state["grid"])
             if not state["auto_running"]:
-                hint_tv.setText(
-                    _l("Нажмите на стикер, чтобы открыть его крупным планом и выбрать действие.", 'Tap a sticker to open it full-size and choose an action.')
-                    if state["grid"]
-                    else _l("Нажмите на эмодзи для редактирования, на ✨ для автоподбора или на стикер для меню.", 'Tap an emoji to edit it, ✨ for automatic selection, or a sticker to open the menu.')
-                )
+                hint_tv.setText(_default_hint())
 
 
         def _update_selection_ui():
@@ -10556,6 +11228,11 @@ class StickerPackManagerPlugin(BasePlugin):
             sel_all_btn.setText(
                 _l("Снять со всех", 'Deselect all') if selected_ids and selected_ids >= all_ids else _l("Выбрать все", 'Select all')
             )
+            if not state["auto_running"]:
+                if state["select_mode"] and selected_ids:
+                    hint_tv.setText(_l(f"Выбрано: {len(selected_ids)} — нажимайте на стикеры для выбора.", f"Selected: {len(selected_ids)} — tap stickers to select."))
+                else:
+                    hint_tv.setText(_default_hint())
             for idx_s, d in enumerate(docs):
                 did = int(d.id)
                 self._apply_sticker_selection_visual(
@@ -10954,7 +11631,7 @@ class StickerPackManagerPlugin(BasePlugin):
         action_taken = {"done": False}
 
         def _on_browser_dismiss():
-            self._unregister_sheet(sheet)
+            anim_ctrl["reset"]()
             state["closed"] = True
             state["render_gen"] += 1
             self._active_browser_listeners = []
@@ -10970,9 +11647,7 @@ class StickerPackManagerPlugin(BasePlugin):
                 lambda: self._open_pack_actions_dialog(set_obj, account=account), 15
             )
 
-        dismiss_listener = _DismissListener(_on_browser_dismiss)
-        self._active_browser_listeners.append(dismiss_listener)
-        sheet.setOnDismissListener(dismiss_listener)
+        self._set_sheet_dismiss_handler(sheet, _on_browser_dismiss)
         def _on_browser_back():
             if state["select_mode"] or selected_ids:
                 selected_ids.clear()
@@ -11008,6 +11683,8 @@ class StickerPackManagerPlugin(BasePlugin):
             _lp_linear(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight=1.2),
         )
         root.addView(btn_row, _lp_linear())
+        anim_ctrl["activate_visible_now"]()
+        anim_ctrl["schedule_post_layout"]()
         sheet.show()
         self._enable_sheet_keyboard(sheet)
 
@@ -11315,7 +11992,7 @@ class StickerPackManagerPlugin(BasePlugin):
         )
         root.addView(sel_bar, _lp_linear(bottom_dp=8))
         scroll = self._create_scroll_view(activity)
-        anim_ctrl = self._create_grid_anim_controller(scroll, lambda: state["closed"])
+        anim_ctrl = self._create_grid_anim_controller(scroll, lambda: state["closed"], resume_delay_ms=60)
         state["anim_ctrl"] = anim_ctrl
         results_box = LinearLayout(activity)
         results_box.setOrientation(LinearLayout.VERTICAL)
@@ -11874,7 +12551,6 @@ class StickerPackManagerPlugin(BasePlugin):
             for listener in search_listeners:
                 if listener in self._active_sheet_listeners:
                     self._active_sheet_listeners.remove(listener)
-            self._unregister_sheet(sheet)
 
         self._active_sheet_listeners.extend(search_listeners)
         dismiss_listener = self._set_sheet_dismiss_handler(sheet, _on_search_dismiss)
@@ -11909,7 +12585,7 @@ class StickerPackManagerPlugin(BasePlugin):
         def _done(sp, resp, err):
             sp.dismiss()
             if err or resp is None:
-                self._notify("error", _l(f"Ошибка загрузки пака: {err}", f"Failed to upload pack: {err}"))
+                self._notify("error", _l(f"Ошибка загрузки пака: {err}", f"Failed to load pack: {err}"))
                 return
             self._open_external_pack_viewer_sheet(resp, account=account, on_back=on_back, target_set=target_set, shared_selection=shared_selection)
         self._run_with_spinner(_l("Загрузка стикерпака", 'Loading sticker pack'), _l("Загрузка чужого пака...", "Loading someone else's pack..."), _worker, _done)
@@ -11992,7 +12668,7 @@ class StickerPackManagerPlugin(BasePlugin):
         )
         root.addView(sel_bar, _lp_linear(bottom_dp=8))
         scroll = self._create_scroll_view(activity)
-        anim_ctrl = self._create_grid_anim_controller(scroll, lambda: state["closed"])
+        anim_ctrl = self._create_grid_anim_controller(scroll, lambda: state["closed"], resume_delay_ms=60)
         self._bind_scroll_swipe_guard(sheet, scroll, on_scroll=anim_ctrl["on_scroll"])
         grid = LinearLayout(activity)
         grid.setOrientation(LinearLayout.VERTICAL)
@@ -12115,7 +12791,6 @@ class StickerPackManagerPlugin(BasePlugin):
                 state.__setitem__("render_gen", state["render_gen"] + 1),
                 grid_listeners.clear(),
                 anim_ctrl["reset"](),
-                self._unregister_sheet(sheet),
             ),
         )
         self._set_sheet_back_handler(sheet, _go_back)
@@ -12149,7 +12824,7 @@ class StickerPackManagerPlugin(BasePlugin):
             is_emoji = _is_custom_emoji_doc(doc)
         p_nom, p_gen, it_acc, it_gen, it_sg = self._pack_terms(is_emoji_pack=is_emoji)
         sheet, root = self._create_native_sheet(
-            activity, title=f"{it_sg.capitalize()} {emoji}".strip(), subtitle=None, need_focus=True
+            activity, title=f"{it_sg.capitalize()} {emoji}".strip(), subtitle=None, need_focus=False
         )
         preview_box = FrameLayout(activity)
         preview_box.setBackground(_make_rounded_bg(chip_bg, 16.0))
@@ -12353,6 +13028,7 @@ class StickerPackManagerPlugin(BasePlugin):
                 title=_l("Удаление перенесённых стикеров", 'Removing transferred stickers'), action_verb=_l("Перенос", 'Transfer'),
                 items=added_docs, build_request_fn=_build_remove,
                 on_done_fn=_after_remove, account=account,
+                max_workers=3,
             )
 
         self._run_throttled_tl_batch(
@@ -12493,6 +13169,7 @@ class StickerPackManagerPlugin(BasePlugin):
             build_request_fn=_build_req,
             on_done_fn=_on_done,
             account=account,
+                max_workers=3,
         )
 
     def _confirm_remove_sticker(
