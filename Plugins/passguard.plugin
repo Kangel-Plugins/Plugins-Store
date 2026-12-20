@@ -6,17 +6,18 @@ import os
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import wraps
 from math import ceil
 
 import requests
 
-from android.content import ClipData, Context, Intent, IntentFilter
+from android.content import ClipData, ContentUris, ContentValues, Context, Intent, IntentFilter
 from android.graphics import ImageFormat, SurfaceTexture
 from android.hardware import Camera
 from android.net import NetworkCapabilities
-from android.os import BatteryManager, Build, Handler, HandlerThread, Looper, SystemClock
+from android.os import BatteryManager, Build, Environment, Handler, HandlerThread, Looper, SystemClock
+from android.provider import MediaStore
 from android.text import InputType, SpannableString, Spanned
 from android.text.method import PasswordTransformationMethod
 from android.text.style import ImageSpan
@@ -28,6 +29,7 @@ import client_utils as client
 from client_utils import PLUGINS_QUEUE, get_last_fragment, run_on_queue
 from hook_utils import get_private_field, get_static_private_field
 from java import dynamic_proxy, jarray, jbyte, jclass
+from java.io import BufferedReader, InputStreamReader, OutputStreamWriter
 from java.lang import Integer, Long, Runnable
 from java.util import ArrayList, Arrays, Collections, HashMap, HashSet, IdentityHashMap
 from org.telegram.messenger import (
@@ -35,6 +37,7 @@ from org.telegram.messenger import (
     MediaDataController,
     MessagesController,
     NotificationCenter,
+    NotificationsController,
 )
 from org.telegram.tgnet import TLRPC
 from org.telegram.ui.ActionBar import Theme
@@ -47,12 +50,12 @@ __id__ = "passguard"  # kept for settings compatibility with older versions
 __name__ = "Security Manager"
 __description__ = (
     "Комплексная защита exteraGram: скрытые чаты с блокировкой уведомлений, "
-    "защитой от скриншотов и автоблокировкой по таймеру; код экстренного выхода; "
-    "динамический пароль по времени; блокировка настроек плагина; журнал "
-    "инцидентов, уведомления с фото и зашифрованная копия настроек."
+    "защитой от скриншотов и автоблокировкой по таймеру; скрытие «Избранного»; "
+    "код экстренного выхода; динамический пароль по времени; пароль на вкладку "
+    "«Плагины»; журнал инцидентов, уведомления с фото и резервная копия настроек."
 )
 __author__ = "@xeate, @xeplagin"
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 __icon__ = "zamokdliamoegoebanogonikomunenujnogoplagina/0"
 __min_version__ = "13.1.1"
 __app_version__ = ">=13.1.1"
@@ -69,6 +72,27 @@ STORY_SEARCH = STORIES_CONTROLLER + "$SearchStoriesList"
 MAX_AUDIT_LOG_ENTRIES = 40
 SETTINGS_TIMEOUT = 180
 CHAT_TIMEOUT = 6 * 60 * 60
+_IDLE_TIMEOUT_SECONDS = (0, 60, 180, 300, 600, 900, 1800, 3600)
+_IDLE_TIMEOUT_LABELS = (
+    "Выключено", "Через 1 минуту", "Через 3 минуты", "Через 5 минут",
+    "Через 10 минут", "Через 15 минут", "Через 30 минут", "Через 1 час",
+)
+_SETTINGS_TIMEOUT_SECONDS = (60, 180, 300, 600, 900, 1800, 3600)
+_SETTINGS_TIMEOUT_LABELS = (
+    "1 минута", "3 минуты", "5 минут", "10 минут", "15 минут",
+    "30 минут", "1 час",
+)
+_AUDIT_FILTERS = (
+    "Все события", "Неверный пароль", "Попытка входа в плагин",
+    "Код экстренного выхода", "Динамический вход",
+    "Закрытие чата по таймеру", "Чат скрыт", "Чат возвращён",
+    "Не удалось сохранить снимок",
+)
+_BACKUP_FILE_PREFIX = "SecurityManager-backup-"
+_BACKUP_FILE_SUFFIX = ".smbak"
+_ALERT_THRESHOLDS = (1, 2, 3)
+_DESTINATION_NAMES = ("Избранное", "Аккаунт по @username", "Бот")
+_TIME_SEPARATORS = str.maketrans("", "", " :")
 
 PORTABLE_DEFAULTS = {"audit_log_enabled": True, "auto_delete_photo": True}
 PRIVACY_DEFAULTS = {"enabled": False, "send_photo": False, "include_device_context": False}
@@ -79,10 +103,15 @@ FULL_DEFAULTS = {
     "dynamic_app_password": False, "hidden_enabled": False, "hidden_code": "",
     "hidden_dynamic_password": False, "hidden_exit_on_background": True,
     "hidden_mute_notifications": True, "hidden_prevent_screenshots": True,
-    "hidden_idle_timeout": 0, "hidden_dialogs": "", "settings_lock_enabled": False,
-    "settings_lock_code": "",
+    "hidden_idle_timeout": 0, "hidden_dialogs": "",
+    "hidden_hide_favorites": False,
+    "settings_lock_enabled": False,
+    "settings_lock_code": "", "settings_lock_timeout": 1, "audit_filter": 0,
 }
 _FULL_PREFIX = "SM2."
+_PLAIN_PREFIX = "SMJ."
+_PLUGINS_ACTIVITY = "com.exteragram.messenger.plugins.ui.PluginsActivity"
+_PLUGIN_SETTINGS_ACTIVITY = "com.exteragram.messenger.plugins.ui.PluginSettingsActivity"
 _FULL_LIMIT = 128 * 1024
 _FULL_TEXT_LIMIT = len(_FULL_PREFIX) + 4 * ((_FULL_LIMIT + 16 + 12 + 16 + 2) // 3)
 _CAMERA_PERMISSION = "android.permission.CAMERA"
@@ -102,8 +131,6 @@ def _settings_page(build):
     def guarded(self):
         if self._ui_epoch is None:
             return []
-        if not self._is_settings_unlocked():
-            return self._locked_settings()
         return build(self)
     return guarded
 
@@ -171,12 +198,31 @@ def _legacy_preferences(raw):
 
 
 def _full_preferences(prefs):
-    if not isinstance(prefs, dict) or prefs.keys() != FULL_DEFAULTS.keys():
+    if not isinstance(prefs, dict):
         raise ValueError("Неполная копия")
+    # Old backups may contain the removed archive switch; ignore it.
+    if "hidden_hide_archive" in prefs:
+        prefs = dict(prefs)
+        prefs.pop("hidden_hide_archive", None)
+    # Backups created before the favorite switch omit it; it defaults to off.
+    legacy_defaults = (("hidden_hide_favorites", False),)
+    missing = set(FULL_DEFAULTS) - set(prefs)
+    if missing - {key for key, _ in legacy_defaults} or set(prefs) - set(FULL_DEFAULTS):
+        raise ValueError("Неполная копия")
+    if missing:
+        prefs = dict(prefs)
+        for key, default in legacy_defaults:
+            if key in missing:
+                prefs[key] = default
     for key, default in FULL_DEFAULTS.items():
         if type(prefs[key]) is not type(default):
             raise ValueError("Неверный тип настройки")
-    for key, count in (("destination", 3), ("alert_attempt_threshold", 3), ("hidden_idle_timeout", 5)):
+    for key, count in (
+        ("destination", 3), ("alert_attempt_threshold", 3),
+        ("hidden_idle_timeout", len(_IDLE_TIMEOUT_SECONDS)),
+        ("settings_lock_timeout", len(_SETTINGS_TIMEOUT_SECONDS)),
+        ("audit_filter", len(_AUDIT_FILTERS)),
+    ):
         if not 0 <= prefs[key] < count:
             raise ValueError("Неверное значение настройки")
     _parse_dialog_ids(prefs["hidden_dialogs"])
@@ -190,10 +236,26 @@ def _snapshot_full(settings):
 
 
 def _as_bytes(data):
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
     try:
         return bytes(data)
-    except ValueError:
+    except Exception:
+        pass
+    try:
+        return bytes(int(data[index]) & 255 for index in range(len(data)))
+    except Exception:
         return bytes(int(value) & 255 for value in data)
+
+
+def _error_brief(error, limit=48):
+    text = " ".join(str(error).split())[:limit]
+    name = type(error).__name__
+    tb = getattr(error, "__traceback__", None)
+    while tb is not None:
+        name = "%s@%s" % (type(error).__name__, tb.tb_lineno)
+        tb = tb.tb_next
+    return (name + (": " + text if text else ""))[:limit + 24]
 
 
 def _backup_cipher(password, salt, nonce, payload, encrypt):
@@ -212,7 +274,7 @@ def _backup_cipher(password, salt, nonce, payload, encrypt):
 
 
 def _encrypt_backup(prefs, password):
-    data = {"_plugin": __id__, "_schema": 2, "prefs": _full_preferences(prefs)}
+    data = {"_plugin": __id__, "_schema": 3, "prefs": _full_preferences(prefs)}
     plain = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(plain) > _FULL_LIMIT:
         raise ValueError("Слишком большая копия")
@@ -230,7 +292,34 @@ def _decrypt_backup(raw, password):
     plain = _backup_cipher(password, envelope[:16], envelope[16:28], envelope[28:], False)
     data = json.loads(plain.decode("utf-8"), object_pairs_hook=_unique_fields)
     if (not isinstance(data, dict) or set(data) != {"_plugin", "_schema", "prefs"}
-            or data["_plugin"] != __id__ or type(data["_schema"]) is not int or data["_schema"] != 2):
+            or data["_plugin"] != __id__ or type(data["_schema"]) is not int
+            or data["_schema"] not in (2, 3)):
+        raise ValueError("Неподдерживаемая версия")
+    prefs = data["prefs"]
+    if data["_schema"] == 2:
+        if not isinstance(prefs, dict):
+            raise ValueError("Некорректная копия")
+        # Schema 2 predates the timeout and audit-filter settings.
+        prefs = {**FULL_DEFAULTS, **prefs}
+    return _full_preferences(prefs)
+
+
+def _plain_backup(prefs):
+    data = {"_plugin": __id__, "_schema": 3, "prefs": _full_preferences(prefs)}
+    raw = _PLAIN_PREFIX + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > _FULL_LIMIT + len(_PLAIN_PREFIX):
+        raise ValueError("Слишком большая копия")
+    return raw
+
+
+def _parse_plain_backup(raw):
+    if (not isinstance(raw, str) or len(raw) > _FULL_LIMIT + len(_PLAIN_PREFIX)
+            or not raw.startswith(_PLAIN_PREFIX)):
+        raise ValueError("Неверный формат копии")
+    data = json.loads(raw[len(_PLAIN_PREFIX):], object_pairs_hook=_unique_fields)
+    if (not isinstance(data, dict) or set(data) != {"_plugin", "_schema", "prefs"}
+            or data["_plugin"] != __id__ or type(data["_schema"]) is not int
+            or data["_schema"] != 3):
         raise ValueError("Неподдерживаемая версия")
     return _full_preferences(data["prefs"])
 
@@ -638,54 +727,117 @@ class _FrontPhoto:
         self._close()  # No driver work was accepted.
 
     def _open(self):
+        stage = "информация"
         try:
             if not self._live():
                 return self._close()
             info = Camera.CameraInfo()
-            for index in range(int(Camera.getNumberOfCameras())):
+            stage = "поиск камеры"
+            count = int(Camera.getNumberOfCameras())
+            for index in range(count):
                 Camera.getCameraInfo(index, info)
-                if info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT:
+                if int(info.facing) == int(Camera.CameraInfo.CAMERA_FACING_FRONT):
                     break
             else:
                 return self._close()
             if not self._live():
                 return self._close()
+            stage = "открытие"
             self.camera = Camera.open(index)
             if self.camera is None or not self._live():
                 return self._close()
+            stage = "параметры"
             params = self.camera.getParameters()
+            if params is None:
+                return self._close()
+            stage = "размеры"
             sizes = params.getSupportedPictureSizes()
-            choices = [(int(s.width), int(s.height)) for s in sizes]
+            choices = []
+            if sizes is not None:
+                # java.util.List is not a Python iterable; read it by index.
+                try:
+                    count = int(sizes.size())
+                    for index_size in range(count):
+                        try:
+                            size = sizes.get(index_size)
+                            if size is not None:
+                                choices.append((int(size.width), int(size.height)))
+                        except Exception:
+                            continue
+                except Exception:
+                    try:
+                        for size in sizes:
+                            try:
+                                if size is not None:
+                                    choices.append((int(size.width), int(size.height)))
+                            except Exception:
+                                continue
+                    except Exception:
+                        choices = []
             choices = [(w, h) for w, h in choices if 0 < w * h <= 4096 * 1024]
             if not choices:
                 return self._close()
             w, h = min(choices, key=lambda wh: abs(wh[0] * wh[1] - 1280 * 960))
-            params.setPictureSize(w, h)
-            params.setPictureFormat(ImageFormat.JPEG)
-            params.setJpegQuality(85)
-            window = ApplicationLoader.applicationContext.getSystemService(Context.WINDOW_SERVICE)
-            rotation = int(window.getDefaultDisplay().getRotation()) * 90
-            params.setRotation((int(info.orientation) + rotation) % 360)
-            self.camera.setParameters(params)
+            stage = "настройка"
+            for setter in (
+                lambda: params.setPictureSize(w, h),
+                lambda: params.setPictureFormat(ImageFormat.JPEG),
+                lambda: params.setJpegQuality(85),
+            ):
+                try:
+                    setter()
+                except Exception:
+                    pass
+            try:
+                window = ApplicationLoader.applicationContext.getSystemService(Context.WINDOW_SERVICE)
+                rotation = int(window.getDefaultDisplay().getRotation()) * 90
+                params.setRotation((int(info.orientation) + rotation) % 360)
+            except Exception:
+                pass
+            try:
+                self.camera.setParameters(params)
+            except Exception:
+                try:
+                    params = self.camera.getParameters()
+                    params.setPictureSize(w, h)
+                    params.setJpegQuality(85)
+                    self.camera.setParameters(params)
+                except Exception as error:
+                    self.owner._photo_failure("параметры 85 " + _error_brief(error))
             if not self._live():
                 return self._close()
-            self.texture = SurfaceTexture(False) if int(Build.VERSION.SDK_INT) >= 26 else SurfaceTexture(0)
+            stage = "текстура"
+            self.texture = None
+            texture_errors = []
+            if int(Build.VERSION.SDK_INT) >= 26:
+                try:
+                    self.texture = SurfaceTexture(False)
+                except Exception as error:
+                    texture_errors.append("b:" + _error_brief(error))
+            if self.texture is None:
+                try:
+                    self.texture = SurfaceTexture(0)
+                except Exception as error:
+                    texture_errors.append("i:" + _error_brief(error))
+            if self.texture is None:
+                self.owner._photo_failure("камера текстура: " + "; ".join(texture_errors))
+                return self._close()
+            stage = "предпросмотр"
             self.camera.setPreviewTexture(self.texture)
             self.camera.startPreview()
             if self.owner._post_ui(self._notice, epoch=self.epoch) is not None:
                 return
-        except Exception:
-            pass
+        except Exception as error:
+            self.owner._photo_failure("камера " + stage + ": " + _error_brief(error))
         self._close()
 
     def _notice(self):
         try:
-            if self._live():
-                Toast.makeText(ApplicationLoader.applicationContext,
-                               "Security Manager · фото при ошибке пароля", Toast.LENGTH_SHORT).show()
-                # Give the camera time to set exposure without blocking either thread.
-                if self.handler.postDelayed(UiRunnable(self._take), 350):
-                    return
+            if not self._live():
+                return self.cancel()
+            # Give the camera time to set exposure without blocking either thread.
+            if self.handler.postDelayed(UiRunnable(self._take), 350):
+                return
         except Exception:
             pass
         self.cancel()
@@ -696,20 +848,25 @@ class _FrontPhoto:
                 self.callback = _PictureCallback(self)
                 self.camera.takePicture(None, None, self.callback)
                 return
-        except Exception:
-            pass
+        except Exception as error:
+            self.owner._photo_failure("съёмка (" + type(error).__name__ + ")")
         self._close()
 
     def received(self, data, camera):
         jpeg = None
         try:
-            if (camera == self.camera and self._live() and data is not None
-                    and 4 < len(data) <= 8 * 1024 * 1024):
+            if self._live() and data is not None and 4 < len(data) <= 8 * 1024 * 1024:
                 raw = _as_bytes(data)
-                if raw.startswith(b"\xff\xd8") and raw.endswith(b"\xff\xd9") and self._live():
+                # Some camera HALs append bytes after EOI; JPEG SOI is enough
+                # because the image is decoded and validated again by Telegram.
+                if raw.startswith(b"\xff\xd8") and self._live():
                     jpeg = raw
-        except Exception:
-            pass
+                else:
+                    self.owner._photo_failure("некорректный кадр")
+            elif self._live():
+                self.owner._photo_failure("нет снимка")
+        except Exception as error:
+            self.owner._photo_failure("обработка кадра (" + type(error).__name__ + ")")
         self._close(jpeg)
 
     def _notify(self, data):
@@ -821,7 +978,12 @@ class PassGuardPlugin(BasePlugin):
         self._missing_hooks = set()
         self._shared_config_class = None
         self._last_alert_ts = -ALERT_COOLDOWN_SECONDS
-        self._failed_attempts_count = 0
+        self._failed_attempts_count = self._load_failed_attempts()
+        self._unlock_failures = 0
+        self._unlock_blocked_until = 0.0
+        self._plugins_unlock_builder = None
+        self._import_job = None
+        self._prepared_photo_cache = []
         self._audit_snapshot = ((), 0, "Загрузка журнала…")
         self._clear_row_indexes()
         self._search_scope = _SearchScope()
@@ -850,7 +1012,7 @@ class PassGuardPlugin(BasePlugin):
         self._dynamic_app_password = bool(
             self.get_setting("dynamic_app_password", False)
         )
-        self._hidden_ids = self._load_hidden_ids()
+        self._hidden_ids = self._hidden_stored_ids = self._load_hidden_ids()
         self._publish_hidden_state(refresh=False)
         self._initial_list_pending = bool(self._visibility_key)
 
@@ -873,7 +1035,7 @@ class PassGuardPlugin(BasePlugin):
             self._post_ui(self._activate_current_screen, epoch=epoch)
 
         try:
-            if run_on_queue(ready, PLUGINS_QUEUE) is not False:
+            if run_on_queue(ready, PLUGINS_QUEUE):
                 return
         except Exception:
             self.log("Очередь плагинов недоступна при запуске")
@@ -975,6 +1137,13 @@ class PassGuardPlugin(BasePlugin):
         self._hidden_read = None
         self._delivery_revision = None
         self._cancel_capture()
+        try:
+            self._cleanup_prepared_photos(True)
+        except Exception:
+            pass
+        self._import_job = None
+        self._plugins_unlock_builder = None
+        self._secret_search_adapter = None
         self._hint_field = None
         self._clear_row_indexes()
         self._view_fields.clear()
@@ -1048,9 +1217,13 @@ class PassGuardPlugin(BasePlugin):
         except (ValueError, TypeError, RecursionError):
             return (), 0, "Неверный формат журнала. Запись приостановлена."
 
-    def _request_refresh(self):
-        if not self._settings_requested or self._refresh_pending or self._ui_epoch is None:
+    def _request_refresh(self, delay=200):
+        if not self._settings_requested or self._ui_epoch is None:
             return
+        if delay > 0 and self._refresh_pending:
+            return
+        if delay <= 0:
+            self._refresh_pending = False
         self._refresh_pending = True
 
         def refresh():
@@ -1061,17 +1234,30 @@ class PassGuardPlugin(BasePlugin):
             except Exception:
                 self.set_setting("audit_ui_revision", time.time(), reload_settings=True)
 
-        if self._post_ui(refresh, 200) is None:
+        if self._post_ui(refresh, max(0, int(delay))) is None:
             self._refresh_pending = False
 
-    def _publish_audit(self, epoch, snapshot, cleared=False):
+    def _publish_audit(self, epoch, snapshot, cleared=False, message=None, info=False):
         def publish():
             if self._audit_snapshot != snapshot or cleared:
                 self._audit_snapshot = snapshot
                 self._request_refresh()
             if cleared:
                 BulletinHelper.show_success("Журнал очищен", get_last_fragment())
+            elif message:
+                if info:
+                    BulletinHelper.show_info(message, get_last_fragment())
+                else:
+                    BulletinHelper.show_success(message, get_last_fragment())
         self._post_ui(publish, epoch=epoch)
+
+    @staticmethod
+    def _audit_entry_before(timestamp, cutoff):
+        try:
+            return (datetime.strptime(str(timestamp)[:19], "%Y-%m-%d %H:%M:%S")
+                    < datetime.strptime(str(cutoff)[:19], "%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            return False
 
     def _publish_audit_error(self, epoch, message, *, reread=False):
         def publish():
@@ -1086,7 +1272,7 @@ class PassGuardPlugin(BasePlugin):
     def _retry_audit(self, *_):
         self._queue_audit("read")
 
-    def _queue_audit(self, action, event=None, *, expected=None):
+    def _queue_audit(self, action, event=None, *, expected=None, prune_before=None):
         epoch = self._ui_epoch
         if epoch is None:
             return
@@ -1096,7 +1282,8 @@ class PassGuardPlugin(BasePlugin):
             if epoch is not self._ui_epoch:
                 return
             with _PREFS_LOCK:
-                if action == "clear":
+                removed = None
+                if action in ("clear", "prune"):
                     try:
                         if not self._is_settings_unlocked():
                             return
@@ -1106,7 +1293,22 @@ class PassGuardPlugin(BasePlugin):
                     except Exception:
                         self._publish_audit_error(epoch, "Не удалось прочитать журнал")
                         return
-                    entries, invalid = (), 0
+                    if action == "clear":
+                        entries, invalid = (), 0
+                    else:
+                        entries, invalid, error = self._read_audit_snapshot()
+                        if error:
+                            self._publish_audit_error(epoch, error)
+                            return
+                        kept = tuple(item for item in entries
+                                     if not self._audit_entry_before(item.get("ts", ""), prune_before))
+                        removed = len(entries) - len(kept)
+                        entries = kept
+                        if not removed:
+                            self._publish_audit(
+                                epoch, (entries, invalid, ""),
+                                message="Нет записей старше выбранного срока", info=True)
+                            return
                 else:
                     entries, invalid, error = self._read_audit_snapshot()
                     if error:
@@ -1125,10 +1327,14 @@ class PassGuardPlugin(BasePlugin):
                     except Exception:
                         self._publish_audit_error(epoch, "Не удалось подтвердить запись журнала", reread=True)
                         return
-                self._publish_audit(epoch, (entries, invalid, ""), action == "clear")
+                message = ("Удалено записей: %d" % removed) if action == "prune" else None
+                if message is None:
+                    self._publish_audit(epoch, (entries, invalid, ""), action == "clear")
+                else:
+                    self._publish_audit(epoch, (entries, invalid, ""), action == "clear", message=message)
 
         try:
-            if run_on_queue(update, PLUGINS_QUEUE) is False:
+            if not run_on_queue(update, PLUGINS_QUEUE):
                 raise RuntimeError()
         except Exception:
             self._publish_audit_error(epoch, "Очередь журнала недоступна")
@@ -1156,6 +1362,41 @@ class PassGuardPlugin(BasePlugin):
         except Exception:
             BulletinHelper.show_error("Не удалось подготовить очистку журнала")
 
+    def _prune_audit_log(self, *args):
+        try:
+            if not self._settings_access():
+                return
+            activity = self._dialog_activity()
+            if activity is None:
+                return
+
+            def choose(builder, which):
+                if not self._dialog_current(builder) or not self._settings_access():
+                    return
+                try:
+                    raw = self.get_setting("security_audit_log", "")
+                    if not isinstance(raw, str):
+                        raise ValueError()
+                    hours = (24, 7 * 24, 30 * 24)[int(which)]
+                    cutoff = (datetime.now() - timedelta(hours=hours)).strftime(
+                        "%Y-%m-%d %H:%M:%S")
+                    builder.dismiss()
+                    self._queue_audit("prune", expected=raw, prune_before=cutoff)
+                except Exception:
+                    BulletinHelper.show_error("Не удалось подготовить очистку журнала")
+
+            self._show_owned(activity, lambda dialog: dialog.set_title(
+                "Удалить старые записи?"
+            ).set_message(
+                "Будут удалены только записи старше выбранного срока. Свежие события останутся."
+            ).set_items([
+                "Старше 24 часов",
+                "Старше 7 дней",
+                "Старше 30 дней",
+            ], choose).set_negative_button("Отмена", None))
+        except Exception:
+            BulletinHelper.show_error("Не удалось подготовить очистку журнала")
+
     @staticmethod
     def _release_window(request):
         if request is None:
@@ -1166,7 +1407,12 @@ class PassGuardPlugin(BasePlugin):
                 reason.detach()
             except Exception:
                 pass
-        # An unmanaged flag has no owner information. Never clear it ourselves.
+        elif not prior:
+            # We added FLAG_SECURE ourselves when no reason object was available.
+            try:
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            except Exception:
+                pass
 
     def _set_window_secure_flag(self, enable, fragment=None):
         if self._ui_epoch is None:
@@ -1204,7 +1450,19 @@ class PassGuardPlugin(BasePlugin):
         return value if type(value) is int and 0 <= value < count else 0
 
     def _get_idle_timeout_seconds(self):
-        return (0, 60, 180, 300, 600)[self._index("hidden_idle_timeout", 5)]
+        return _IDLE_TIMEOUT_SECONDS[self._index("hidden_idle_timeout", len(_IDLE_TIMEOUT_SECONDS))]
+
+    def _settings_timeout_index(self):
+        value = self.get_setting("settings_lock_timeout", 1)
+        if type(value) is int and 0 <= value < len(_SETTINGS_TIMEOUT_SECONDS):
+            return value
+        return 1
+
+    def _get_settings_timeout_seconds(self):
+        return _SETTINGS_TIMEOUT_SECONDS[self._settings_timeout_index()]
+
+    def _settings_timeout_label(self):
+        return _SETTINGS_TIMEOUT_LABELS[self._settings_timeout_index()]
 
     def _remove_timer(self, task):
         if task is not None:
@@ -1245,6 +1503,7 @@ class PassGuardPlugin(BasePlugin):
             return
         self._clear_unlock_state()
         self._clear_search_authorization()
+        self._clear_secret_search_results()
         self._clear_open_chat()
         if (self._hidden_active() and dialog_id in self._hidden_ids
                 and self._fragment_dialog_id(get_last_fragment()) == dialog_id):
@@ -1273,6 +1532,9 @@ class PassGuardPlugin(BasePlugin):
         array, string = "java.util.ArrayList", "java.lang.String"
         char = "java.lang.CharSequence"
         yield "Проверка кода", SHARED_CONFIG_CLASS, "checkPasscode", (string,), "boolean", None, self.on_passcode_checked
+        yield "Вкладка «Плагины»", _PLUGINS_ACTIVITY, "onFragmentCreate", (), "boolean", self.on_plugins_fragment_create, None
+        yield ("Возврат в раздел «Плагины»", "com.exteragram.messenger.preferences.BasePreferencesActivity",
+               "onResume", (), "void", None, self.on_preferences_resume)
         if not self._hidden_configured():
             return
         yield "Профиль", profile, "onResume", (), "void", None, self.on_profile_resume
@@ -1455,42 +1717,62 @@ class PassGuardPlugin(BasePlugin):
     # ------------------------------------------------------------------
 
     def _get_alert_attempt_threshold(self):
-        idx = self._index("alert_attempt_threshold", 3)
-        return {
-            0: 1,  # С 1-й попытки
-            1: 2,  # Со 2-й попытки
-            2: 3,  # С 3-й попытки
-        }.get(idx, 1)
+        return _ALERT_THRESHOLDS[self._index("alert_attempt_threshold", len(_ALERT_THRESHOLDS))]
+
+    def _load_failed_attempts(self):
+        try:
+            value = self.get_setting("security_failed_attempts", 0)
+            if type(value) is int and 0 <= value <= 1000000:
+                return value
+        except Exception:
+            pass
+        return 0
+
+    def _store_failed_attempts(self, value):
+        try:
+            self.set_setting("security_failed_attempts", int(value), reload_settings=False)
+        except Exception:
+            self.logger.exception("Could not persist failed passcode counter")
 
     def on_passcode_checked(self, param):
         try:
             result = param.getResult()
-            if result is not None and bool(result):
-                self._failed_attempts_count = 0
-                return
-
-            if not bool(
-                get_static_private_field(self._shared_config_class, "appLocked")
-            ):
-                return
-
+            success = result is not None and bool(result)
             try:
                 entered = str(param.args[0] or "")
             except Exception:
                 entered = ""
 
+            # The duress code must work even if it happens to match the real
+            # passcode, so check it before the successful-result shortcut.
             duress_password = self._get_duress_password()
-            if (
-                bool(self.get_setting("duress_enabled", False))
-                and duress_password
-            ):
-                if entered and entered == duress_password:
-                    self._append_audit_log("Код экстренного выхода")
-                    self._perform_emergency_logout()
-                    return
+            if (bool(self.get_setting("duress_enabled", False))
+                    and duress_password and entered and entered == duress_password):
+                self._failed_attempts_count = 0
+                self._store_failed_attempts(0)
+                self._append_audit_log("Код экстренного выхода")
+                self._perform_emergency_logout()
+                return
+
+            if success:
+                self._failed_attempts_count = 0
+                self._store_failed_attempts(0)
+                return
+
+            try:
+                raw_locked = get_static_private_field(
+                    self._shared_config_class, "appLocked"
+                )
+                # Missing field information must fail closed.
+                locked = True if raw_locked is None else bool(raw_locked)
+            except Exception:
+                locked = True
+            if not locked:
+                return
 
             if self._dynamic_app_password_matches(entered):
                 self._failed_attempts_count = 0
+                self._store_failed_attempts(0)
                 param.setResult(True)
                 self._append_audit_log("Динамический вход")
                 self.logger.info(
@@ -1500,6 +1782,7 @@ class PassGuardPlugin(BasePlugin):
 
             self._failed_attempts_count += 1
             attempt_num = self._failed_attempts_count
+            self._store_failed_attempts(attempt_num)
             self._append_audit_log("Неверный пароль")
 
             if not self._option_enabled("enabled"):
@@ -1531,10 +1814,8 @@ class PassGuardPlugin(BasePlugin):
         if not bool(getattr(self, "_dynamic_app_password", False)):
             return False
         entered = str(value or "").strip()
-        compact = "".join(
-            char for char in entered if char not in " :"
-        )
-        if not compact or not all(char in "0123456789" for char in compact):
+        compact = entered.translate(_TIME_SEPARATORS)
+        if not compact or not compact.isascii() or not compact.isdigit():
             return False
         now = time.time()
         for offset in (0, -60):
@@ -1576,6 +1857,8 @@ class PassGuardPlugin(BasePlugin):
             result = _parse_dialog_ids(raw)
         except Exception:
             self._ids_error = True
+            if hasattr(self, "_hidden_stored_ids"):
+                return self._hidden_stored_ids
             if hasattr(self, "_hidden_ids"):
                 return self._hidden_ids
             # При первом старте пока доступны только отдельные корректные строки.
@@ -1610,10 +1893,14 @@ class PassGuardPlugin(BasePlugin):
             self.set_setting("hidden_dialogs", value, reload_settings=False)
             if self.get_setting("hidden_dialogs", None) != value:
                 raise OSError()
-            self._hidden_ids, self._ids_error = updated, False
+            self._hidden_ids = updated
+            self._hidden_stored_ids = updated
+            self._ids_error = False
             saved = True
         except Exception:
-            self._hidden_ids = self._load_hidden_ids()
+            stored = self._load_hidden_ids()
+            self._hidden_ids = stored
+            self._hidden_stored_ids = stored
             saved = False
         finally:
             _PREFS_LOCK.release()
@@ -1625,10 +1912,56 @@ class PassGuardPlugin(BasePlugin):
         return saved
 
     def _hidden_configured(self):
-        return bool(getattr(self, "_hidden_enabled", False)) and (
-            bool(getattr(self, "_hidden_dynamic_password", False))
-            or bool(str(getattr(self, "_hidden_code", "") or "").strip())
-        )
+        # Hiding must not silently stop just because the password was cleared:
+        # losing the open code is not a reason to reveal hidden chats.
+        return bool(getattr(self, "_hidden_enabled", False))
+
+    def _self_dialog_id(self):
+        # Saved Messages is the dialog with the current user's own id.
+        try:
+            account = int(get_selected_account())
+            config = client.get_user_config(account)
+            if config is None:
+                return None
+            user = config.getCurrentUser()
+            value = int(user.id) if user is not None else 0
+            if value <= 0:
+                value = int(config.getClientUserId())
+            return value if value > 0 else None
+        except Exception:
+            return None
+
+    def _list_hidden_ids(self):
+        # Special rows are hidden only in chat lists/search/recent/hints/
+        # notifications. They must never enter global hidden ids: hiding the
+        # current user globally freezes the whole Telegram UI.
+        ids = set(getattr(self, "_hidden_ids", ()) or ())
+        if bool(getattr(self, "_hidden_enabled", False)):
+            if bool(getattr(self, "_hidden_hide_favorites", False)):
+                self_id = self._self_dialog_id()
+                if self_id is not None:
+                    ids.add(self_id)
+        return frozenset(ids)
+
+    def _hidden_active_runtime(self):
+        if bool(PassGuardPlugin._shared_hidden_runtime):
+            return True
+        if not bool(getattr(self, "_hidden_enabled", False)):
+            return False
+        return bool(getattr(self, "_hidden_ids", ())
+                    or getattr(self, "_hidden_hide_favorites", False))
+
+    def _hidden_notification_ids(self):
+        stored = getattr(self, "_hidden_stored_ids", None)
+        if stored is None:
+            stored = getattr(self, "_hidden_ids", frozenset())
+        ids = set(stored)
+        if (bool(getattr(self, "_hidden_hide_favorites", False))
+                and self._hidden_configured()):
+            self_id = self._self_dialog_id()
+            if self_id is not None:
+                ids.add(self_id)
+        return frozenset(ids)
 
     def _dynamic_hidden_codes(self, now=None):
         try:
@@ -1649,7 +1982,7 @@ class PassGuardPlugin(BasePlugin):
         if not query:
             return False
         if bool(getattr(self, "_hidden_dynamic_password", False)):
-            compact = query.replace(' ', '').replace(':', '')
+            compact = query.translate(_TIME_SEPARATORS)
             return (len(compact) == 4 and compact.isascii() and compact.isdigit()
                     and compact in self._dynamic_hidden_codes())
         code = str(getattr(self, "_hidden_code", "") or "").strip()
@@ -1663,10 +1996,6 @@ class PassGuardPlugin(BasePlugin):
     def _publish_hidden_state(self, *, refresh=True):
         self._hidden_read = None
         self._next_hidden_read = time.monotonic() + 60.0
-        ids = frozenset(self._hidden_ids)
-        active = bool(ids) and self._hidden_configured()
-        if ids != PassGuardPlugin._shared_hidden_ids or not active:
-            self._clear_row_indexes()
         options = (
             bool(getattr(self, '_hidden_enabled', False)),
             str(getattr(self, '_hidden_code', '') or ''),
@@ -1674,13 +2003,29 @@ class PassGuardPlugin(BasePlugin):
             bool(getattr(self, '_hidden_mute_notifications', True)),
             bool(getattr(self, '_hidden_prevent_screenshots', True)),
             bool(getattr(self, '_hidden_dynamic_password', False)),
+            bool(getattr(self, '_hidden_hide_favorites', False)),
         )
+        stored = getattr(self, '_hidden_stored_ids', None)
+        published = getattr(self, '_hidden_published_ids', None)
+        if stored is None or (published is not None
+                              and frozenset(self._hidden_ids) != published):
+            stored = frozenset(self._hidden_ids)
+        stored = frozenset(stored)
+        self._hidden_stored_ids = stored
+        ids = stored
+        active = bool(ids) and self._hidden_configured()
+        if ids != PassGuardPlugin._shared_hidden_ids or not active:
+            self._clear_row_indexes()
         self._apply_hidden_options(options)
         self._hidden_ids = ids
+        self._hidden_published_ids = ids
         PassGuardPlugin._shared_hidden_ids = ids
         PassGuardPlugin._shared_hidden_state = self._applied_hidden_state = (ids, options)
-        PassGuardPlugin._shared_hidden_runtime = active
-        visible_key = ids if active else frozenset()
+        PassGuardPlugin._shared_hidden_runtime = (
+            self._hidden_configured()
+            and (bool(ids) or options[6]))
+        visible_key = ((ids, bool(options[6]))
+                       if self._hidden_active_runtime() else frozenset())
         if hasattr(self, '_visibility_key') and self._visibility_key != visible_key:
             self._visibility_key = visible_key
             self._clear_search_authorization()
@@ -1695,12 +2040,13 @@ class PassGuardPlugin(BasePlugin):
             bool(self.get_setting("hidden_mute_notifications", True)),
             bool(self.get_setting("hidden_prevent_screenshots", True)),
             bool(self.get_setting("hidden_dynamic_password", False)),
+            bool(self.get_setting("hidden_hide_favorites", False)),
         )
 
     def _apply_hidden_options(self, options):
         (self._hidden_enabled, self._hidden_code, self._hidden_exit_on_bg,
          self._hidden_mute_notifications, self._hidden_prevent_screenshots,
-         self._hidden_dynamic_password) = options
+         self._hidden_dynamic_password, self._hidden_hide_favorites) = options
 
     def _queue_hidden_refresh(self):
         # SDK settings reads can wait for disk writes by other plugins.
@@ -1729,15 +2075,15 @@ class PassGuardPlugin(BasePlugin):
                     return
                 old = self._hidden_configured(), self._hidden_ids
                 self._apply_hidden_options(options)
-                self._hidden_ids = ids
+                self._hidden_stored_ids = ids
                 self._publish_hidden_state()
-                if old != (self._hidden_configured(), ids) and hasattr(self, '_subscriptions'):
+                if old != (self._hidden_configured(), self._hidden_ids) and hasattr(self, '_subscriptions'):
                     self._sync_hidden_hooks()
 
             self._post_ui(publish, epoch=epoch)
 
         try:
-            if run_on_queue(read, PLUGINS_QUEUE) is False:
+            if not run_on_queue(read, PLUGINS_QUEUE):
                 self._hidden_read = None
         except Exception:
             self._hidden_read = None
@@ -1754,13 +2100,43 @@ class PassGuardPlugin(BasePlugin):
             self._applied_hidden_state = state
         return True
 
+    def _remove_notifications_for_dialogs(self, dialog_ids):
+        try:
+            ids = [int(did) for did in (dialog_ids or ())]
+        except Exception:
+            return
+        if not ids:
+            return
+
+        def remove():
+            try:
+                account = get_selected_account()
+                if account is None:
+                    return
+                controller = NotificationsController.getInstance(account)
+                for did in ids:
+                    controller.removeNotificationsForDialog(did)
+            except Exception:
+                self.logger.exception("Could not remove hidden chat notifications")
+
+        try:
+            if Looper.myLooper() != Looper.getMainLooper():
+                self._post_ui(remove)
+            else:
+                remove()
+        except Exception:
+            pass
+
     def on_notification_dispatch(self, param):
         if not self._hidden_active() or not self._hidden_mute_notifications:
             return
+        self._remove_notifications_for_dialogs(self._hidden_notification_ids())
         rows = param.args[0]
         if rows is not None:
+            list_ids = self._list_hidden_ids()
             # The original method signals its latch even for an empty list.
-            param.args[0] = _project_rows(rows, lambda row: self._message_object_dialog_id(row) not in self._hidden_ids)
+            param.args[0] = _project_rows(
+                rows, lambda row: self._message_object_dialog_id(row) not in list_ids)
 
     def _message_object_dialog_id(self, msg_obj):
         try:
@@ -1857,11 +2233,17 @@ class PassGuardPlugin(BasePlugin):
         # reloadHints может задержаться до конца анимации. В пределах прохода UI
         # сравниваем весь порядок в Java, без перехода в Python для каждой строки.
         cached = self._hint_index
-        key = (account, self._hidden_ids)
+        list_ids = self._list_hidden_ids()
+        key = (account, list_ids)
         if cached and cached[0] == key and cached[1].equals(source):
             return cached[2]
         rows = ArrayList(source)
-        result = tuple(i for i in range(int(rows.size())) if not self._is_hidden_object(rows.get(i)))
+        special_ids = list_ids - frozenset(getattr(self, "_hidden_ids", ()) or ())
+        result = tuple(
+            i for i in range(int(rows.size()))
+            if not self._is_hidden_object(rows.get(i))
+            and (not special_ids
+                 or self._object_dialog_id(rows.get(i)) not in special_ids))
         self._hint_index = (key, rows, result)
         if cached is None and self._post_ui(self._forget_hints) is None:
             self._hint_index = None
@@ -1984,7 +2366,8 @@ class PassGuardPlugin(BasePlugin):
                 density = resources.getDisplayMetrics().density
                 self._badge_density = density
             size = int(17 * density)
-            start = len(text) + 1
+            utf16_length = len(text.encode("utf-16-le")) // 2
+            start = utf16_length + 1
             end = start + 1
             spannable_text = text + " \u00a0"
             try:
@@ -2313,7 +2696,7 @@ class PassGuardPlugin(BasePlugin):
             if not self._hidden_configured():
                 return
 
-            self._hidden_ids = self._load_hidden_ids()
+            stored = self._load_hidden_ids()
             dialog_id = self._dialog_id_from_context(context)
             if dialog_id is None:
                 BulletinHelper.show_error(
@@ -2321,23 +2704,24 @@ class PassGuardPlugin(BasePlugin):
                 )
                 return
 
-            if dialog_id in self._hidden_ids:
+            if dialog_id in stored:
                 BulletinHelper.show_info(
                     "Чат уже скрыт", get_last_fragment()
                 )
                 return
 
-            initial = self._hidden_ids
+            initial = stored
             if not self._replace_dialog_ids(initial, initial | {int(dialog_id)}):
                 return
 
             self._cancel_idle_lock_timer()
-            self._set_window_secure_flag(False)
             self._clear_unlock_state()
             self._clear_search_authorization()
+            self._clear_secret_search_results()
             self._clear_open_chat()
             self._mark_hide_exit(dialog_id)
             self._schedule_hidden_screen_close(dialog_id)
+            self._remove_notifications_for_dialogs({int(dialog_id)})
             self._append_audit_log("Чат скрыт")
             BulletinHelper.show_success(
                 "Чат успешно скрыт", get_last_fragment()
@@ -2352,7 +2736,7 @@ class PassGuardPlugin(BasePlugin):
             if not self._hidden_configured():
                 return
 
-            self._hidden_ids = self._load_hidden_ids()
+            stored = self._load_hidden_ids()
             dialog_id = self._dialog_id_from_context(context)
             if dialog_id is None:
                 BulletinHelper.show_error(
@@ -2360,7 +2744,7 @@ class PassGuardPlugin(BasePlugin):
                 )
                 return
 
-            if dialog_id not in self._hidden_ids:
+            if dialog_id not in stored:
                 BulletinHelper.show_info(
                     "Этот чат не скрыт", get_last_fragment()
                 )
@@ -2511,7 +2895,10 @@ class PassGuardPlugin(BasePlugin):
                 param.setResult(None)
             return
         did = self._object_dialog_id(obj)
-        if did not in self._hidden_ids:
+        self_id = (self._self_dialog_id()
+                   if bool(getattr(self, '_hidden_hide_favorites', False)) else None)
+        favorite = self_id is not None and did == self_id
+        if did not in self._hidden_ids and not favorite:
             return
         allowed = False
         try:
@@ -2522,8 +2909,15 @@ class PassGuardPlugin(BasePlugin):
                        and not self._view_field('org.telegram.ui.DialogsActivity', 'onlySelect').getBoolean(activity)
                        and not activity.getActionBar().isActionModeShowed())
         finally:
+            # Sly files from search adapter must never fall through to the
+            # native handler: it treats unknown objects as channel chats.
             if not allowed:
                 param.setResult(None)
+        if favorite:
+            if allowed:
+                self._secret_tap_id = did
+                self._secret_tap_ts = _elapsed()
+            return
         if allowed:
             self._secret_tap_id = did
             self._secret_tap_ts = _elapsed()
@@ -2604,9 +2998,9 @@ class PassGuardPlugin(BasePlugin):
                 return False
             self._closing_fragment_key = key
             self._closing_fragment_ts = now
-            self._set_window_secure_flag(False)
             self._cancel_idle_lock_timer()
             fragment.finishFragment()
+            self._set_window_secure_flag(False)
             return True
         except Exception:
             self.logger.exception(
@@ -2664,11 +3058,11 @@ class PassGuardPlugin(BasePlugin):
                 pass
 
             self._cancel_idle_lock_timer()
-            self._set_window_secure_flag(False)
             self._clear_unlock_state()
             self._clear_search_authorization()
             self._clear_open_chat()
             self._clear_hide_exit()
+            self._clear_secret_search_results()
             fragment = get_last_fragment()
 
             def close():
@@ -2689,6 +3083,7 @@ class PassGuardPlugin(BasePlugin):
                 return
             name = str(top.getClass().getName())
             if "DialogsActivity" in name:
+                self._set_window_secure_flag(False)
                 return
             dialog_id = self._fragment_dialog_id(top)
             if "ChatActivity" in name:
@@ -2845,7 +3240,9 @@ class PassGuardPlugin(BasePlugin):
                 and self._hidden_active()
                 and dialog_id in self._hidden_ids
             ):
-                self._set_window_secure_flag(False, activity)
+                # Keep FLAG_SECURE until the hidden fragment is actually
+                # finished; pausing alone must not expose a recents snapshot.
+                return
         except Exception:
             pass
 
@@ -2905,6 +3302,7 @@ class PassGuardPlugin(BasePlugin):
             self._set_window_secure_flag(False)
             self._clear_unlock_state()
             self._clear_search_authorization()
+            self._clear_secret_search_results()
             self._clear_open_chat()
             self._clear_hide_exit()
             self._closing_fragment_key = None
@@ -2932,7 +3330,10 @@ class PassGuardPlugin(BasePlugin):
     def _visible_rows(self, rows, index_name, resolve, *, ui=True, group=None, titles=None):
         if rows is None or not rows.size():
             return rows if titles is None else (rows, titles)
-        ids = self._hidden_ids
+        list_ids = self._hidden_ids
+        if index_name in ("_row_index", "_search_index", "_recent_index"):
+            list_ids = self._list_hidden_ids()
+        ids = list_ids
         index = getattr(self, index_name, None) if ui else False
         if index is not False:
             try:
@@ -2952,10 +3353,20 @@ class PassGuardPlugin(BasePlugin):
         return _project_rows(rows, lambda row: resolve(row) not in ids)
 
     def _filter_result(self, param, index_name, resolve, *, ui=True):
-        rows = param.getResult()
-        visible = self._visible_rows(rows, index_name, resolve, ui=ui)
-        if visible is not rows:
-            param.setResult(visible)
+        try:
+            rows = param.getResult()
+            if rows is None:
+                return
+            visible = self._visible_rows(rows, index_name, resolve, ui=ui)
+            if visible is not rows:
+                param.setResult(visible)
+        except Exception:
+            # Never fall back to the unfiltered list when a filter breaks.
+            try:
+                param.setResult(ArrayList())
+            except Exception:
+                pass
+            self.log("Не удалось отфильтровать скрытые чаты")
 
     def _view_field(self, cls, name):
         key = cls, name
@@ -3278,12 +3689,14 @@ class PassGuardPlugin(BasePlugin):
     def _recent_add(self, param):
         # On phones onBecomeFullyHidden writes the row after the search query
         # has been cleared. The signed dialog ID remains available at that point.
-        if self._hidden_active() and (int(param.args[0]) in self._hidden_ids
-                                     or self._is_hidden_object(param.args[1])):
+        list_ids = self._list_hidden_ids()
+        if self._hidden_active() and (int(param.args[0]) in list_ids
+                                     or self._object_dialog_id(param.args[1]) in list_ids):
             param.setResult(None)
 
     def _recent_store(self, param):
-        if self._hidden_active() and int(param.args[1]) in self._hidden_ids:
+        if (self._hidden_active()
+                and int(param.args[1]) in self._list_hidden_ids()):
             param.setResult(None)
 
     def _recent_resume(self, param):
@@ -3333,11 +3746,50 @@ class PassGuardPlugin(BasePlugin):
         if param.thisObject is not None:
             self._patch_hidden_search_results(param.thisObject, query_changed=True)
 
+    def _clear_secret_search_results(self, adapter=None):
+        # Leaving hidden chats on background/password change must not leave
+        # secret-query results cached in the dialogs search adapter.
+        PassGuardPlugin._shared_search_ids = set()
+        self._secret_tap_id = None
+        self._secret_tap_ts = 0.0
+        if adapter is None:
+            adapter = getattr(self, "_secret_search_adapter", None)
+        self._secret_search_adapter = None
+
+        def clear():
+            if adapter is None:
+                return
+            try:
+                results_field, names_field, query_field = self._search_adapter_fields()
+                if results_field is not None:
+                    results_field.set(adapter, ArrayList())
+                if names_field is not None:
+                    names_field.set(adapter, ArrayList())
+                if query_field is not None:
+                    query_field.set(adapter, "")
+                adapter.notifyDataSetChanged()
+            except Exception:
+                pass
+
+        if adapter is None:
+            return
+        try:
+            if Looper.myLooper() != Looper.getMainLooper():
+                self._post_ui(clear)
+            else:
+                clear()
+        except Exception:
+            pass
+
     def _patch_hidden_search_results(self, adapter, query_changed=False, retry=True, notify=True):
         if not self._hidden_active():
             return
         results_field, names_field, query_field = self._search_adapter_fields()
         secret = self._hidden_query_matches(query_field.get(adapter))
+        if secret:
+            self._secret_search_adapter = adapter
+        elif getattr(self, "_secret_search_adapter", None) is not None:
+            self._clear_secret_search_results(adapter)
         if not secret or query_changed:
             if PassGuardPlugin._shared_search_ids:
                 PassGuardPlugin._shared_search_ids = set()
@@ -3362,16 +3814,17 @@ class PassGuardPlugin(BasePlugin):
         else:
             results, names = source, labels
             present = set()
+            list_ids = self._list_hidden_ids()
             for index in range(size):
                 row = source.get(index)
                 dialog_id = self._object_dialog_id(row)
-                if dialog_id in self._hidden_ids:
+                if dialog_id in list_ids:
                     present.add(dialog_id)
                     if not self._is_badged_name(labels.get(index)):
                         if names is labels:
                             names = ArrayList(labels)
                         names.set(index, self._badged_name(self._dialog_name(row)))
-            for dialog_id in sorted(self._hidden_ids - present):
+            for dialog_id in sorted(list_ids - present):
                 obj = self._resolve_dialog_object(dialog_id)
                 if obj is None:
                     continue
@@ -3472,13 +3925,44 @@ class PassGuardPlugin(BasePlugin):
         except Exception:
             return False
 
+    @staticmethod
+    def _static_bool_field(cls_ref, field_name, default):
+        # Java static fields may be invisible through getattr(jclass(...)),
+        # while reflection on the class always exposes the real boolean value.
+        try:
+            cls = jclass(cls_ref) if isinstance(cls_ref, str) else cls_ref
+        except Exception:
+            return default
+        current = cls
+        for _ in range(8):
+            if current is None:
+                break
+            try:
+                field = current.getDeclaredField(field_name)
+                field.setAccessible(True)
+                return bool(field.getBoolean(None))
+            except Exception:
+                try:
+                    current = current.getSuperclass()
+                except Exception:
+                    break
+        try:
+            value = getattr(cls, field_name)
+            return default if value is None else bool(value)
+        except Exception:
+            return default
+
     def _can_take_photo(self):
         try:
-            config = jclass(SHARED_CONFIG_CLASS)
-            return (self._ui_epoch is not None and self._option_enabled("send_photo")
-                    and self._option_enabled("enabled") and ApplicationLoader.isScreenOn
-                    and not ApplicationLoader.mainInterfacePaused and not ApplicationLoader.mainInterfaceStopped
-                    and config.appLocked and config.isWaitingForPasscodeEnter and self._has_camera_permission())
+            # Called only from a verified wrong-passcode event. Window/pause flags
+            # are unreliable during the in-app passcode overlay, so they are not
+            # used as gates here: background/stop events cancel capture instead.
+            return bool(
+                self._ui_epoch is not None
+                and self._option_enabled("send_photo")
+                and self._option_enabled("enabled")
+                and self._has_camera_permission()
+            )
         except Exception:
             return False
 
@@ -3541,7 +4025,60 @@ class PassGuardPlugin(BasePlugin):
             if (cached is None or not cached.isFile() or int(cached.length()) <= 0
                     or str(cached.getAbsolutePath()) == tmp.name):
                 return None
+            self._track_prepared_photo(cached)
             return photo
+
+    def _track_prepared_photo(self, cached):
+        try:
+            cache = getattr(self, "_prepared_photo_cache", None)
+            if not isinstance(cache, list):
+                cache = self._prepared_photo_cache = []
+            cache.append((cached, _elapsed() + 60.0))
+        except Exception:
+            pass
+        try:
+            if self._ui_epoch is not None:
+                self._post_ui(lambda: self._cleanup_prepared_photos(False), 60000)
+        except Exception:
+            pass
+
+    def _cleanup_prepared_photos(self, force=False):
+        cache = getattr(self, "_prepared_photo_cache", None)
+        if not isinstance(cache, list) or not cache:
+            return
+        now = _elapsed()
+        kept = []
+        for item in cache:
+            try:
+                cached, expires = item
+            except Exception:
+                continue
+            if not force and float(expires) > now:
+                kept.append(item)
+                continue
+            try:
+                delete = getattr(cached, "delete", None)
+                if callable(delete):
+                    delete()
+            except Exception:
+                pass
+        if kept:
+            self._prepared_photo_cache = kept
+        else:
+            self._prepared_photo_cache = []
+
+    def _photo_failure(self, reason):
+        try:
+            self.log("Фото: " + reason)
+        except Exception:
+            pass
+        try:
+            def record():
+                self._append_audit_log("Фото недоступно: " + reason[:79])
+            if self._ui_epoch is not None:
+                self._post_ui(record)
+        except Exception:
+            pass
 
     def _build_alert_text(self, attempt_num=1, is_test=False, occurred=None):
         if is_test:
@@ -3599,6 +4136,11 @@ class PassGuardPlugin(BasePlugin):
                 if time.monotonic() >= deadline or revision is not self._delivery_revision:
                     status = "timeout"
                 report(status)
+            if status in ("failed", "timeout"):
+                try:
+                    self._cleanup_prepared_photos(True)
+                except Exception:
+                    pass
 
         def active():
             return (epoch is not None and epoch is self._ui_epoch and not cancelled.is_set()
@@ -3615,14 +4157,16 @@ class PassGuardPlugin(BasePlugin):
                 if not active():
                     return finish("failed")
                 if destination == 1:
-                    self._send_to_username(account, text, active, finish, photo=photo)
+                    self._send_to_username(account, text, active, finish, photo=photo,
+                                           photo_path=self._photo_path(account, photo))
                 elif destination == 2:
                     finish("confirmed" if self._send_to_bot(text, active, photo) else "failed")
                 else:
                     user = client.get_user_config(account).getCurrentUser()
                     if user is None or not active():
                         return finish("failed")
-                    finish(self._send_to_peer(account, user.id, text, photo))
+                    finish(self._send_to_peer(account, user.id, text, photo,
+                                              self._photo_path(account, photo)))
             except Exception:
                 finish("failed")
 
@@ -3641,7 +4185,10 @@ class PassGuardPlugin(BasePlugin):
                             self._append_audit_log("Не удалось сохранить снимок")
                     try:
                         photo = jpeg if destination == 2 else self._prepare_alert_photo(account, jpeg, active)
-                    except Exception:
+                        if photo is None:
+                            self._photo_failure("подготовка файла")
+                    except Exception as error:
+                        self._photo_failure("подготовка файла (" + type(error).__name__ + ")")
                         photo = None
                 if not active():
                     return finish("failed")
@@ -3656,19 +4203,44 @@ class PassGuardPlugin(BasePlugin):
                 timer = self._post_ui(lambda: finish("timeout"), 30000, epoch=epoch)
                 if timer is None:
                     return finish("failed")
-            if with_photo and self._capture is None and active() and self._can_take_photo():
+            capture = getattr(self, "_capture", None)
+            if (capture is not None and
+                    (getattr(capture, "closed", False) or
+                     time.monotonic() >= getattr(capture, "deadline", 0.0))):
+                self._capture = None
+                capture = None
+            if with_photo and capture is None and active() and self._can_take_photo():
                 self._capture = _FrontPhoto(self, active, deliver)
                 self._capture.start()
             else:
+                if with_photo:
+                    self._photo_failure(
+                        "камера занята" if capture is not None else
+                        "нет разрешения камеры" if not self._has_camera_permission() else
+                        "настройка недоступна")
                 deliver()
         except Exception:
             finish("failed")
 
     @staticmethod
-    def _send_to_peer(account, peer, text, photo=None):
+    def _photo_path(account, photo):
+        if photo is None:
+            return None
+        try:
+            main = photo.sizes.get(photo.sizes.size() - 1)
+            cached = client.get_file_loader(account).getPathToAttach(main.location, True)
+            path = str(cached.getAbsolutePath()) if cached is not None else ""
+            return path or None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _send_to_peer(account, peer, text, photo=None, photo_path=None):
         params = {"peer": peer, "notify": False}
         if photo is not None:
             params.update(photo=photo, caption=text)
+            if photo_path:
+                params["path"] = photo_path
         else:
             params["message"] = text
         result = client.send_message(params, account=account)
@@ -3710,7 +4282,7 @@ class PassGuardPlugin(BasePlugin):
                     return sign * value
         return None
 
-    def _send_to_username(self, account, text, active, finish, photo=None):
+    def _send_to_username(self, account, text, active, finish, photo=None, photo_path=None):
         username = self._normalize_username(self.get_setting("target_username", ""))
         if not username:
             return finish("failed")
@@ -3731,7 +4303,7 @@ class PassGuardPlugin(BasePlugin):
                     controller.putChats(response.chats, False)
                 if not active():
                     return finish("failed")
-                finish(self._send_to_peer(account, peer, text, photo))
+                finish(self._send_to_peer(account, peer, text, photo, photo_path))
             except Exception:
                 finish("failed")
 
@@ -3794,7 +4366,7 @@ class PassGuardPlugin(BasePlugin):
 
     def _unlock_settings(self):
         self._cancel_settings_timer()
-        self._settings_deadline = deadline = _elapsed() + SETTINGS_TIMEOUT
+        self._settings_deadline = deadline = _elapsed() + self._get_settings_timeout_seconds()
         self._schedule_settings_lock(deadline)
         self._request_refresh()
         return self._settings_deadline is not None
@@ -3821,15 +4393,37 @@ class PassGuardPlugin(BasePlugin):
             except Exception:
                 pass
 
+    def _close_protected_tab(self, retries=4):
+        try:
+            if self._ui_epoch is None:
+                return
+            fragment = get_last_fragment()
+            if fragment is None:
+                return
+            name = str(fragment.getClass().getName())
+            if name not in (_PLUGINS_ACTIVITY, _PLUGIN_SETTINGS_ACTIVITY):
+                return
+            if Looper.myLooper() != Looper.getMainLooper():
+                self._post_ui(lambda: self._close_protected_tab(retries))
+                return
+            fragment.finishFragment()
+            if name == _PLUGIN_SETTINGS_ACTIVITY and retries > 0:
+                self._post_ui(lambda: self._close_protected_tab(retries - 1), 120)
+        except Exception:
+            pass
+
     def _expire_settings(self, deadline):
         if deadline != self._settings_deadline or deadline is None:
             return
         self._cancel_settings_timer()
         self._backup_job = None
+        self._import_job = None
+        self._plugins_unlock_builder = None
         self._dismiss_dialogs(self._dialogs)
         confirmation, self._confirmation = self._confirmation, None
         self._dispose_confirmation(confirmation)
-        self._request_refresh()
+        self._close_protected_tab()
+        self._request_refresh(0)
 
     def _lock_settings_now(self, *_):
         self._expire_settings(self._settings_deadline)
@@ -3839,7 +4433,8 @@ class PassGuardPlugin(BasePlugin):
             return False
         if not self._is_settings_unlocked():
             self._request_refresh()
-            BulletinHelper.show_error("Разблокируйте настройки Security Manager")
+            BulletinHelper.show_error(
+                "Откройте вкладку «Плагины» и введите пароль")
             return False
         return True
 
@@ -3921,14 +4516,47 @@ class PassGuardPlugin(BasePlugin):
         layout.addView(field, LinearLayout.LayoutParams(-1, -2))
         return layout, field
 
-    def _prompt_unlock_settings(self, *args):
+    def on_plugins_fragment_create(self, param):
+        try:
+            if self._ui_epoch is None:
+                return
+            if not self._is_settings_lock_active() or self._is_settings_unlocked():
+                return
+            param.setResult(False)
+            pending = getattr(self, "_plugins_unlock_builder", None)
+            if pending is not None and self._dialog_current(pending):
+                return
+            self._prompt_unlock_settings(
+                target=param.thisObject, origin=get_last_fragment())
+        except Exception:
+            try:
+                param.setResult(False)
+            except Exception:
+                pass
+
+    def on_preferences_resume(self, param):
+        try:
+            if self._ui_epoch is None or not self._is_settings_lock_active() or self._is_settings_unlocked():
+                return
+            fragment = param.thisObject
+            name = str(fragment.getClass().getName())
+            if name not in (_PLUGINS_ACTIVITY, _PLUGIN_SETTINGS_ACTIVITY):
+                return
+            pending = getattr(self, "_plugins_unlock_builder", None)
+            if pending is not None and self._dialog_current(pending):
+                return
+            self._post_ui(fragment.finishFragment, 0)
+        except Exception:
+            pass
+
+    def _prompt_unlock_settings(self, *args, target=None, origin=None):
         try:
             activity = self._dialog_activity()
             if activity is None:
                 return
 
             layout, field = self._make_edit_text_field(
-                activity, "Мастер-пароль плагина"
+                activity, "Пароль вкладки «Плагины»"
             )
 
             def verify(builder, which):
@@ -3939,27 +4567,60 @@ class PassGuardPlugin(BasePlugin):
                     self.get_setting("settings_lock_code", "") or ""
                 ).strip()
                 field.setText("")
+                now = _elapsed()
+                blocked_until = float(getattr(self, "_unlock_blocked_until", 0.0) or 0.0)
+                if now < blocked_until:
+                    BulletinHelper.show_error(
+                        "Слишком много попыток. Повторите через %d с."
+                        % max(1, int(ceil(blocked_until - now))),
+                        get_last_fragment())
+                    return
                 if entered and entered == expected and self._is_settings_lock_active():
+                    self._unlock_failures = 0
+                    self._unlock_blocked_until = 0.0
+                    self._plugins_unlock_builder = None
                     builder.dismiss()
                     if self._unlock_settings():
-                        BulletinHelper.show_success("Настройки открыты на 3 минуты", get_last_fragment())
-                else:
-                    self._append_audit_log("Попытка входа в плагин")
-                    BulletinHelper.show_error(
-                        "Неверный мастер-пароль", get_last_fragment()
-                    )
+                        BulletinHelper.show_success(
+                            "Раздел «Плагины» открыт на " + self._settings_timeout_label(),
+                            get_last_fragment())
+                        if target is not None and origin is not None:
+                            def reopen():
+                                try:
+                                    origin.presentFragment(target)
+                                except Exception:
+                                    BulletinHelper.show_error(
+                                        "Не удалось открыть раздел «Плагины»")
 
-            self._show_owned(activity, lambda dialog: dialog.set_title(
-                "Доступ ограничен"
-            ).set_message(
-                "Введите мастер-пароль плагина для просмотра и изменения настроек."
-            ).set_view(layout).set_positive_button(
-                "Разблокировать", verify
-            ).set_negative_button(
-                "Отмена", None
-            ))
+                            self._post_ui(reopen, 0)
+                else:
+                    failures = int(getattr(self, "_unlock_failures", 0) or 0) + 1
+                    self._append_audit_log("Попытка входа в плагин")
+                    if failures >= 5:
+                        self._unlock_failures = 0
+                        self._unlock_blocked_until = now + 30.0
+                        BulletinHelper.show_error(
+                            "Слишком много неверных попыток. Вход в раздел «Плагины» заблокирован на 30 секунд",
+                            get_last_fragment())
+                    else:
+                        self._unlock_failures = failures
+                        BulletinHelper.show_error(
+                            "Неверный пароль", get_last_fragment()
+                        )
+
+            def configure(dialog):
+                self._plugins_unlock_builder = dialog
+                dialog.set_title(
+                    "Вход в раздел «Плагины»"
+                ).set_message(
+                    "Введите пароль, чтобы открыть вкладку «Плагины»."
+                ).set_view(layout).set_positive_button(
+                    "Открыть", verify
+                ).set_negative_button("Отмена", None)
+
+            self._show_owned(activity, configure)
         except Exception:
-            self.logger.exception("Failed to prompt settings unlock")
+            self.logger.exception("Failed to prompt plugins tab unlock")
 
     def _save_protected(self, expected, changes):
         # Only write keys from this dialog. A later edit must survive a stale callback.
@@ -4011,8 +4672,10 @@ class PassGuardPlugin(BasePlugin):
                 self._cancel_settings_timer()
 
     def _on_set_settings_lock_code_click(self, *_):
-        self._edit_secret("settings_lock_code", "Мастер-пароль плагина",
-                          "После сохранения блокировка включится. Доступ действует 3 минуты.")
+        self._edit_secret(
+            "settings_lock_code", "Пароль вкладки «Плагины»",
+            "После сохранения вход на вкладку «Плагины» будет защищён паролем. Доступ действует %s."
+            % self._settings_timeout_label())
 
     def _edit_secret(self, key, title, message):
         try:
@@ -4050,6 +4713,7 @@ class PassGuardPlugin(BasePlugin):
                         self._clear_open_chat()
                         self._clear_unlock_state()
                         self._clear_search_authorization()
+                        self._clear_secret_search_results()
                         self._publish_hidden_state()
                         self._sync_hidden_hooks()
                         self._refresh_hidden_menu()
@@ -4119,6 +4783,317 @@ class PassGuardPlugin(BasePlugin):
         except Exception:
             BulletinHelper.show_error("Не удалось открыть окно резервной копии")
 
+    def _export_backup_file_dialog(self, *args):
+        try:
+            if not self._settings_access():
+                return
+            self._process_file_export()
+        except Exception:
+            BulletinHelper.show_error("Не удалось начать экспорт в файл")
+
+    def _process_file_export(self, password=None):
+        if self._backup_job is not None:
+            return BulletinHelper.show_info("Дождитесь завершения обработки копии")
+        fragment, epoch = get_last_fragment(), self._ui_epoch
+        job = self._backup_job = object()
+
+        def publish(result):
+            if self._backup_job is not job:
+                return
+            self._backup_job = None
+            if fragment != get_last_fragment() or not self._settings_access():
+                return
+            if result is None:
+                return BulletinHelper.show_error(
+                    "Не удалось создать файл резервной копии", fragment)
+            filename, location = result
+            BulletinHelper.show_success(
+                "Файл сохранён: %s" % location, fragment)
+
+        def worker():
+            if (self._backup_job is not job or self._ui_epoch is not epoch
+                    or not self._is_settings_unlocked()):
+                return
+            try:
+                current = _snapshot_full(self.export_settings())
+                text = _plain_backup(current)
+                filename = (_BACKUP_FILE_PREFIX
+                            + datetime.now().strftime("%Y%m%d-%H%M%S")
+                            + _BACKUP_FILE_SUFFIX)
+
+                def guard():
+                    return (self._backup_job is job and self._ui_epoch is epoch
+                            and self._is_settings_unlocked())
+
+                location = self._write_backup_file(text, filename, guard)
+                if not guard():
+                    if self._backup_job is job:
+                        self._backup_job = None
+                    return
+                result = (filename, location)
+            except Exception:
+                result = None
+            if self._post_ui(lambda: publish(result), epoch=epoch) is None and self._backup_job is job:
+                self._backup_job = None
+
+        try:
+            threading.Thread(target=worker, name="SecurityBackupFile", daemon=True).start()
+        except Exception:
+            self._backup_job = None
+            raise
+
+    @staticmethod
+    def _write_backup_file(text, filename, guard=None):
+        def ensure():
+            if guard is not None and not guard():
+                raise RuntimeError()
+
+        context = ApplicationLoader.applicationContext
+        if int(Build.VERSION.SDK_INT) >= 29:
+            ensure()
+            resolver = context.getContentResolver()
+            values = ContentValues()
+            values.put("_display_name", filename)
+            values.put("mime_type", "application/octet-stream")
+            values.put("relative_path", Environment.DIRECTORY_DOWNLOADS + "/SecurityManager")
+            uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if uri is None:
+                raise RuntimeError()
+            try:
+                ensure()
+                stream = resolver.openOutputStream(uri)
+                if stream is None:
+                    raise RuntimeError()
+                writer = OutputStreamWriter(stream, "UTF-8")
+                try:
+                    writer.write(text)
+                    writer.flush()
+                    ensure()
+                finally:
+                    writer.close()
+            except Exception:
+                try:
+                    resolver.delete(uri, None, None)
+                except Exception:
+                    pass
+                raise
+            return "Download/SecurityManager/" + filename
+        ensure()
+        base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if base is None:
+            raise RuntimeError()
+        directory = os.path.join(str(base), "SecurityManager")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, filename)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=directory,
+                    prefix=".backup-", suffix=".tmp", delete=False) as handle:
+                tmp_path = handle.name
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            ensure()
+            os.replace(tmp_path, path)
+            tmp_path = None
+            try:
+                ensure()
+            except Exception:
+                try:
+                    os.unlink(path)
+                except Exception:
+                    pass
+                raise
+            return path
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _list_backup_files():
+        context = ApplicationLoader.applicationContext
+        items = []
+        if int(Build.VERSION.SDK_INT) >= 29:
+            resolver = context.getContentResolver()
+            cursor = None
+            try:
+                cursor = resolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, None, None, None,
+                    "date_modified DESC")
+                if cursor is None:
+                    return items
+                name_idx = int(cursor.getColumnIndex("_display_name"))
+                id_idx = int(cursor.getColumnIndex("_id"))
+                size_idx = int(cursor.getColumnIndex("_size"))
+                date_idx = int(cursor.getColumnIndex("date_modified"))
+                if name_idx < 0 or id_idx < 0:
+                    return items
+                while cursor.moveToNext() and len(items) < 50:
+                    name = str(cursor.getString(name_idx) or "")
+                    if not (name.startswith(_BACKUP_FILE_PREFIX)
+                            and name.endswith(_BACKUP_FILE_SUFFIX)):
+                        continue
+                    try:
+                        mid = int(cursor.getLong(id_idx))
+                        size = int(cursor.getLong(size_idx)) if size_idx >= 0 else 0
+                        date = int(cursor.getLong(date_idx)) if date_idx >= 0 else 0
+                    except Exception:
+                        continue
+                    uri = ContentUris.withAppendedId(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, mid)
+                    items.append({"name": name, "uri": uri, "size": size, "date": date})
+            finally:
+                if cursor is not None:
+                    cursor.close()
+            return items
+        base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if base is None:
+            return items
+        directory = os.path.join(str(base), "SecurityManager")
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return items
+        for name in sorted(names, reverse=True):
+            if not (name.startswith(_BACKUP_FILE_PREFIX)
+                    and name.endswith(_BACKUP_FILE_SUFFIX)):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                items.append({"name": name, "path": path,
+                              "size": os.path.getsize(path), "date": os.path.getmtime(path)})
+            except OSError:
+                continue
+            if len(items) >= 50:
+                break
+        return items
+
+    @staticmethod
+    def _read_backup_file(item):
+        path = item.get("path")
+        if path:
+            if os.path.getsize(path) > _FULL_TEXT_LIMIT:
+                raise ValueError()
+            with open(path, "r", encoding="utf-8") as handle:
+                return handle.read(_FULL_TEXT_LIMIT + 1)
+        context = ApplicationLoader.applicationContext
+        stream = context.getContentResolver().openInputStream(item["uri"])
+        if stream is None:
+            raise RuntimeError()
+        reader = BufferedReader(InputStreamReader(stream, "UTF-8"))
+        chunks, total = [], 0
+        try:
+            while True:
+                line = reader.readLine()
+                if line is None:
+                    break
+                text = str(line)
+                total += len(text) + 1
+                if total > _FULL_TEXT_LIMIT:
+                    raise ValueError()
+                chunks.append(text)
+        finally:
+            reader.close()
+        return "\n".join(chunks)
+
+    def _pick_backup_file(self, *args):
+        try:
+            if not self._settings_access():
+                return
+            activity = self._dialog_activity()
+            fragment, epoch = get_last_fragment(), self._ui_epoch
+            if activity is None or fragment is None:
+                return
+
+            def finish(items):
+                if epoch is None or epoch != self._ui_epoch or fragment != get_last_fragment():
+                    return
+                if not self._is_settings_unlocked():
+                    return
+                if items is None:
+                    return BulletinHelper.show_error(
+                        "Не удалось прочитать список файлов копий", fragment)
+                if not items:
+                    return BulletinHelper.show_info(
+                        "В Download/SecurityManager нет файлов .smbak", fragment)
+                labels = []
+                for item in items:
+                    size = int(item.get("size") or 0)
+                    labels.append(item["name"] + (" · %d КБ" % max(1, (size + 1023) // 1024)
+                                                  if size else ""))
+
+                def choose(builder, which):
+                    if not self._dialog_current(builder) or not self._settings_access():
+                        return
+                    try:
+                        item = items[int(which)]
+                        raw = self._read_backup_file(item).strip()
+                        if not (raw.startswith(_FULL_PREFIX)
+                                or raw.startswith(_PLAIN_PREFIX)):
+                            raise ValueError()
+                        builder.dismiss()
+                        if raw.startswith(_PLAIN_PREFIX):
+                            self._process_backup("", raw)
+                        else:
+                            self._restore_backup_file_dialog(item["name"], raw)
+                    except Exception:
+                        BulletinHelper.show_error("Не удалось прочитать выбранный файл")
+
+                self._show_owned(activity, lambda dialog: dialog.set_title(
+                    "Выберите файл копии"
+                ).set_message(
+                    "Файлы из папки Download/SecurityManager"
+                ).set_items(labels, choose).set_negative_button("Отмена", None))
+
+            def worker():
+                try:
+                    items = self._list_backup_files()
+                except Exception:
+                    items = None
+                self._post_ui(lambda: finish(items), epoch=epoch)
+
+            threading.Thread(target=worker, name="SecurityBackupList", daemon=True).start()
+        except Exception:
+            BulletinHelper.show_error("Не удалось открыть список файлов")
+
+    def _restore_backup_file_dialog(self, name, raw):
+        try:
+            if not self._settings_access():
+                return
+            activity = self._dialog_activity()
+            if activity is None:
+                return
+            layout, field = self._make_edit_text_field(activity, "Пароль копии")
+
+            def submit(builder, which):
+                if not self._dialog_current(builder) or not self._settings_access():
+                    return
+                try:
+                    password = str(field.getText().toString())
+                    if not password.strip() or len(password) > 1024:
+                        return BulletinHelper.show_error(
+                            "Пароль копии должен содержать от 1 до 1024 символов")
+                    builder.dismiss()
+                    self._process_backup(password, raw)
+                except Exception:
+                    BulletinHelper.show_error("Не удалось начать восстановление")
+                finally:
+                    field.setText("")
+
+            self._show_owned(activity, lambda dialog: dialog.set_title(
+                "Пароль файла копии"
+            ).set_message(
+                "Файл: %s. Перед записью вы увидите сводку изменений." % name
+            ).set_view(layout).set_positive_button(
+                "Проверить", submit
+            ).set_negative_button("Отмена", None))
+        except Exception:
+            BulletinHelper.show_error("Не удалось открыть окно восстановления")
+
     def _process_backup(self, password, raw):
         if self._backup_job is not None:
             return BulletinHelper.show_info("Дождитесь завершения обработки копии")
@@ -4132,8 +5107,9 @@ class PassGuardPlugin(BasePlugin):
             if fragment != get_last_fragment() or not self._settings_access():
                 return
             if result is None:
-                return BulletinHelper.show_error("Проверьте пароль и целостность копии" if raw is not None
-                                                 else "Не удалось создать полную копию. Проверьте настройки.")
+                return BulletinHelper.show_error(
+                    "Проверьте целостность копии" if raw is not None
+                    else "Не удалось создать полную копию. Проверьте настройки.")
             try:
                 if raw is not None:
                     prefs, expected = result
@@ -4150,8 +5126,12 @@ class PassGuardPlugin(BasePlugin):
                 return
             try:
                 current = _snapshot_full(self.export_settings())
-                result = ((_decrypt_backup(raw, password), current) if raw is not None
-                          else _encrypt_backup(current, password))
+                if raw is not None:
+                    prefs = (_parse_plain_backup(raw) if raw.startswith(_PLAIN_PREFIX)
+                             else _decrypt_backup(raw, password))
+                    result = (prefs, current)
+                else:
+                    result = _encrypt_backup(current, password)
             except Exception:
                 result = None
             if self._post_ui(lambda: publish(result), epoch=epoch) is None and self._backup_job is job:
@@ -4227,7 +5207,8 @@ class PassGuardPlugin(BasePlugin):
         self._set_window_secure_flag(False)
         self._apply_hidden_options(self._read_hidden_options())
         self._dynamic_app_password = self.get_setting("dynamic_app_password", False) is True
-        self._hidden_ids = self._load_hidden_ids()
+        self._hidden_stored_ids = self._load_hidden_ids()
+        self._hidden_ids = self._hidden_stored_ids
         self._publish_hidden_state()
         self._sync_hidden_hooks()
         self._refresh_hidden_menu()
@@ -4246,9 +5227,9 @@ class PassGuardPlugin(BasePlugin):
         if any(prefs[k] != expected[k] for k in ("destination", "target_username", "bot_chat_id", "bot_token")):
             summary.append("Данные получателя или бота изменятся.")
         if prefs["settings_lock_enabled"]:
-            summary.append("Для входа в настройки понадобится мастер-пароль из копии.")
+            summary.append("Для входа на вкладку «Плагины» понадобится пароль из копии.")
         elif expected["settings_lock_enabled"]:
-            summary.append("Блокировка настроек отключится.")
+            summary.append("Блокировка вкладки «Плагины» отключится.")
         if prefs["duress_enabled"]:
             summary.append("Выход по экстренному коду будет включён.")
         summary.append("Записи журнала сохранятся.")
@@ -4270,22 +5251,35 @@ class PassGuardPlugin(BasePlugin):
                 "rollback_failed": "Не удалось подтвердить восстановление. Проверьте настройки.",
             }[status])
 
+        job_box = [None]
+
         def worker():
             if self._ui_epoch is not epoch:
+                if job_box[0] is not None and getattr(self, "_import_job", None) is job_box[0]:
+                    self._import_job = None
                 return
             try:
                 status = self._apply_full_backup(prefs, expected, epoch)
             except Exception:
                 status = "read"
-            self._post_ui(lambda: publish(status), epoch=epoch)
+            if job_box[0] is not None and getattr(self, "_import_job", None) is job_box[0]:
+                self._import_job = None
+            if self._post_ui(lambda: publish(status), epoch=epoch) is None:
+                self._import_job = None
 
         def apply(builder, which):
             if epoch is not self._ui_epoch or not self._dialog_current(builder) or not self._settings_access():
                 return
+            if getattr(self, "_import_job", None) is not None:
+                return
+            job = self._import_job = job_box[0] = object()
             try:
-                if run_on_queue(worker, PLUGINS_QUEUE) is False:
+                builder.dismiss()
+                if not run_on_queue(worker, PLUGINS_QUEUE):
                     raise RuntimeError()
             except Exception:
+                if getattr(self, "_import_job", None) is job:
+                    self._import_job = None
                 BulletinHelper.show_error("Не удалось начать восстановление")
 
         self._show_owned(activity, lambda dialog: dialog.set_title("Восстановить настройки?").set_message(
@@ -4380,8 +5374,12 @@ class PassGuardPlugin(BasePlugin):
                     "rollback_failed": "Не удалось подтвердить восстановление. Проверьте настройки.",
                 }[status], get_last_fragment())
 
+        job_box = [None]
+
         def worker():
             if self._ui_epoch is not epoch:
+                if job_box[0] is not None and getattr(self, "_import_job", None) is job_box[0]:
+                    self._import_job = None
                 return
             try:
                 with _PREFS_LOCK:
@@ -4389,15 +5387,24 @@ class PassGuardPlugin(BasePlugin):
                               if self._is_settings_unlocked() else "changed")
             except Exception:
                 status = "read"
-            self._post_ui(lambda: publish(status), epoch=epoch)
+            if job_box[0] is not None and getattr(self, "_import_job", None) is job_box[0]:
+                self._import_job = None
+            if self._post_ui(lambda: publish(status), epoch=epoch) is None:
+                self._import_job = None
 
         def apply(builder, which):
             if self._ui_epoch is not epoch or not self._dialog_current(builder) or not self._settings_access():
                 return
+            if getattr(self, "_import_job", None) is not None:
+                return
+            job = self._import_job = job_box[0] = object()
             try:
-                if run_on_queue(worker, PLUGINS_QUEUE) is False:
+                builder.dismiss()
+                if not run_on_queue(worker, PLUGINS_QUEUE):
                     raise RuntimeError()
             except Exception:
+                if getattr(self, "_import_job", None) is job:
+                    self._import_job = None
                 BulletinHelper.show_error("Не удалось начать импорт")
 
         self._show_owned(activity, lambda dialog: dialog.set_title("Применить общие настройки?").set_message(
@@ -4453,17 +5460,23 @@ class PassGuardPlugin(BasePlugin):
         self._cancel_capture()
 
     def _on_send_photo_change(self, value):
+        if not self._settings_access():
+            return
         self._invalidate_delivery()
-        self.set_setting("send_photo", value is True, reload_settings=True)
+        self.set_setting("send_photo", value is True, reload_settings=False)
+        if value is True and not self._has_camera_permission():
+            self._post_ui(self._request_photo_permission, 100)
 
     def _on_auto_delete_photo_change(self, value):
+        if not self._settings_access():
+            return
         self._pref_revisions["auto_delete_photo"] = object()
-        self.set_setting("auto_delete_photo", value is not False, reload_settings=True)
+        self.set_setting("auto_delete_photo", value is not False, reload_settings=False)
 
     def _request_photo_permission(self, *_):
         try:
             if (self._ui_epoch is None or not self._is_settings_unlocked()
-                    or not self._option_enabled("enabled") or not self._option_enabled("send_photo")):
+                    or not self._option_enabled("send_photo")):
                 return
             if self._has_camera_permission():
                 self._request_refresh()
@@ -4478,30 +5491,62 @@ class PassGuardPlugin(BasePlugin):
             BulletinHelper.show_error("Разрешите доступ к камере в настройках Android для exteraGram")
 
     def _on_enabled_change(self, value):
+        if not self._settings_access():
+            return
         self._invalidate_delivery()
-        self.set_setting("enabled", value is True, reload_settings=True)
+        self.set_setting("enabled", value is True, reload_settings=False)
+        if value is True and self._option_enabled("send_photo") and not self._has_camera_permission():
+            self._post_ui(self._request_photo_permission, 100)
 
     def _on_destination_change(self, value):
+        if not self._settings_access():
+            return
         self._invalidate_delivery()
-        self.set_setting("destination", int(value), reload_settings=True)
+        self.set_setting("destination", int(value), reload_settings=False)
 
     def _on_alert_threshold_change(self, value):
+        if not self._settings_access():
+            return
         self._invalidate_delivery()
         self.set_setting(
-            "alert_attempt_threshold", int(value), reload_settings=True
+            "alert_attempt_threshold", int(value), reload_settings=False
         )
 
     def _on_include_context_change(self, value):
+        if not self._settings_access():
+            return
         self._invalidate_delivery()
         self.set_setting(
-            "include_device_context", value is True, reload_settings=True
+            "include_device_context", value is True, reload_settings=False
         )
 
     def _on_audit_log_enabled_change(self, value):
+        if not self._settings_access():
+            return
         self._pref_revisions["audit_log_enabled"] = object()
         self.set_setting(
-            "audit_log_enabled", bool(value), reload_settings=True
+            "audit_log_enabled", bool(value), reload_settings=False
         )
+
+    def _on_audit_filter_change(self, value):
+        if not self._settings_access():
+            return
+        index = int(value)
+        if 0 <= index < len(_AUDIT_FILTERS):
+            self.set_setting("audit_filter", index, reload_settings=False)
+
+    def _on_settings_timeout_change(self, value):
+        if not self._settings_access():
+            return
+        index = int(value)
+        if not 0 <= index < len(_SETTINGS_TIMEOUT_SECONDS):
+            return
+        self.set_setting("settings_lock_timeout", index, reload_settings=False)
+        if self._is_settings_unlocked() and self._is_settings_lock_active():
+            self._cancel_settings_timer()
+            self._settings_deadline = deadline = (
+                _elapsed() + _SETTINGS_TIMEOUT_SECONDS[index])
+            self._schedule_settings_lock(deadline)
 
     def _on_test_alert_click(self, *args):
         fragment, epoch = get_last_fragment(), self._ui_epoch
@@ -4537,84 +5582,131 @@ class PassGuardPlugin(BasePlugin):
         self._save_protected({"duress_enabled": True}, {"duress_enabled": False})
 
     def _on_hidden_enabled_change(self, value):
+        if not self._settings_access():
+            return
         self._hidden_enabled = bool(value)
         self.set_setting(
-            "hidden_enabled", self._hidden_enabled, reload_settings=True
+            "hidden_enabled", self._hidden_enabled, reload_settings=False
         )
-        self._hidden_ids = self._load_hidden_ids()
+        self._hidden_stored_ids = self._load_hidden_ids()
+        self._hidden_ids = self._hidden_stored_ids
         self._publish_hidden_state()
         self._sync_hidden_hooks()
         self._refresh_hidden_menu()
-        if not self._hidden_enabled:
+        if self._hidden_enabled:
+            if bool(getattr(self, "_hidden_mute_notifications", True)):
+                self._remove_notifications_for_dialogs(self._hidden_notification_ids())
+        else:
             self._cancel_idle_lock_timer()
             self._set_window_secure_flag(False)
             self._clear_unlock_state()
             self._clear_search_authorization()
+            self._clear_secret_search_results()
             self._clear_open_chat()
             self._clear_hide_exit()
 
     def _on_hidden_exit_on_background_change(self, value):
+        if not self._settings_access():
+            return
         self._hidden_exit_on_bg = bool(value)
         self.set_setting(
             "hidden_exit_on_background",
             self._hidden_exit_on_bg,
-            reload_settings=True,
+            reload_settings=False,
         )
-        self._hidden_ids = self._load_hidden_ids()
+        self._hidden_stored_ids = self._load_hidden_ids()
+        self._hidden_ids = self._hidden_stored_ids
         self._publish_hidden_state()
 
     def _on_hidden_mute_notifications_change(self, value):
+        if not self._settings_access():
+            return
         self._hidden_mute_notifications = bool(value)
         self.set_setting(
             "hidden_mute_notifications",
             self._hidden_mute_notifications,
-            reload_settings=True,
+            reload_settings=False,
         )
         self._publish_hidden_state()
+        if self._hidden_mute_notifications and bool(getattr(self, "_hidden_enabled", False)):
+            self._remove_notifications_for_dialogs(self._hidden_notification_ids())
+
+    def _on_hidden_hide_favorites_change(self, value):
+        if not self._settings_access():
+            return
+        self._hidden_hide_favorites = bool(value)
+        self.set_setting(
+            "hidden_hide_favorites",
+            self._hidden_hide_favorites,
+            reload_settings=False,
+        )
+        self._publish_hidden_state()
+        self._sync_hidden_hooks()
+        self._clear_search_authorization()
+        self._clear_secret_search_results()
+        self._refresh_hidden_menu()
+        if (self._hidden_hide_favorites and self._hidden_configured()
+                and bool(getattr(self, "_hidden_mute_notifications", True))):
+            self._remove_notifications_for_dialogs(self._hidden_notification_ids())
 
     def _on_hidden_prevent_screenshots_change(self, value):
+        if not self._settings_access():
+            return
         self._hidden_prevent_screenshots = bool(value)
         self.set_setting(
             "hidden_prevent_screenshots",
             self._hidden_prevent_screenshots,
-            reload_settings=True,
+            reload_settings=False,
         )
         self._publish_hidden_state()
         if not self._hidden_prevent_screenshots:
             self._set_window_secure_flag(False)
 
     def _on_hidden_idle_timeout_change(self, value):
+        if not self._settings_access():
+            return
+        value = int(value)
         self.set_setting(
-            "hidden_idle_timeout", int(value), reload_settings=True
+            "hidden_idle_timeout", value, reload_settings=False
         )
-        if int(value) == 0:
-            session = self._idle_session
-            self._cancel_idle_lock_timer()
-            if session is not None:
-                self._idle_session = (session[0], None)
+        session = getattr(self, "_idle_session", None)
+        if session is None:
+            return
+        dialog_id = session[0]
+        self._cancel_idle_lock_timer()
+        if value <= 0 or not self._secret_unlocked(dialog_id):
+            self._idle_session = (dialog_id, None)
+            return
+        self._arm_idle_lock_timer(dialog_id)
 
     def _on_hidden_dynamic_password_change(self, value):
+        if not self._settings_access():
+            return
         self._hidden_dynamic_password = bool(value)
         self.set_setting(
             "hidden_dynamic_password",
             self._hidden_dynamic_password,
-            reload_settings=True,
+            reload_settings=False,
         )
-        self._hidden_ids = self._load_hidden_ids()
+        self._hidden_stored_ids = self._load_hidden_ids()
+        self._hidden_ids = self._hidden_stored_ids
         self._publish_hidden_state()
         self._sync_hidden_hooks()
         self._cancel_idle_lock_timer()
         self._clear_open_chat()
         self._clear_unlock_state()
         self._clear_search_authorization()
+        self._clear_secret_search_results()
         self._refresh_hidden_menu()
 
     def _on_dynamic_app_password_change(self, value):
+        if not self._settings_access():
+            return
         self._dynamic_app_password = bool(value)
         self.set_setting(
             "dynamic_app_password",
             self._dynamic_app_password,
-            reload_settings=True,
+            reload_settings=False,
         )
 
     def _on_hidden_password_click(self, *_):
@@ -4625,6 +5717,7 @@ class PassGuardPlugin(BasePlugin):
         try:
             if not self._settings_access() or not self._unhide_dialog_by_id(dialog_id):
                 return
+            self._append_audit_log("Чат возвращён")
             BulletinHelper.show_success(
                 "Чат «%s» возвращён в общий список" % title,
                 get_last_fragment(),
@@ -4658,7 +5751,9 @@ class PassGuardPlugin(BasePlugin):
                 self._set_window_secure_flag(False)
                 self._clear_unlock_state()
                 self._clear_search_authorization()
+                self._clear_secret_search_results()
                 self._clear_open_chat()
+                self._append_audit_log("Чат возвращён")
                 BulletinHelper.show_success(
                     "Все скрытые чаты возвращены", get_last_fragment()
                 )
@@ -4810,12 +5905,7 @@ class PassGuardPlugin(BasePlugin):
             pass
 
     def _destination_name(self):
-        destination = self._index("destination", 3)
-        return {
-            0: "Избранное",
-            1: "Аккаунт по @username",
-            2: "Бот",
-        }.get(destination, "Избранное")
+        return _DESTINATION_NAMES[self._index("destination", len(_DESTINATION_NAMES))]
 
     def _open_author_chat(self, *args):
         self._open_username("xeate")
@@ -4849,441 +5939,323 @@ class PassGuardPlugin(BasePlugin):
 
     def _locked_settings(self):
         return [
-            Header(text="%s %s · Заблокировано" % (__name__, __version__)),
-            Text(text="Разблокировать настройки", subtext="Введите мастер-пароль плагина",
-                 icon="msg2_secret", on_click=self._prompt_unlock_settings),
-            Divider(text="После ввода пароля настройки будут доступны 3 минуты."),
+            Header(text="%s %s" % (__name__, __version__)),
+            Text(
+                text="Разблокировать",
+                icon="msg2_secret",
+                on_click=self._prompt_unlock_settings,
+            ),
         ]
 
     def create_settings(self):
         self._settings_requested = True
-        if not self._is_settings_unlocked():
-            return self._locked_settings()
 
-        tracking_status = ("Активно · " + self._destination_name()
-                           if self._option_enabled("enabled") else "Отключено")
-
-        duress_enabled = bool(self.get_setting("duress_enabled", False))
-        duress_password = self._get_duress_password()
-        if duress_enabled and duress_password:
-            duress_status = "Активно · выход с устройства по коду"
-        elif duress_enabled:
-            duress_status = "Требуется задать пароль"
-        else:
-            duress_status = "Отключено"
-
-        hidden_enabled = bool(self.get_setting("hidden_enabled", False))
-        hidden_code = str(self.get_setting("hidden_code", "") or "").strip()
-        hidden_dynamic = bool(
-            self.get_setting("hidden_dynamic_password", False)
-        )
-        hidden_count = len(getattr(self, "_hidden_ids", set()))
-        if self._ids_error:
-            hidden_status = "Не удалось прочитать весь список. Изменения приостановлены"
-        elif hidden_enabled and (hidden_code or hidden_dynamic):
-            hidden_status = "Активно · скрыто чатов: %d" % hidden_count
-        elif hidden_enabled:
-            hidden_status = "Требуется задать пароль"
-        else:
-            hidden_status = "Отключено"
-
-        app_dynamic = bool(
-            self.get_setting("dynamic_app_password", False)
-        )
-        app_dynamic_status = (
-            "Активно · вход по времени ЧЧММ" if app_dynamic else "Отключено"
-        )
-
-        lock_active = self._is_settings_lock_active()
-        lock_status = "Включена защита мастер-паролем" if lock_active else "Отключено"
-
-        entries, invalid, problem = self._audit_snapshot
-        log_status = problem or "Записей в журнале — %d" % len(entries)
-        if invalid:
-            log_status += " · пропущено %d" % invalid
-        missing = sorted(self._missing_hooks)
-
-        return [
-            Header(text="%s %s" % (__name__, __version__)),
-            *([Text(text="Заблокировать настройки сейчас", icon="msg2_secret",
-                    on_click=self._lock_settings_now)] if lock_active else []),
-            *([Text(text="Часть функций недоступна", icon="msg_info",
-                    subtext=", ".join(missing) + ". Нажмите для повторного подключения.",
-                    on_click=self._retry_hooks)] if missing else []),
-            Divider(text="Приватность"),
-            Text(
-                text="Скрытые чаты",
-                subtext=hidden_status + " · общий список для всех аккаунтов",
-                icon="msg_archive_hide",
-                create_sub_fragment=self._hidden_chats_settings,
-            ),
-            Divider(text="Защита доступа"),
-            Text(
-                text="Код экстренного выхода",
-                subtext=duress_status,
-                icon="msg_delete_auto",
-                create_sub_fragment=self._duress_settings,
-            ),
-            Text(
-                text="Динамический пароль приложения",
-                subtext=app_dynamic_status,
-                icon="msg_password",
-                create_sub_fragment=self._app_dynamic_password_settings,
-            ),
-            Text(
-                text="Блокировка настроек плагина",
-                subtext=lock_status,
-                icon="msg_permissions",
-                create_sub_fragment=self._plugin_lock_settings,
-            ),
-            Divider(text="Мониторинг и тревога"),
-            Text(
-                text="Отслеживание неверного пароля",
-                subtext=tracking_status,
+        items = [Header(text="%s %s" % (__name__, __version__))]
+        if self._is_settings_lock_active():
+            items.append(Text(
+                text="Заблокировать",
                 icon="msg2_secret",
-                create_sub_fragment=self._tracking_settings,
-            ),
-            Text(
-                text="Журнал событий безопасности",
-                subtext=log_status,
-                icon="msg_log",
-                create_sub_fragment=self._audit_log_subpage,
-            ),
-            Divider(text="Инструменты и резервное копирование"),
-            Text(
-                text="Резервная копия настроек",
-                subtext="Полный экспорт с паролем, восстановление и перенос общих настроек",
-                icon="msg_saved",
-                create_sub_fragment=self._backup_settings_subpage,
-            ),
-            Divider(text="О плагине"),
-            Text(
-                text="Связаться с автором",
-                subtext="@xeate",
-                icon="msg_contacts",
-                on_click=self._open_author_chat,
-            ),
-            Text(
-                text="Канал автора",
-                subtext="@xeplagin",
-                icon="msg_channel",
-                on_click=self._open_author_channel,
-            ),
-        ]
+                on_click=self._lock_settings_now,
+            ))
+        if self._missing_hooks:
+            items.append(Text(
+                text="Защита работает не полностью",
+                subtext="Нажмите, чтобы повторить подключение защитных обработчиков",
+                icon="msg_info",
+                on_click=self._retry_hooks,
+            ))
+        items.extend([
+            Text(text="Скрытые чаты", icon="msg_archive_hide",
+                 create_sub_fragment=self._hidden_chats_settings),
+            Text(text="Экстренный выход", icon="msg_delete_auto",
+                 create_sub_fragment=self._duress_settings),
+            Text(text="Динамический пароль", icon="msg2_secret",
+                 create_sub_fragment=self._app_dynamic_password_settings),
+            Text(text="Вкладка «Плагины»", icon="msg_permissions",
+                 create_sub_fragment=self._plugin_lock_settings),
+            Text(text="Неверный пароль", icon="msg2_secret",
+                 create_sub_fragment=self._tracking_settings),
+            Text(text="Журнал событий", icon="msg_log",
+                 create_sub_fragment=self._audit_log_subpage),
+            Text(text="Резервная копия", icon="msg_saved",
+                 create_sub_fragment=self._backup_settings_subpage),
+            Divider(),
+            Text(text="Связаться с автором", subtext="@xeate", icon="msg_contacts",
+                 on_click=self._open_author_chat),
+            Text(text="Канал автора", subtext="@xeplagin", icon="msg_channel",
+                 on_click=self._open_author_channel),
+        ])
+        return items
 
     @_settings_page
     def _plugin_lock_settings(self):
         enabled = bool(self.get_setting("settings_lock_enabled", False))
         has_code = bool(str(self.get_setting("settings_lock_code", "") or "").strip())
         items = [
-            Header(text="Блокировка настроек плагина"),
-            Text(text="Отключить блокировку" if enabled else "Включить блокировку",
-                 subtext="Запрашивать мастер-пароль при входе в настройки плагина",
-                 icon="msg_permissions", on_click=lambda *_: self._toggle_settings_lock(not enabled)),
+            Header(text="Вкладка «Плагины»"),
+            Text(
+                text="Отключить пароль" if enabled else "Включить пароль",
+                subtext=("Вкладка открывается без пароля" if enabled
+                         else "Спрашивать пароль при открытии вкладки «Плагины»"),
+                icon="msg_permissions",
+                on_click=lambda *_: self._toggle_settings_lock(not enabled),
+            ),
         ]
         if enabled or has_code:
-            items.append(
-                Text(
-                    text="Изменить мастер-пароль" if has_code else "Задать мастер-пароль",
-                    subtext="Отдельный код для доступа к конфигурации плагина",
-                    icon="msg_password",
-                    on_click=self._on_set_settings_lock_code_click,
-                )
-            )
-        items.append(
-            Divider(
-                text="После ввода мастер-пароль действует 3 минуты, затем настройки снова блокируются."
-            )
-        )
+            items.append(Text(
+                text="Изменить пароль" if has_code else "Задать пароль",
+                subtext="Пароль вкладки «Плагины»",
+                icon="msg_password",
+                on_click=self._on_set_settings_lock_code_click,
+            ))
+        items.append(Selector(
+            key="settings_lock_timeout",
+            text="Автоблокировка",
+            default=1,
+            items=list(_SETTINGS_TIMEOUT_LABELS),
+            on_change=self._on_settings_timeout_change,
+        ))
+        items.append(Divider(
+            text="Вкладка закрывается через %s" % self._settings_timeout_label()))
         return items
 
     @_settings_page
     def _audit_log_subpage(self):
         entries, invalid, problem = self._audit_snapshot
+        filter_index = self._index("audit_filter", len(_AUDIT_FILTERS))
+        filter_label = _AUDIT_FILTERS[filter_index]
+        visible = (entries if filter_index == 0 else
+                   tuple(item for item in entries if item.get("type") == filter_label))
         items = [
-            Header(text="Журнал безопасности (%d)" % len(entries)),
+            Header(text="Журнал событий"),
             Switch(
                 key="audit_log_enabled",
-                text="Вести журнал событий",
+                text="Вести журнал",
                 default=True,
-                subtext="Хранить на устройстве до %d последних событий" % MAX_AUDIT_LOG_ENTRIES,
+                subtext="Хранить последние %d событий" % MAX_AUDIT_LOG_ENTRIES,
                 on_change=self._on_audit_log_enabled_change,
+            ),
+            Selector(
+                key="audit_filter",
+                text="Фильтр",
+                default=0,
+                items=list(_AUDIT_FILTERS),
+                on_change=self._on_audit_filter_change,
             ),
         ]
         if problem:
             items.append(Divider(text=problem))
             if problem != "Загрузка журнала…":
-                items.append(Text(text="Прочитать журнал снова", on_click=self._retry_audit))
+                items.append(Text(
+                    text="Прочитать снова",
+                    icon="msg_info",
+                    on_click=self._retry_audit,
+                ))
         if invalid:
-            items.append(Divider(text="Пропущено некорректных записей — %d" % invalid))
-        if entries or invalid or (problem and problem != "Загрузка журнала…"):
-            items.append(
-                Text(
-                    text="Очистить журнал",
-                    subtext="Удалить все сохранённые записи",
-                    red=True,
-                    icon="msg_delete",
-                    on_click=self._clear_audit_log,
-                )
-            )
-            if entries:
-                items.append(Divider(text="Последние события"))
-            for item in entries:
-                ts = item.get("ts", "")
-                ev_type = item.get("type", "Событие")
-                items.append(
-                    Text(
-                        text="%s · %s" % (ts, ev_type),
-                        icon="msg_info",
-                    )
-                )
+            items.append(Divider(text="Пропущено: %d" % invalid))
+        if entries:
+            if visible:
+                for item in visible:
+                    items.append(Text(
+                        text=item.get("type", "Событие"),
+                        subtext=item.get("ts", ""),
+                    ))
+            else:
+                items.append(Divider(text="Ничего не найдено"))
         elif not problem:
-            items.append(
-                Divider(text="Журнал пуст. События безопасности ещё не фиксировались.")
-            )
+            items.append(Divider(text="Событий пока нет"))
+        if entries:
+            items.extend([
+                Divider(text="Очистка"),
+                Text(
+                    text="Удалить старые",
+                    subtext="Старше 24 часов, 7 или 30 дней",
+                    icon="msg_delete",
+                    on_click=self._prune_audit_log,
+                ),
+            ])
+        if entries or invalid or (problem and problem != "Загрузка журнала…"):
+            items.append(Text(
+                text="Очистить журнал",
+                subtext="Удалить все записи",
+                red=True,
+                icon="msg_delete",
+                on_click=self._clear_audit_log,
+            ))
         return items
 
     @_settings_page
     def _backup_settings_subpage(self):
         return [
-            Header(text="Полная резервная копия"),
+            Header(text="Резервная копия"),
             Text(
-                text="Экспортировать все настройки",
-                subtext="Зашифровать отдельным паролем и скопировать в буфер обмена",
-                icon="msg_copy",
-                on_click=lambda *_: self._full_backup_dialog(False),
+                text="Экспортировать",
+                subtext="Файл в Download/SecurityManager (без пароля)",
+                icon="msg_saved",
+                on_click=self._export_backup_file_dialog,
             ),
             Text(
-                text="Восстановить все настройки",
-                subtext="Вставить копию SM2. и проверить изменения",
+                text="Восстановить",
+                subtext="Выбрать файл .smbak из Download/SecurityManager",
                 icon="msg_download",
-                on_click=lambda *_: self._full_backup_dialog(True),
+                on_click=self._pick_backup_file,
             ),
-            Divider(text="В полную копию входят пароли плагина, токен бота, получатели и список скрытых чатов. "
-                         "Фотографии и записи журнала остаются на устройстве."),
-            Header(text="Перенос общих настроек"),
-            Text(
-                text="Скопировать общие настройки",
-                subtext="Ведение журнала и автоудаление фото (JSON)",
-                icon="msg_copy",
-                on_click=self._export_backup_to_clipboard,
-            ),
-            Text(
-                text="Импортировать общие настройки",
-                subtext="Проверить копию и посмотреть изменения",
-                icon="msg_download",
-                on_click=self._import_backup_from_dialog,
-            ),
-            Divider(
-                text="В открытом JSON хранятся только эти два переключателя.",
-            ),
+            Divider(text="В копию входят пароли и скрытые чаты"),
         ]
 
     @_settings_page
     def _duress_settings(self):
         enabled = bool(self.get_setting("duress_enabled", False))
-        note = (
-            "Задайте заведомо неверный код. Если вас "
-            "заставят разблокировать Telegram, введите его — "
-            "устройство выйдет из аккаунта."
-        )
+        has_code = bool(self._get_duress_password())
         items = [
-            Header(text="Код экстренного выхода"),
+            Header(text="Экстренный выход"),
             Text(
-                text="Отключить выход по коду" if enabled else "Включить выход по коду",
+                text="Отключить" if enabled else "Включить",
+                subtext=("Выключить выход по коду" if enabled
+                         else "Выход из аккаунта при вводе кода на экране блокировки"),
                 icon="msg_delete_auto",
-                subtext="Код на экране блокировки завершит сеанс на этом устройстве",
                 on_click=lambda *_: self._on_duress_enabled_change(not enabled),
             ),
         ]
-
         if enabled:
-            items.append(
-                Text(text="Изменить код" if self._get_duress_password() else "Задать код",
-                     icon="msg_password", subtext="Код должен отличаться от пароля приложения",
-                     on_click=lambda *_: self._edit_secret(
-                         "duress_password", "Код экстренного выхода",
-                         "Введите код дважды. Используйте код, который отличается от пароля приложения."))
-            )
-        items.append(Divider(text=note))
-
+            items.append(Text(
+                text="Изменить код" if has_code else "Задать код",
+                subtext="Используйте код, отличный от пароля приложения",
+                icon="msg_password",
+                on_click=lambda *_: self._edit_secret(
+                    "duress_password", "Код экстренного выхода",
+                    "Введите код дважды. Используйте код, отличный от пароля приложения."),
+            ))
+        items.append(Divider(text="Принудительный выход из аккаунта по коду"))
         return items
 
     @_settings_page
     def _tracking_settings(self):
         enabled = self._option_enabled("enabled")
-
         items = [
-            Header(text="Отслеживание неверного пароля"),
+            Header(text="Неверный пароль"),
             Switch(
                 key="enabled",
-                text="Уведомления при ошибке пароля",
+                text="Уведомления",
                 default=PRIVACY_DEFAULTS["enabled"],
-                subtext="Отправлять уведомление без звука выбранному получателю",
+                subtext="Тихо сообщать о неверном вводе пароля",
+                icon="msg2_secret",
                 on_change=self._on_enabled_change,
             ),
         ]
-
         if not enabled:
             return items
-
         destination = self._index("destination", 3)
-        items.extend(
-            [
-                Divider(text="Условия срабатывания и получатель"),
-                Selector(
-                    key="alert_attempt_threshold",
-                    text="Порог отправки тревоги",
-                    default=0,
-                    items=[
-                        "С 1-й неверной попытки",
-                        "Со 2-й неверной попытки",
-                        "С 3-й неверной попытки",
-                    ],
-                    on_change=self._on_alert_threshold_change,
-                ),
-                Selector(
-                    key="destination",
-                    text="Получатель",
-                    default=0,
-                    items=[
-                        "Избранное (этот аккаунт)",
-                        "Аккаунт по @username",
-                        "Бот через Bot API",
-                    ],
-                    on_change=self._on_destination_change,
-                ),
-            ]
-        )
-
-        if destination == 1:
-            items.append(
-                Input(
-                    key="target_username",
-                    on_change=self._invalidate_delivery,
-                    text="Юзернейм получателя",
-                    default="",
-                    subtext="Например: @username",
-                )
-            )
-        elif destination == 2:
-            items.extend(
-                [
-                    Divider(text="Настройки бота"),
-                    Text(text="Токен бота", icon="msg_password",
-                         subtext="Задан · Изменить или удалить" if self.get_setting("bot_token", "") else "Не задан",
-                         on_click=lambda *_: self._edit_secret(
-                             "bot_token", "Токен бота", "Вставьте токен, полученный у @BotFather.")),
-                    Input(
-                        key="bot_chat_id",
-                        on_change=self._invalidate_delivery,
-                        text="Кому отправляет бот",
-                        default="",
-                        subtext=(
-                            "@username или числовой chat_id. "
-                            "Сначала напишите боту /start. "
-                            "ID можно узнать у @userinfobot"
-                        ),
-                    ),
-                ]
-            )
-
         items.extend([
-            Divider(text="Содержимое уведомления"),
-            Switch(
-                key="send_photo",
-                text="Фото нарушителя",
-                default=PRIVACY_DEFAULTS["send_photo"],
-                subtext="Сделать снимок фронтальной камерой при ошибке на экране блокировки exteraGram "
-                        "и отправить его выбранному получателю",
-                on_change=self._on_send_photo_change,
+            Selector(
+                key="alert_attempt_threshold",
+                text="Попытка",
+                default=0,
+                items=[
+                    "С 1-й неверной попытки",
+                    "Со 2-й неверной попытки",
+                    "С 3-й неверной попытки",
+                ],
+                on_change=self._on_alert_threshold_change,
+            ),
+            Selector(
+                key="destination",
+                text="Получатель",
+                default=0,
+                items=[
+                    "Избранное",
+                    "Аккаунт по @username",
+                    "Бот",
+                ],
+                on_change=self._on_destination_change,
             ),
         ])
+        if destination == 1:
+            items.append(Input(
+                key="target_username",
+                on_change=self._invalidate_delivery,
+                text="Юзернейм",
+                default="",
+                subtext="Например, @username",
+            ))
+        elif destination == 2:
+            saved = bool(self.get_setting("bot_token", ""))
+            items.extend([
+                Text(
+                    text="Токен бота",
+                    subtext="Задан" if saved else "Не задан",
+                    icon="msg_password",
+                    on_click=lambda *_: self._edit_secret(
+                        "bot_token", "Токен бота", "Вставьте токен от @BotFather."),
+                ),
+                Input(
+                    key="bot_chat_id",
+                    on_change=self._invalidate_delivery,
+                    text="Chat ID",
+                    default="",
+                    subtext="@username или числовой ID",
+                ),
+            ])
+        items.append(Switch(
+            key="send_photo",
+            text="Фото",
+            default=PRIVACY_DEFAULTS["send_photo"],
+            subtext="Снимок с фронтальной камеры",
+            on_change=self._on_send_photo_change,
+        ))
         if self._option_enabled("send_photo"):
             if not self._has_camera_permission():
                 items.append(Text(
-                    text="Разрешить доступ к камере",
-                    subtext="Пока доступа нет, отправляется только текст",
+                    text="Разрешить камеру",
+                    subtext="Без доступа отправится только текст",
                     icon="msg_permissions",
                     on_click=self._request_photo_permission,
                 ))
             items.append(Switch(
                 key="auto_delete_photo",
-                text="Автоудаление фото",
+                text="Автоудаление",
                 default=PORTABLE_DEFAULTS["auto_delete_photo"],
-                subtext="Если выключить, плагин сохранит последний снимок в закрытой папке приложения. "
-                        "На отправленные сообщения и кеш Telegram это не влияет.",
+                subtext="Не хранить снимок на устройстве",
                 on_change=self._on_auto_delete_photo_change,
             ))
-            items.append(Divider(text="При съёмке появится уведомление. Если камера занята или за 5 секунд "
-                                      "нет снимка, отправится только текст."))
-        items.extend(
-            [
-                Switch(
-                    key="include_device_context",
-                    text="Добавлять сводку об устройстве",
-                    default=PRIVACY_DEFAULTS["include_device_context"],
-                    subtext="Модель телефона, заряд батареи и статус сети в тексте",
-                    on_change=self._on_include_context_change,
-                ),
-                Divider(text="Проверка"),
-                Text(
-                    text="Отправить тестовое уведомление",
-                    subtext="Отправить нейтральный текст без фото и данных устройства",
-                    icon="msg_send",
-                    on_click=self._on_test_alert_click,
-                ),
-            ]
-        )
-
+        items.extend([
+            Switch(
+                key="include_device_context",
+                text="Данные устройства",
+                default=PRIVACY_DEFAULTS["include_device_context"],
+                subtext="Модель, батарея и сеть",
+                on_change=self._on_include_context_change,
+            ),
+            Text(
+                text="Тест",
+                subtext="Отправить тестовое уведомление",
+                icon="msg_send",
+                on_click=self._on_test_alert_click,
+            ),
+        ])
         return items
 
     @_settings_page
     def _app_dynamic_password_settings(self):
-        enabled = bool(
-            self.get_setting("dynamic_app_password", False)
-        )
-        items = [
-            Header(text="Динамический пароль приложения"),
+        return [
+            Header(text="Динамический пароль"),
             Switch(
                 key="dynamic_app_password",
                 text="Вход по времени телефона",
                 default=False,
-                subtext=(
-                    "На экране блокировки Telegram принимает текущее "
-                    "время телефона. Например, 09:11 → 0911. "
-                    "Обычный пароль продолжает работать"
-                ),
+                subtext="Код ЧЧММ с экрана блокировки",
+                icon="msg2_secret",
                 on_change=self._on_dynamic_app_password_change,
             ),
+            Divider(text="Принимается текущая и предыдущая минута"),
         ]
-        if enabled:
-            items.append(
-                Divider(
-                    text=(
-                        "Действует текущая и предыдущая минута. "
-                        "Динамический код дополнительный: обычный пароль "
-                        "приложения не меняется."
-                    )
-                )
-            )
-        else:
-            items.append(
-                Divider(
-                    text=(
-                        "Сначала включите пароль приложения в настройках "
-                        "Telegram. Динамический код будет работать вместе "
-                        "с обычным паролем."
-                    )
-                )
-            )
-        return items
 
     def _retry_ids(self, *_):
         stored = self._load_hidden_ids()
         if self._ids_error:
             BulletinHelper.show_error("Не удалось прочитать список полностью")
             return
+        self._hidden_stored_ids = stored
         self._hidden_ids = stored
         self._publish_hidden_state()
         self._sync_hidden_hooks()
@@ -5291,8 +6263,8 @@ class PassGuardPlugin(BasePlugin):
         BulletinHelper.show_success("Список прочитан. Чатов — %d" % len(stored))
 
     def _ids_error_items(self):
-        return [Header(text="Список скрытых чатов"),
-                Divider(text="Загружены не все данные. Изменения приостановлены."),
+        return [Header(text="Скрытые чаты"),
+                Divider(text="Ошибка чтения списка"),
                 Text(text="Прочитать снова", on_click=self._retry_ids)]
 
     @_settings_page
@@ -5300,187 +6272,108 @@ class PassGuardPlugin(BasePlugin):
         stored = sorted(self._load_hidden_ids())
         if self._ids_error:
             return self._ids_error_items()
-        items = [Header(text="Список скрытых чатов (%d)" % len(stored)),
-                 Divider(text="Изменения действуют для всех аккаунтов. Названия взяты из текущего аккаунта.")]
-
+        items = [Header(text="Скрытые чаты (%d)" % len(stored))]
         if not stored:
-            items.append(
-                Divider(
-                    text="Список пуст. Откройте профиль любого чата или группы → три точки → Плагины → Скрыть."
-                )
-            )
+            items.append(Divider(text="Список пуст"))
             return items
-
+        items.append(Divider(text="Нажмите на чат, чтобы вернуть его"))
         for did in stored:
             obj = self._resolve_dialog_object(did)
             title = self._dialog_name(obj) if obj is not None else ("ID " + str(did))
-            items.append(
-                Text(
-                    text=title,
-                    subtext="ID: %s · Нажмите, чтобы вернуть в общий список" % did,
-                    icon="msg_views",
-                    on_click=lambda view, d=did, t=title: self._on_unhide_single_from_settings(d, t),
-                )
-            )
-
-        items.extend(
-            [
-                Divider(text="Массовые действия"),
-                Text(
-                    text="Вернуть все чаты",
-                    subtext="Сделать все скрытые чаты снова видимыми",
-                    icon="msg_delete",
-                    on_click=self._on_unhide_all_click,
-                ),
-            ]
-        )
+            items.append(Text(
+                text=title,
+                subtext=str(did),
+                icon="msg_views",
+                on_click=lambda view, d=did, t=title: self._on_unhide_single_from_settings(d, t),
+            ))
+        items.append(Text(
+            text="Вернуть все",
+            icon="msg_delete",
+            on_click=self._on_unhide_all_click,
+        ))
         return items
 
     @_settings_page
     def _hidden_chats_settings(self):
         enabled = bool(self.get_setting("hidden_enabled", False))
         code = str(self.get_setting("hidden_code", "") or "").strip()
-        dynamic = bool(
-            self.get_setting("hidden_dynamic_password", False)
-        )
+        dynamic = bool(self.get_setting("hidden_dynamic_password", False))
         stored = self._load_hidden_ids()
         if self._ids_error:
             return self._ids_error_items()
-        self._hidden_ids = stored
-        count = len(stored)
-
         items = [
             Header(text="Скрытые чаты"),
-            Divider(text="Список общий для всех аккаунтов на устройстве."),
             Switch(
                 key="hidden_enabled",
-                text="Включить скрытые чаты",
+                text="Включить",
                 default=False,
-                subtext="Убрать выбранные чаты из общего списка и поиска",
+                subtext="Скрывать выбранные чаты из списка и поиска",
+                icon="msg_archive_hide",
                 on_change=self._on_hidden_enabled_change,
             ),
         ]
-
-        if enabled:
-            items.append(Divider(text="Доступ и пароль"))
-            items.append(
-                Switch(
-                    key="hidden_dynamic_password",
-                    text="Динамический пароль",
-                    default=False,
-                    subtext=(
-                        "Пароль — текущее время телефона (например, 09:11 → 0911)"
-                    ),
-                    on_change=self._on_hidden_dynamic_password_change,
-                )
-            )
-            if not dynamic:
-                items.append(
-                    Text(
-                        text=(
-                            "Изменить пароль" if code else "Задать пароль"
-                        ),
-                        subtext=(
-                            "Вводится в поиске Telegram для показа скрытых чатов"
-                        ),
-                        icon="msg_password",
-                        on_click=self._on_hidden_password_click,
-                    )
-                )
-            items.append(Divider(text="Приватность и автоблокировка"))
-            items.append(
-                Switch(
-                    key="hidden_mute_notifications",
-                    text="Глушить уведомления и звук",
-                    default=True,
-                    subtext=(
-                        "Не показывать push-баннеры и не проигрывать звук для скрытых чатов"
-                    ),
-                    on_change=self._on_hidden_mute_notifications_change,
-                )
-            )
-            items.append(
-                Switch(
-                    key="hidden_prevent_screenshots",
-                    text="Защита от скриншотов",
-                    default=True,
-                    subtext=(
-                        "Запрещать снимки и запись экрана внутри скрытых чатов (FLAG_SECURE)"
-                    ),
-                    on_change=self._on_hidden_prevent_screenshots_change,
-                )
-            )
-            items.append(
-                Switch(
-                    key="hidden_exit_on_background",
-                    text="Выходить при сворачивании",
-                    default=True,
-                    subtext=(
-                        "Закрывать скрытый чат при уходе приложения в фон"
-                    ),
-                    on_change=self._on_hidden_exit_on_background_change,
-                )
-            )
-            items.append(
-                Selector(
-                    key="hidden_idle_timeout",
-                    text="Закрывать через заданное время после открытия",
-                    default=0,
-                    items=[
-                        "Выключено",
-                        "Через 1 минуту",
-                        "Через 3 минуты",
-                        "Через 5 минут",
-                        "Через 10 минут",
-                    ],
-                    on_change=self._on_hidden_idle_timeout_change,
-                )
-            )
-            items.append(Divider(text="Новый интервал действует со следующего открытия. Выключение отменяет текущий таймер."))
-            items.append(Divider(text="Список"))
-            items.append(
-                Text(
-                    text="Управление скрытыми чатами",
-                    subtext="Скрыто чатов: %d · Просмотр и возврат" % count,
-                    icon="msg_list",
-                    create_sub_fragment=self._hidden_chats_manage_subpage,
-                )
-            )
-            if dynamic:
-                items.append(
-                    Divider(
-                        text=(
-                            "Чтобы скрыть чат: профиль → три точки → Плагины → Скрыть. "
-                            "Для открытия наберите текущее время (ЧЧММ) в поиске Telegram."
-                        )
-                    )
-                )
-            elif code:
-                items.append(
-                    Divider(
-                        text=(
-                            "Чтобы скрыть чат: профиль → три точки → Плагины → Скрыть. "
-                            "Для открытия наберите заданный пароль в поиске Telegram."
-                        )
-                    )
-                )
-            else:
-                items.append(
-                    Divider(
-                        text=(
-                            "Скрытие пока не действует. Задайте пароль или включите динамический пароль."
-                        )
-                    )
-                )
-        else:
-            items.append(
-                Divider(
-                    text=(
-                        "Включите функцию и задайте пароль. Скрытые чаты "
-                        "исчезнут из общего списка и появятся в поиске "
-                        "по этому паролю."
-                    )
-                )
-            )
-
+        if not enabled:
+            return items
+        items.append(Switch(
+            key="hidden_dynamic_password",
+            text="Пароль по времени",
+            default=False,
+            subtext="Текущее время ЧЧММ вместо пароля",
+            icon="msg_password",
+            on_change=self._on_hidden_dynamic_password_change,
+        ))
+        if not dynamic:
+            items.append(Text(
+                text="Изменить пароль" if code else "Задать пароль",
+                subtext="Вводится в поиске Telegram",
+                icon="msg_password",
+                on_click=self._on_hidden_password_click,
+            ))
+        if not (code or dynamic):
+            items.append(Divider(text="Без пароля чаты не открыть"))
+        items.extend([
+            Switch(
+                key="hidden_hide_favorites",
+                text="Скрыть «Избранное»",
+                default=False,
+                subtext="Показывать только по паролю в поиске",
+                icon="msg_saved",
+                on_change=self._on_hidden_hide_favorites_change,
+            ),
+            Switch(
+                key="hidden_mute_notifications",
+                text="Глушить уведомления",
+                default=True,
+                subtext="Push и звук",
+                on_change=self._on_hidden_mute_notifications_change,
+            ),
+            Switch(
+                key="hidden_prevent_screenshots",
+                text="Защита от скриншотов",
+                default=True,
+                subtext="Запрет снимков и записи экрана",
+                on_change=self._on_hidden_prevent_screenshots_change,
+            ),
+            Switch(
+                key="hidden_exit_on_background",
+                text="Закрывать в фоне",
+                default=True,
+                subtext="При уходе из приложения",
+                on_change=self._on_hidden_exit_on_background_change,
+            ),
+            Selector(
+                key="hidden_idle_timeout",
+                text="Автозакрытие",
+                default=0,
+                items=list(_IDLE_TIMEOUT_LABELS),
+                on_change=self._on_hidden_idle_timeout_change,
+            ),
+            Divider(),
+            Text(
+                text="Список чатов (%d)" % len(stored),
+                subtext="Просмотр и возврат",
+                icon="msg_list",
+                create_sub_fragment=self._hidden_chats_manage_subpage,
+            ),
+        ])
         return items
