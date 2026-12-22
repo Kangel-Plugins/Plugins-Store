@@ -1,0 +1,373 @@
+import threading
+
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import get_private_field
+from android_utils import run_on_ui_thread
+from ui.settings import Header, Selector, Switch
+from java import jclass
+from java.lang import Class, System
+
+__id__ = "no_gif_autoload"
+__name__ = "No GIF Autoload"
+__description__ = "Отключает автозагрузку и автовоспроизведение GIF в списке до нажатия на GIF.\nОтображает GIF в непрогруженной миниатюре.\n\nDisables auto-downloading and auto-playing of GIFs in the list until you click on a GIF\nDisplays GIF in unloaded thumbnail."
+__author__ = "@KUNSESHBOY"
+__version__ = "1.0.0"
+__icon__ = "M_A665/5"
+__min_version__ = "13.1.1"
+__category__ = ["chats", "media", "tools"]
+
+CELL_CLASS = "org.telegram.ui.Cells.ContextLinkCell"
+EMOJI_CLASS = "org.telegram.ui.Components.EmojiView"
+
+KEY_TAP_TO_LOAD = "tap_to_load"
+KEY_LANG = "lang"
+
+LANG_RU = 0
+LANG_EN = 1
+
+STRINGS = {
+    "lang": ("Язык", "Language"),
+    "tap_title": ("Первый тап загружает GIF", "First tap loads the GIF"),
+    "tap_sub": (
+        "Вкл: 1-й тап грузит и проигрывает, 2-й отправляет. Выкл: тап сразу отправляет, превью не грузится.",
+        "On: the 1st tap loads and plays, the 2nd sends. Off: a tap sends immediately, the preview is not loaded.",
+    ),
+}
+
+
+def _real_class(name):
+    try:
+        from hook_utils import java_class
+        return java_class(name)
+    except Exception:
+        return Class.forName(name)
+
+
+class _BindHook(MethodHook):
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            self.p._on_bind(param.thisObject)
+        except Exception as e:
+            self.p.log("bind hook error: " + repr(e))
+
+
+class _AttachHook(MethodHook):
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.p._on_attach_before(param.thisObject)
+        except Exception as e:
+            self.p.log("attach-before hook error: " + repr(e))
+
+    def after_hooked_method(self, param):
+        try:
+            self.p._on_attach_after(param.thisObject)
+        except Exception as e:
+            self.p.log("attach-after hook error: " + repr(e))
+
+
+class _ButtonStateHook(MethodHook):
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            self.p._hide_loader(param.thisObject)
+        except Exception as e:
+            self.p.log("updateButtonState hook error: " + repr(e))
+
+
+class _SetDelegateHook(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            self.p._hook_delegate(param.args[0])
+        except Exception as e:
+            self.p.log("setDelegate hook error: " + str(e))
+
+
+class _GifSelectedHook(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if self.p._on_gif_tap(param.args[0]):
+                param.setResult(None)
+        except Exception as e:
+            self.p.log("onGifSelected hook error: " + str(e))
+
+
+class NoGifAutoloadPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self._active = True
+        self._lock = threading.Lock()
+        self._revealed = set()
+        self._tracked = {}
+        self._hooked_delegates = set()
+        self._unhooks = []
+        self._placeholder = None
+
+        cell_cls = _real_class(CELL_CLASS)
+        self._cell_cls = cell_cls
+        self._f_keyboard = cell_cls.getDeclaredField("isKeyboard")
+        self._f_keyboard.setAccessible(True)
+        self._f_parent = cell_cls.getDeclaredField("parentObject")
+        self._f_parent.setAccessible(True)
+        self._f_radial = cell_cls.getDeclaredField("radialProgress")
+        self._f_radial.setAccessible(True)
+        self._ICON_NONE = 4  # R8 вырезает MediaActionDrawable.ICON_NONE из рантайма
+        self._locked = set()
+        self._emoji_cls = _real_class(EMOJI_CLASS)
+        self._delegate_scanned = False
+        self._shown = {}
+        self._IL = jclass("org.telegram.messenger.ImageLocation")
+        self._FL = jclass("org.telegram.messenger.FileLoader")
+
+        bind = _BindHook(self)
+        self._add(self._hook_named(cell_cls, "setGif", bind))
+        self._add(self._hook_named(cell_cls, "setLink", bind))
+        self._add(self._hook_named(cell_cls, "onAttachedToWindow", _AttachHook(self)))
+        self._add(self._hook_named(cell_cls, "updateButtonState", _ButtonStateHook(self)))
+        self._add(self._hook_named(self._emoji_cls, "setDelegate", _SetDelegateHook(self)))
+
+    def on_plugin_unload(self):
+        self._active = False
+        for u in list(self._unhooks):
+            try:
+                u.unhook()
+            except Exception:
+                pass
+        self._unhooks = []
+        tracked = list(self._tracked.values())
+        self._tracked = {}
+        self._shown = {}
+        self._locked = set()
+        self._revealed = set()
+        self._hooked_delegates = set()
+
+        def restore():
+            for ref in tracked:
+                try:
+                    cell = ref.get()
+                    if cell is None:
+                        continue
+                    cell.getPhotoImage().setIgnoreImageSet(False)
+                    cell.updateButtonState(False, False)
+                    cell.requestLayout()
+                    cell.invalidate()
+                except Exception:
+                    pass
+        run_on_ui_thread(restore)
+
+    def _hook_named(self, cls, name, handler):
+        out = []
+        for m in cls.getDeclaredMethods():
+            if m.getName() == name:
+                try:
+                    u = self.hook_method(m, handler)
+                    if u:
+                        out.append(u)
+                except Exception as e:
+                    self.log("hook %s failed: %s" % (name, repr(e)))
+        return out
+
+    def _add(self, res):
+        if not res:
+            return
+        try:
+            self._unhooks.extend(list(res))
+        except TypeError:
+            self._unhooks.append(res)
+
+    def _is_panel(self, cell):
+        return bool(self._f_keyboard.get(cell))
+
+    @staticmethod
+    def _key(cell):
+        d = cell.getDocument()
+        if d is not None:
+            return "d%d" % d.id
+        r = cell.getBotInlineResult()
+        if r is not None:
+            return "r" + str(r.id)
+        return None
+
+    def _get_placeholder(self):
+        if self._placeholder is None:
+            self._placeholder = jclass("android.graphics.drawable.ColorDrawable")(0x33808080)
+        return self._placeholder
+
+    def _state(self, cell):
+        if not self._active or cell is None or not self._is_panel(cell):
+            return None
+        key = self._key(cell)
+        return key, (key is not None and key not in self._revealed)
+
+    def _track(self, cell):
+        h = System.identityHashCode(cell)
+        if h not in self._tracked:
+            if len(self._tracked) > 300:
+                self._prune()
+            self._tracked[h] = jclass("java.lang.ref.WeakReference")(cell)
+
+    def _on_bind(self, cell):
+        st = self._state(cell)
+        if st is None:
+            return
+        key, locked = st
+        h = System.identityHashCode(cell)
+        ir = cell.getPhotoImage()
+        if locked:
+            self._locked.add(h)
+            self._hide_loader(cell, h)
+            if self._shown.get(h) == key:
+                return
+            ir.setIgnoreImageSet(False)
+            if not self._set_blur_thumb(cell, ir):
+                ir.clearImage()
+                ir.setImageBitmap(self._get_placeholder())
+            ir.setIgnoreImageSet(True)
+            self._shown[h] = key
+            self._track(cell)
+        else:
+            self._shown.pop(h, None)
+            self._locked.discard(h)
+            ir.setIgnoreImageSet(False)
+
+    def _on_attach_before(self, cell):
+        st = self._state(cell)
+        if st is None:
+            return
+        if not st[1]:
+            cell.getPhotoImage().setIgnoreImageSet(False)
+        self._ensure_delegate(cell)
+
+    def _on_attach_after(self, cell):
+        st = self._state(cell)
+        if st is None or not st[1]:
+            return
+        ir = cell.getPhotoImage()
+        ir.setIgnoreImageSet(False)
+        self._set_blur_thumb(cell, ir)
+        ir.setIgnoreImageSet(True)
+
+    def _set_blur_thumb(self, cell, ir):
+        try:
+            doc = cell.getDocument()
+            if doc is None or doc.thumbs is None:
+                return False
+            thumbs = doc.thumbs
+            IL, FL = self._IL, self._FL
+            stripped = FL.getStrippedPhotoSize(thumbs)
+            small = FL.getClosestPhotoSizeWithSize(thumbs, 90, False, None, True)
+            stripped_loc = IL.getForDocument(stripped, doc) if stripped is not None else None
+            small_loc = IL.getForDocument(small, doc) if small is not None else None
+            if stripped_loc is None and small_loc is None:
+                return False
+            flt = "100_100_b"
+            ir.setImage(None, None, small_loc, flt, stripped_loc, flt, None, 0, None, self._f_parent.get(cell), 1)
+            return True
+        except Exception as e:
+            self.log("blur thumb error: " + repr(e))
+            return False
+
+    def _hide_loader(self, cell, h=None):
+        if h is None:
+            h = System.identityHashCode(cell)
+        if h in self._locked:
+            self._f_radial.get(cell).setIcon(self._ICON_NONE, True, False)
+
+    def _prune(self):
+        dead = [k for k, r in self._tracked.items() if r.get() is None]
+        for k in dead:
+            self._tracked.pop(k, None)
+            self._shown.pop(k, None)
+            self._locked.discard(k)
+
+    def _ensure_delegate(self, cell):
+        if self._delegate_scanned:
+            return
+        self._delegate_scanned = True
+        p = cell.getParent()
+        for _ in range(10):
+            if p is None:
+                return
+            if self._emoji_cls.isInstance(p):
+                self._hook_delegate(get_private_field(p, "delegate"))
+                return
+            p = p.getParent()
+
+    def _hook_delegate(self, delegate):
+        if delegate is None or not self._active:
+            return
+        cls = delegate.getClass()
+        name = cls.getName()
+        if name in self._hooked_delegates:
+            return
+        self._hooked_delegates.add(name)
+        res = self._hook_named(cls, "onGifSelected", _GifSelectedHook(self))
+        if not res:
+            self._hooked_delegates.discard(name)
+            self.log("onGifSelected not hooked on " + name)
+        self._add(res)
+
+    def _on_gif_tap(self, view):
+        if not self._active or view is None:
+            return False
+        if not self.get_setting(KEY_TAP_TO_LOAD, True):
+            return False
+        if view.getClass().getName() != CELL_CLASS or not self._is_panel(view):
+            return False
+        key = self._key(view)
+        if key is None or key in self._revealed:
+            return False
+        self._revealed.add(key)
+        h = System.identityHashCode(view)
+        self._shown.pop(h, None)
+        self._locked.discard(h)
+        view.getPhotoImage().setIgnoreImageSet(False)
+        view.updateButtonState(False, False)
+        view.requestLayout()
+        view.invalidate()
+        return True
+
+    def _t(self, key):
+        lang = LANG_EN if self.get_setting(KEY_LANG, LANG_RU) == LANG_EN else LANG_RU
+        return STRINGS[key][lang]
+
+    def _on_lang_change(self, value):
+        self.set_setting(KEY_LANG, value, reload_settings=True)
+
+    def create_settings(self):
+        return [
+            Header(text="GIF"),
+            Selector(
+                key=KEY_LANG,
+                text=self._t("lang"),
+                default=LANG_RU,
+                items=["Русский", "English"],
+                on_change=self._on_lang_change,
+            ),
+            Switch(
+                key=KEY_TAP_TO_LOAD,
+                text=self._t("tap_title"),
+                default=True,
+                subtext=self._t("tap_sub"),
+            ),
+        ]
