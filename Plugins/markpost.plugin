@@ -1,0 +1,501 @@
+__id__ = "markpost"
+__name__ = "MarkPost"
+__description__ = "Открывает Markdown в редакторе постов и сохраняет публикации в .md"
+__author__ = "@limeplug"
+__version__ = "1.1.0"
+__app_version__ = ">=13.2.2"
+__category__ = ["tools"]
+__sdk_version__ = ">=1.4.6.5"
+__icon__ = "ipyoxtdv_by_stickrubot/1"
+
+import re
+import secrets
+
+from android.content import Intent
+from android.os import Bundle
+from java import jarray, jbyte
+from org.telegram.tgnet.tl import TL_iv
+from org.telegram.ui.Components import MarkdownParser
+from org.telegram.ui.iv import RichEditor
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from client_utils import get_last_fragment, run_on_queue
+from hook_utils import get_method, get_private_field
+from ui.bulletin import BulletinHelper
+
+
+LIMIT = 512 * 1024
+
+
+def java_items(values):
+    if values is not None:
+        for index in range(values.size()):
+            yield values.get(index)
+
+
+def kind(obj):
+    return str(obj.getClass().getSimpleName())
+
+
+def escape(s):
+    s = re.sub(r'([\\`*_\[\]<>~|$!&])', r'\\\1', s)
+    s = re.sub(r'(?m)^( {0,3})([#+=-]|\d+[.)])', lambda m: m[1] + m[2][:-1] + '\\' + m[2][-1], s)
+    s = re.sub(r'(?m)^( {4,})', lambda m: '&#32;' * len(m[1]), s)
+    return preserve_breaks(s.replace('\n', '  \n'))
+
+
+def code(s, language=None):
+    width = max((len(t) for t in re.findall(r'`+', s)), default=0) + 1
+    if language is not None:
+        fence = '`' * max(3, width)
+        lang = re.sub(r'[`\r\n]', '', language)
+        return fence + lang + '\n' + s + '\n' + fence
+    fence = '`' * width
+    pad = ' ' if s.startswith('`') or s.endswith('`') or (s.startswith(' ') and s.endswith(' ') and s.strip()) else ''
+    return fence + pad + s + pad + fence
+
+
+def link(label, url):
+    url = re.sub(r'([\\()<>|&])', r'\\\1', str(url))
+    url = re.sub(r'\s', lambda m: '%%%02X' % ord(m[0]), url)
+    return '[' + label + '](' + url + ')'
+
+
+def preserve_breaks(s):
+    return re.sub(r'(?:  \n){2,}', lambda m: '<br>' * (len(m[0]) // 3), s)
+
+
+def quoted(s):
+    return '> ' + s.replace('\n', '\n> ')
+
+
+def style(name, s, adjacent=False):
+    tag = {'Underline': 'u', 'Subscript': 'sub', 'Superscript': 'sup', 'Marked': 'mark'}.get(name)
+    if adjacent:
+        tag = {'Bold': 'b', 'Italic': 'i', 'Strike': 's'}.get(name, tag)
+    if tag:
+        return f'<{tag}>{s}</{tag}>'
+    marker = {'Bold': '**', 'Italic': '_', 'Strike': '~~', 'Spoiler': '||'}.get(name)
+    if marker and s.strip():
+        start = len(s) - len(s.lstrip())
+        end = len(s.rstrip())
+        return s[:start] + marker + s[start:end] + marker + s[end:]
+    return s
+
+
+def inline(t, adjacent=False):
+    if t is None:
+        return ''
+    name = kind(t).removeprefix('text')
+    if name == 'Plain':
+        return escape(str(MarkdownParser.richTextToString(t) or ''))
+    if name == 'Concat':
+        parts = list(java_items(t.texts))
+        result = []
+        for i, part in enumerate(parts):
+            near = any(kind(parts[j]) == kind(part) for j in (i - 1, i + 1) if 0 <= j < len(parts))
+            if kind(part) == 'textItalic':
+                near = near or (i > 0 and result[-1][-1:].isalnum()) or (i + 1 < len(parts) and kind(parts[i + 1]) == 'textPlain' and str(parts[i + 1].text)[:1].isalnum())
+            result.append(inline(part, near))
+        return preserve_breaks(''.join(result))
+    if name == 'CustomEmoji':
+        return escape(str(t.alt or ''))
+    if name == 'Math':
+        return '$' + str(t.source or '') + '$'
+    if name == 'Fixed':
+        return code(str(MarkdownParser.richTextToString(t)))
+    value = inline(t.text)
+    if name == 'Url' and t.url:
+        return link(value, t.url)
+    if name == 'Email' and t.email:
+        return link(value, 'mailto:' + str(t.email))
+    if name == 'Phone' and t.phone:
+        return link(value, 'tel:' + str(t.phone))
+    return style(name, value, adjacent)
+
+
+def render_list(b, ordered):
+    lines = []
+    for i, item in enumerate(java_items(b.items)):
+        prefix = '- '
+        if ordered:
+            number = str(getattr(item, 'num', None) or '').rstrip('.)')
+            prefix = (number if number.isdigit() else str((getattr(b, 'start', 1) or 1) + i)) + '. '
+        body = blocks(item.blocks) if hasattr(item, 'blocks') else inline(item.text)
+        if item.checkbox:
+            body = ('[x] ' if item.checked else '[ ] ') + body
+        lines.append(prefix + body.replace('\n', '\n' + ' ' * len(prefix)))
+    return '\n'.join(lines)
+
+
+def table(b):
+    def cell(c):
+        raw = inline(c.text).replace('  \n', '<br>').replace('\n', '<br>')
+        return re.sub(r'(?<!\\)\|', r'\\|', raw)
+
+    rows = [[cell(c) for c in java_items(row.cells)] for row in java_items(b.rows)]
+    width = max(map(len, rows), default=0)
+    if not width:
+        return inline(b.title)
+    alignment = [':---:' if c.align_center else '---:' if c.align_right else '---'
+                 for c in java_items(b.rows.get(0).cells)]
+    rows.insert(1, alignment)
+    lines = ['| ' + ' | '.join(row + [''] * (width - len(row))) + ' |' for row in rows]
+    return '\n\n'.join(filter(None, (inline(b.title), '\n'.join(lines))))
+
+
+def block(b):
+    name = kind(b).removeprefix('pageBlock')
+    if name == 'Divider':
+        return '---'
+    if name == 'Preformatted':
+        return code(str(MarkdownParser.richTextToString(b.text)), str(b.language or ''))
+    if name == 'Math':
+        return '$$\n' + str(b.source or '') + '\n$$'
+    if name in ('List', 'OrderedList'):
+        return render_list(b, name == 'OrderedList' or b.ordered)
+    if name == 'Table':
+        return table(b)
+    if name == 'Details':
+        tag = '<details open>' if b.open else '<details>'
+        title = str(MarkdownParser.richTextToString(b.title) or '').replace('\n', ' ')
+        title = title.replace('<', '&lt;').replace('>', '&gt;')
+        return tag + '\n<summary>' + title + '</summary>\n\n' + blocks(b.blocks) + '\n\n</details>'
+    if name in ('Photo', 'Video', 'Audio', 'Document'):
+        cap = getattr(b, 'caption', None)
+        return '\n\n'.join(filter(None, (inline(cap.text), inline(cap.credit)))) if cap else ''
+    if name in ('Blockquote', 'Pullquote', 'BlockquoteBlocks'):
+        body = blocks(b.blocks) if name == 'BlockquoteBlocks' else inline(b.text)
+        return quoted('  \n'.join(filter(None, (body, inline(b.caption)))))
+    value = inline(b.text)
+    level = {'Title': 1, 'Header': 2, 'Subheader': 3, 'Subtitle': 2}.get(name)
+    if re.fullmatch('Heading[1-6]', name):
+        level = int(name[-1])
+    return '#' * level + ' ' + value if level else value
+
+
+def blocks(items):
+    return '\n\n'.join(filter(None, (block(b) for b in java_items(items))))
+
+
+def ordinary(text, entities):
+    offsets = {0: 0}
+    units = 0
+    for i, ch in enumerate(text):
+        units += 2 if ord(ch) > 65535 else 1
+        offsets[units] = i + 1
+    root = [0, len(text), '', None, []]
+    events = {}
+    for entity in java_items(entities):
+        a, z = offsets.get(entity.offset), offsets.get(entity.offset + entity.length)
+        if a is None or z is None or a >= z:
+            continue
+        name = kind(entity).removeprefix('TL_messageEntity').split('_layer')[0]
+        if name not in ('Bold', 'Italic', 'Strike', 'Underline', 'Spoiler', 'Code', 'Pre', 'Blockquote', 'TextUrl'):
+            continue
+        events.setdefault(a, []).append((z, name, entity))
+        events.setdefault(z, [])
+
+    stack = [root]
+    for pos, entering in sorted(events.items()):
+        closing = next((i for i in range(1, len(stack)) if stack[i][1] == pos), len(stack))
+        reopen = []
+        for node in stack[closing:]:
+            if node[1] > pos:
+                reopen.append((node[1], node[2], node[3]))
+                node[1] = pos
+        del stack[closing:]
+        for end, name, entity in sorted(reopen + entering, key=lambda x: (-x[0], x[1] != 'Blockquote')):
+            node = [pos, end, name, entity, []]
+            stack[-1][4].append(node)
+            stack.append(node)
+
+    def render(node, adjacent=False):
+        start, z, name, e, children = node
+        a = start
+        if name == 'Pre':
+            return '\n\n' + code(text[a:z], str(e.language or '')) + '\n\n'
+        if name == 'Code':
+            return code(text[a:z])
+        parts = []
+        for i, child in enumerate(children):
+            touches = ((i > 0 and children[i-1][1] == child[0] and children[i-1][2] == child[2])
+                       or (i+1 < len(children) and children[i+1][0] == child[1] and children[i+1][2] == child[2]))
+            parts.extend((escape(text[a:child[0]]), render(child, touches)))
+            a = child[1]
+        value = ''.join(parts) + escape(text[a:z])
+        if name == 'Blockquote':
+            return '\n\n' + quoted(value) + '\n\n'
+        if name == 'TextUrl' and e.url:
+            return link(value, e.url)
+        near = text[start-1:start] + text[z:z+1]
+        return style(name, value, adjacent or (name == 'Italic' and any(c.isalnum() for c in near)))
+
+    return render(root).strip('\n')
+
+
+def plain_node(value):
+    node = TL_iv.textPlain()
+    node.text = value
+    return node
+
+
+def concat_nodes(nodes):
+    if len(nodes) == 1:
+        return nodes[0]
+    result = TL_iv.textConcat()
+    for node in nodes:
+        result.texts.add(node)
+    return result
+
+
+def spoilers(t):
+    if t is None or kind(t) in ('textFixed', 'textMath', 'textSpoiler'):
+        return t
+    if kind(t) not in ('textPlain', 'textConcat'):
+        if t.text is not None:
+            t.text = spoilers(t.text)
+        return t
+    parts = list(java_items(t.texts)) if kind(t) == 'textConcat' else [t]
+    visible = []
+    hidden = None
+    for part in parts:
+        if kind(part) != 'textPlain':
+            (visible if hidden is None else hidden).append(spoilers(part))
+            continue
+        chunks = str(MarkdownParser.richTextToString(part)).split('||')
+        for i, chunk in enumerate(chunks):
+            if i:
+                if hidden is None:
+                    hidden = []
+                else:
+                    if hidden:
+                        wrapper = TL_iv.textSpoiler()
+                        wrapper.text = concat_nodes(hidden)
+                        visible.append(wrapper)
+                    else:
+                        visible.append(plain_node('||||'))
+                    hidden = None
+            if chunk:
+                (visible if hidden is None else hidden).append(plain_node(chunk))
+    if hidden is not None:
+        visible.extend([plain_node('||'), *hidden])
+    return concat_nodes(visible) if visible else t
+
+
+def prepare_source(source):
+    lines = source.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    fence = None
+    marker = None
+    length = 0
+    for i, line in enumerate(lines):
+        if fence:
+            stripped = line.lstrip(' ')
+            if len(line) - len(stripped) <= 3 and stripped.startswith(fence) and not stripped.rstrip().strip(fence[0]):
+                fence = None
+                continue
+            length += len(line.encode('utf-16-le')) // 2 + 1
+            if length > 8193:
+                raise ValueError('Блок кода длиннее 8192 символов: разделите его, чтобы Telegram не обрезал текст')
+            if '[^' in line:
+                if marker is None:
+                    marker = next((chr(c) for c in range(0xe000, 0xf900) if chr(c) not in source), None)
+                    if marker is None:
+                        raise ValueError('Не удалось сохранить сноски в коде')
+                lines[i] = line.replace('[^', marker + '^')
+        else:
+            match = re.match(r'^ {0,3}(~{3,}|`{3,})', line)
+            if match:
+                fence = match[1]
+                length = 0
+    return '\n'.join(lines), marker
+
+
+def restore_blocks(items, marker, has_spoilers):
+    for b in java_items(items):
+        name = kind(b)
+        if name == 'pageBlockPreformatted':
+            if marker:
+                value = str(MarkdownParser.richTextToString(b.text))
+                b.text = plain_node(value.replace(marker, '['))
+        elif name == 'pageBlockDetails':
+            restore_blocks(b.blocks, marker, has_spoilers)
+        elif has_spoilers:
+            if name in ('pageBlockList', 'pageBlockOrderedList'):
+                for item in java_items(b.items):
+                    item.text = spoilers(item.text)
+            elif name != 'pageBlockTable' and b.text is not None:
+                b.text = spoilers(b.text)
+
+
+def read_md(resolver, uri):
+    stream = resolver.openInputStream(uri)
+    if stream is None:
+        raise ValueError('Не удалось открыть файл')
+    try:
+        buf = jarray(jbyte)(8192)
+        data = bytearray()
+        while True:
+            n = stream.read(buf)
+            if n < 0:
+                break
+            if not n or len(data) + n > LIMIT:
+                raise ValueError('Выберите файл до 256 КБ')
+            data.extend(bytes(buf)[:n])
+    finally:
+        stream.close()
+    try:
+        source = data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        raise ValueError('Нужен Markdown в кодировке UTF-8') from None
+    if not source.strip() or '\x00' in source:
+        raise ValueError('Файл пуст или содержит двоичные данные')
+    rich = TL_iv.RichMessage()
+    source, marker = prepare_source(source)
+    MarkdownParser.parse(source, rich.blocks)
+    has_spoilers = source.count('||') >= 2 and r'\|\|' not in source
+    if marker or has_spoilers:
+        restore_blocks(rich.blocks, marker, has_spoilers)
+    if rich.blocks.isEmpty():
+        raise ValueError('В файле нет текста для поста')
+    return rich
+
+
+class MarkPost(BasePlugin):
+    def on_plugin_load(self):
+        self.pending = None
+        method = get_method('org.telegram.ui.LaunchActivity', 'onActivityResult', 'int', 'int', 'android.content.Intent')
+        if method is None or not self.hook_method(method, after=self.result):
+            raise RuntimeError('MarkPost: onActivityResult недоступен')
+        for menu, label, export in ((MenuItemType.CHAT_ACTION_MENU, 'Создать пост из .md', False),
+                                    (MenuItemType.MESSAGE_CONTEXT_MENU, 'Сохранить как .md', True)):
+            self.add_menu_item(MenuItemData(menu, label, lambda ctx, save=export: run_on_ui_thread(lambda: self.pick(ctx, save))))
+
+    def on_plugin_unload(self):
+        self.pending = None
+
+    def error(self, exc, stage):
+        if isinstance(exc, ValueError):
+            message = str(exc)
+        else:
+            self.logger.error('MarkPost [%s]: %s', stage, type(exc).__name__, exc_info=exc)
+            message = 'Не удалось обработать пост или файл. Проверьте доступ и формат.'
+        run_on_ui_thread(lambda: BulletinHelper.show_error(message))
+
+    def check_chat(self, chat):
+        if chat != get_last_fragment() or not chat.canSendMessage() or not chat.getMessagesController().richEditorAvailable():
+            raise ValueError('В этом чате редактор постов недоступен')
+        view = chat.getChatActivityEnterView()
+        if view is None or view.isEditingMessage():
+            raise ValueError('Сначала откройте чат с доступной отправкой сообщений')
+        if view.getFieldText() is not None or get_private_field(view, 'richDraftMessage') is not None:
+            raise ValueError('Сначала сохраните или уберите текущий черновик')
+
+    def fetch_full(self, chat, msg, ctx):
+        account = chat.getCurrentAccount()
+        req = TL_iv.getRichMessage()
+        req.peer = chat.getMessagesController().getInputPeer(msg.getDialogId())
+        req.id = msg.getId()
+
+        def received(response, error):
+            try:
+                if error is None and response is not None:
+                    for m in java_items(response.messages):
+                        if m.id != req.id or m.rich_message is None or m.rich_message.part:
+                            continue
+                        if m.noforwards:
+                            raise ValueError('Сохранение этого сообщения запрещено')
+                        full = m.rich_message
+                        run_on_ui_thread(lambda: self.pick(ctx, True, full))
+                        return
+                raise ValueError('Не удалось загрузить пост целиком. Файл не создан.')
+            except Exception as exc:
+                self.error(exc, 'загрузка полного поста')
+
+        if req.peer is None or not self.client(account).send_request(req, received):
+            raise ValueError('Не удалось запросить полный пост')
+
+    def pick(self, ctx, save, full=None):
+        stage = 'контекст меню'
+        try:
+            chat = ctx.get('fragment')
+            activity = chat.getParentActivity()
+            payload = None
+            if save:
+                msg = ctx.get('message')
+                owner = msg.messageOwner
+                if (chat.isPeerNoForwards() or owner.noforwards or msg.isSecretMedia()
+                        or msg.isRoundOnce() or msg.isVoiceOnce()):
+                    raise ValueError('Сохранение этого сообщения запрещено')
+                stage = 'экспорт текста'
+                if full is not None and chat != get_last_fragment():
+                    return
+                rich = full if full is not None else owner.rich_message
+                if rich is not None and rich.part:
+                    self.fetch_full(chat, msg, ctx)
+                    return
+                payload = blocks(rich.blocks) if rich else ordinary(str(owner.message or ''), owner.entities)
+                if not payload.strip():
+                    raise ValueError('В сообщении нет текста для сохранения')
+                intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                intent.setType('text/markdown')
+                stage = 'имя файла'
+                extras = Bundle()
+                extras.putString(Intent.EXTRA_TITLE, f'post-{msg.getId()}.md')
+                intent.putExtras(extras)
+            else:
+                self.check_chat(chat)
+                intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                intent.setType('*/*')
+            stage = 'выбор файла'
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            request = 40000 + secrets.randbelow(20000)
+            self.pending = (request, chat, payload)
+            activity.startActivityForResult(intent, request)
+        except Exception as exc:
+            self.pending = None
+            self.error(exc, stage)
+
+    def result(self, param):
+        if not self.pending or int(str(param.args[0])) != self.pending[0]:
+            return
+        _, chat, payload = self.pending
+        self.pending = None
+        if int(str(param.args[1])) != -1 or param.args[2] is None:
+            return
+        uri = param.args[2].getData()
+        if uri is None or str(uri.getScheme()) != 'content':
+            return
+        resolver = param.thisObject.getContentResolver()
+
+        def work():
+            try:
+                if payload is None:
+                    rich = read_md(resolver, uri)
+                    run_on_ui_thread(lambda: self.open_editor(chat, rich))
+                else:
+                    output = resolver.openOutputStream(uri, 'wt')
+                    if output is None:
+                        raise ValueError('Нет доступа для записи')
+                    try:
+                        data = jarray(jbyte)((payload.rstrip('\n') + '\n').encode('utf-8'))
+                        output.write(data, 0, len(data))
+                    finally:
+                        output.close()
+                    run_on_ui_thread(lambda: BulletinHelper.show_success('Пост сохранён в Markdown'))
+            except Exception as exc:
+                self.error(exc, 'чтение файла' if payload is None else 'запись файла')
+
+        run_on_queue(work)
+
+    def open_editor(self, chat, rich):
+        try:
+            self.check_chat(chat)
+            editor = RichEditor(rich)
+            editor.setResourceProvider(chat.getResourceProvider())
+            editor.setChatActivity(chat)
+            editor.animateFrom(chat)
+            if not chat.presentFragment(editor):
+                raise ValueError('Не удалось открыть редактор поста')
+        except Exception as exc:
+            self.error(exc, 'редактор')
