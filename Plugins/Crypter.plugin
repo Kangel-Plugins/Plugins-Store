@@ -1,412 +1,1683 @@
 __id__ = "Crypter"
 __name__ = "Crypter"
-__description__ = "Простенький шифратор текста с паролем. Пример: .cip [пароль] [текст] \n update: улучшено шифрование, исправлены настройки"
+__description__ = (
+    "Шифратор сообщений и файлов на **XChaCha20-Poly1305** + **scrypt**.\n"
+    "Текст: `.cip [пароль] [текст]` • Файлы: `.mrdcrypt` (сжатие + потоковое AEAD-шифрование)."
+)
 __author__ = "@MRDimons"
-__version__ = "2.0"
-__min_version__ = "11.12.0"
+__version__ = "5.2.1"
 __icon__ = "AnimatedEmojies/16"
+__min_version__ = "13.1.1"
+__app_version__ = ">=13.1.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["privacy", "chats"]
 
-import re
 import base64
-import secrets
 import hashlib
 import hmac
+import os
+import secrets
+import shutil
+import struct
 import time
+import zlib
 from datetime import datetime
-from typing import Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from base_plugin import BasePlugin, HookResult, HookStrategy, MenuItemData, MenuItemType
-from ui.settings import Header, Switch, Input, Divider
-from ui.bulletin import BulletinHelper
-from ui.alert import AlertDialogBuilder
-from client_utils import get_last_fragment
-from android_utils import run_on_ui_thread
-from java import jclass
+try:
+    import lzma
+    _HAS_LZMA = True
+except ImportError:
+    lzma = None  # type: ignore
+    _HAS_LZMA = False
 
-from android.content import ClipboardManager, ClipData, Context
-from org.telegram.messenger import AndroidUtilities
-from org.telegram.ui.Components import EditTextBoldCursor
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305 as _FastChaCha
+except ImportError:
+    _FastChaCha = None  # type: ignore
+
 from android.text import InputType
+from android.view import View, ViewGroup
 from android.widget import LinearLayout
-from android.view import ViewGroup
+from android_utils import copy_to_clipboard, run_on_ui_thread
+from base_plugin import BasePlugin, HookResult, HookStrategy, MenuItemData, MenuItemType
+from client_utils import PLUGINS_QUEUE, get_last_fragment, run_on_queue, send_document, send_text
+from file_utils import FilesController, ensure_dir_exists, get_cache_dir, get_documents_dir
+from org.telegram.messenger import AndroidUtilities, FileLoader
+from org.telegram.ui.Components import EditTextBoldCursor
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Input, Selector, Switch, Text
 
+# ---------------------------------------------------------------------------
+# Constants & Small Helpers
+# ---------------------------------------------------------------------------
+
+LOCK_PREFIX = "🔐"
+FILE_EXT = ".mrdcrypt"
+_B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=")
+_DEFAULT_COMMAND = ".cip"
+_DEFAULT_MAX_MB = 50
+_FILE_CHUNK_SIZE = 64 * 1024
+_MAX_CHUNK_CT_LEN = _FILE_CHUNK_SIZE * 2 + 1024  # DoS/corruption guard for corrupted headers
+_PROGRESS_INTERVAL_SEC = 2.0
+_TEMP_TTL_SEC = 6 * 3600
+
+SCRYPT_PROFILES: Tuple[Tuple[str, int], ...] = (
+    ("Быстрый (N=8192)", 13),
+    ("Баланс (N=16384)", 14),
+    ("Максимум (N=32768)", 15),
+)
+QUICK_ACTION_MODES: Tuple[str, ...] = (
+    "Копировать",
+    "Отправлять в чат",
+    "Спрашивать каждый раз",
+)
+METADATA_LEVELS: Tuple[str, ...] = (
+    "Скрыть",
+    "Минимально",
+    "Подробно",
+)
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "enabled": True,
+    "auto_detect": True,
+    "show_encrypted_icon": True,
+    "include_timestamp": True,
+    "custom_command": _DEFAULT_COMMAND,
+    "quick_action_mode": 2,
+    "kdf_profile": 1,
+    "allow_large_files": False,
+    "max_file_size_mb": str(_DEFAULT_MAX_MB),
+    "hide_technical_details": False,
+    "metadata_level": 1,  # 0=Скрыть, 1=Минимально, 2=Подробно
+}
+
+
+def _format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} Б"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} КБ"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} МБ"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} ГБ"
+
+
+def _sanitize_filename(name: str) -> str:
+    base = os.path.basename(name.replace("\\", "/")).replace("\x00", "").strip()
+    return base if base not in ("", ".", "..") else "decrypted_file"
+
+
+def _unique_path(directory: str, filename: str) -> str:
+    safe_name = _sanitize_filename(filename)
+    candidate = os.path.join(directory, safe_name)
+    if not os.path.exists(candidate):
+        return candidate
+    stem, ext = os.path.splitext(safe_name)
+    counter = 1
+    while True:
+        candidate = os.path.join(directory, f"{stem} ({counter}){ext}")
+        if not os.path.exists(candidate):
+            return candidate
+        counter += 1
+
+
+# ---------------------------------------------------------------------------
+# AEAD Engine: XChaCha20-Poly1305 (RFC 8439 + draft-irtf-cfrg-xchacha)
+# ---------------------------------------------------------------------------
+
+class XChaCha20Poly1305:
+    """AEAD XChaCha20-Poly1305.
+
+    Uses `cryptography.ChaCha20Poly1305` when available and falls back to an
+    identical, allocation-light pure-Python implementation otherwise.
+    """
+
+    _C0, _C1, _C2, _C3 = 0x61707865, 0x3320646E, 0x79622D32, 0x6B206574
+    _R_CLAMP = 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
+    _P1305 = (1 << 130) - 5
+    _MASK128 = (1 << 128) - 1
+    _M32 = 0xFFFFFFFF
+
+    @staticmethod
+    def _rounds(
+        x0: int, x1: int, x2: int, x3: int,
+        x4: int, x5: int, x6: int, x7: int,
+        x8: int, x9: int, x10: int, x11: int,
+        x12: int, x13: int, x14: int, x15: int,
+    ) -> Tuple[int, ...]:
+        m = 0xFFFFFFFF
+        for _ in range(10):
+            # Column 0
+            x0 = (x0 + x4) & m; t = x12 ^ x0; x12 = ((t << 16) | (t >> 16)) & m
+            x8 = (x8 + x12) & m; t = x4 ^ x8; x4 = ((t << 12) | (t >> 20)) & m
+            x0 = (x0 + x4) & m; t = x12 ^ x0; x12 = ((t << 8) | (t >> 24)) & m
+            x8 = (x8 + x12) & m; t = x4 ^ x8; x4 = ((t << 7) | (t >> 25)) & m
+            # Column 1
+            x1 = (x1 + x5) & m; t = x13 ^ x1; x13 = ((t << 16) | (t >> 16)) & m
+            x9 = (x9 + x13) & m; t = x5 ^ x9; x5 = ((t << 12) | (t >> 20)) & m
+            x1 = (x1 + x5) & m; t = x13 ^ x1; x13 = ((t << 8) | (t >> 24)) & m
+            x9 = (x9 + x13) & m; t = x5 ^ x9; x5 = ((t << 7) | (t >> 25)) & m
+            # Column 2
+            x2 = (x2 + x6) & m; t = x14 ^ x2; x14 = ((t << 16) | (t >> 16)) & m
+            x10 = (x10 + x14) & m; t = x6 ^ x10; x6 = ((t << 12) | (t >> 20)) & m
+            x2 = (x2 + x6) & m; t = x14 ^ x2; x14 = ((t << 8) | (t >> 24)) & m
+            x10 = (x10 + x14) & m; t = x6 ^ x10; x6 = ((t << 7) | (t >> 25)) & m
+            # Column 3
+            x3 = (x3 + x7) & m; t = x15 ^ x3; x15 = ((t << 16) | (t >> 16)) & m
+            x11 = (x11 + x15) & m; t = x7 ^ x11; x7 = ((t << 12) | (t >> 20)) & m
+            x3 = (x3 + x7) & m; t = x15 ^ x3; x15 = ((t << 8) | (t >> 24)) & m
+            x11 = (x11 + x15) & m; t = x7 ^ x11; x7 = ((t << 7) | (t >> 25)) & m
+            # Diagonal 0
+            x0 = (x0 + x5) & m; t = x15 ^ x0; x15 = ((t << 16) | (t >> 16)) & m
+            x10 = (x10 + x15) & m; t = x5 ^ x10; x5 = ((t << 12) | (t >> 20)) & m
+            x0 = (x0 + x5) & m; t = x15 ^ x0; x15 = ((t << 8) | (t >> 24)) & m
+            x10 = (x10 + x15) & m; t = x5 ^ x10; x5 = ((t << 7) | (t >> 25)) & m
+            # Diagonal 1
+            x1 = (x1 + x6) & m; t = x12 ^ x1; x12 = ((t << 16) | (t >> 16)) & m
+            x11 = (x11 + x12) & m; t = x6 ^ x11; x6 = ((t << 12) | (t >> 20)) & m
+            x1 = (x1 + x6) & m; t = x12 ^ x1; x12 = ((t << 8) | (t >> 24)) & m
+            x11 = (x11 + x12) & m; t = x6 ^ x11; x6 = ((t << 7) | (t >> 25)) & m
+            # Diagonal 2
+            x2 = (x2 + x7) & m; t = x13 ^ x2; x13 = ((t << 16) | (t >> 16)) & m
+            x8 = (x8 + x13) & m; t = x7 ^ x8; x7 = ((t << 12) | (t >> 20)) & m
+            x2 = (x2 + x7) & m; t = x13 ^ x2; x13 = ((t << 8) | (t >> 24)) & m
+            x8 = (x8 + x13) & m; t = x7 ^ x8; x7 = ((t << 7) | (t >> 25)) & m
+            # Diagonal 3
+            x3 = (x3 + x4) & m; t = x14 ^ x3; x14 = ((t << 16) | (t >> 16)) & m
+            x9 = (x9 + x14) & m; t = x4 ^ x9; x4 = ((t << 12) | (t >> 20)) & m
+            x3 = (x3 + x4) & m; t = x14 ^ x3; x14 = ((t << 8) | (t >> 24)) & m
+            x9 = (x9 + x14) & m; t = x4 ^ x9; x4 = ((t << 7) | (t >> 25)) & m
+        return x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+
+    @classmethod
+    def chacha20_block(cls, key: bytes, counter: int, nonce12: bytes) -> bytes:
+        k0, k1, k2, k3, k4, k5, k6, k7 = struct.unpack("<8I", key)
+        n0, n1, n2 = struct.unpack("<3I", nonce12)
+        c0, c1, c2, c3 = cls._C0, cls._C1, cls._C2, cls._C3
+        ctr = counter & 0xFFFFFFFF
+        w = cls._rounds(c0, c1, c2, c3, k0, k1, k2, k3, k4, k5, k6, k7, ctr, n0, n1, n2)
+        m = 0xFFFFFFFF
+        return struct.pack(
+            "<16I",
+            (w[0] + c0) & m, (w[1] + c1) & m, (w[2] + c2) & m, (w[3] + c3) & m,
+            (w[4] + k0) & m, (w[5] + k1) & m, (w[6] + k2) & m, (w[7] + k3) & m,
+            (w[8] + k4) & m, (w[9] + k5) & m, (w[10] + k6) & m, (w[11] + k7) & m,
+            (w[12] + ctr) & m, (w[13] + n0) & m, (w[14] + n1) & m, (w[15] + n2) & m,
+        )
+
+    @classmethod
+    def hchacha20(cls, key: bytes, nonce16: bytes) -> bytes:
+        k0, k1, k2, k3, k4, k5, k6, k7 = struct.unpack("<8I", key)
+        n0, n1, n2, n3 = struct.unpack("<4I", nonce16)
+        w = cls._rounds(cls._C0, cls._C1, cls._C2, cls._C3, k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, n3)
+        return struct.pack("<8I", w[0], w[1], w[2], w[3], w[12], w[13], w[14], w[15])
+
+    @classmethod
+    def _xor_stream(cls, key: bytes, start_counter: int, nonce12: bytes, data: bytes) -> bytes:
+        total = len(data)
+        if not total:
+            return b""
+        # Unpack key and nonce once per chunk instead of once per 64-byte block
+        k0, k1, k2, k3, k4, k5, k6, k7 = struct.unpack("<8I", key)
+        n0, n1, n2 = struct.unpack("<3I", nonce12)
+        c0, c1, c2, c3 = cls._C0, cls._C1, cls._C2, cls._C3
+        rounds = cls._rounds
+        pack16 = struct.Struct("<16I").pack
+        from_bytes = int.from_bytes
+        m = 0xFFFFFFFF
+
+        out = bytearray(total)
+        ctr = start_counter & m
+        for offset in range(0, total, 64):
+            w = rounds(c0, c1, c2, c3, k0, k1, k2, k3, k4, k5, k6, k7, ctr, n0, n1, n2)
+            block = pack16(
+                (w[0] + c0) & m, (w[1] + c1) & m, (w[2] + c2) & m, (w[3] + c3) & m,
+                (w[4] + k0) & m, (w[5] + k1) & m, (w[6] + k2) & m, (w[7] + k3) & m,
+                (w[8] + k4) & m, (w[9] + k5) & m, (w[10] + k6) & m, (w[11] + k7) & m,
+                (w[12] + ctr) & m, (w[13] + n0) & m, (w[14] + n1) & m, (w[15] + n2) & m,
+            )
+            chunk = data[offset:offset + 64]
+            clen = len(chunk)
+            if clen == 64:
+                out[offset:offset + 64] = (from_bytes(chunk, "little") ^ from_bytes(block, "little")).to_bytes(64, "little")
+            else:
+                out[offset:offset + clen] = (from_bytes(chunk, "little") ^ from_bytes(block[:clen], "little")).to_bytes(clen, "little")
+            ctr = (ctr + 1) & m
+        return bytes(out)
+
+    @classmethod
+    def poly1305_mac(cls, msg: bytes, key32: bytes) -> bytes:
+        from_bytes = int.from_bytes
+        r = from_bytes(key32[:16], "little") & cls._R_CLAMP
+        s = from_bytes(key32[16:32], "little")
+        p = cls._P1305
+        acc = 0
+        for offset in range(0, len(msg), 16):
+            acc = ((acc + from_bytes(msg[offset:offset + 16] + b"\x01", "little")) * r) % p
+        return ((acc + s) & cls._MASK128).to_bytes(16, "little")
+
+    @classmethod
+    def _compute_tag(cls, otk: bytes, aad: bytes, ciphertext: bytes) -> bytes:
+        mac_data = (
+            aad + b"\x00" * ((-len(aad)) % 16)
+            + ciphertext + b"\x00" * ((-len(ciphertext)) % 16)
+            + struct.pack("<QQ", len(aad), len(ciphertext))
+        )
+        return cls.poly1305_mac(mac_data, otk)
+
+    @classmethod
+    def encrypt_subkey(cls, subkey: bytes, nonce12: bytes, plaintext: bytes, aad: bytes = b"") -> Tuple[bytes, bytes]:
+        if _FastChaCha is not None:
+            ct_tag = _FastChaCha(subkey).encrypt(nonce12, plaintext, aad)
+            return ct_tag[:-16], ct_tag[-16:]
+        otk = cls.chacha20_block(subkey, 0, nonce12)[:32]
+        ciphertext = cls._xor_stream(subkey, 1, nonce12, plaintext)
+        return ciphertext, cls._compute_tag(otk, aad, ciphertext)
+
+    @classmethod
+    def decrypt_subkey(
+        cls,
+        subkey: bytes,
+        nonce12: bytes,
+        ciphertext: bytes,
+        tag: bytes,
+        aad: bytes = b"",
+    ) -> Optional[bytes]:
+        if len(tag) != 16:
+            return None
+        if _FastChaCha is not None:
+            try:
+                return _FastChaCha(subkey).decrypt(nonce12, ciphertext + tag, aad)
+            except Exception:
+                return None
+        otk = cls.chacha20_block(subkey, 0, nonce12)[:32]
+        if not hmac.compare_digest(cls._compute_tag(otk, aad, ciphertext), tag):
+            return None
+        return cls._xor_stream(subkey, 1, nonce12, ciphertext)
+
+    @classmethod
+    def encrypt(cls, key: bytes, nonce24: bytes, plaintext: bytes, aad: bytes = b"") -> Tuple[bytes, bytes]:
+        if len(key) != 32 or len(nonce24) != 24:
+            raise ValueError("Требуется 32-байтный ключ и 24-байтный nonce")
+        return cls.encrypt_subkey(cls.hchacha20(key, nonce24[:16]), b"\x00\x00\x00\x00" + nonce24[16:24], plaintext, aad)
+
+    @classmethod
+    def decrypt(
+        cls,
+        key: bytes,
+        nonce24: bytes,
+        ciphertext: bytes,
+        tag: bytes,
+        aad: bytes = b"",
+    ) -> Optional[bytes]:
+        if len(key) != 32 or len(nonce24) != 24 or len(tag) != 16:
+            return None
+        return cls.decrypt_subkey(cls.hchacha20(key, nonce24[:16]), b"\x00\x00\x00\x00" + nonce24[16:24], ciphertext, tag, aad)
+
+
+# ---------------------------------------------------------------------------
+# Versioned Containers: Text (XC1\x02) & Files (.mrdcrypt / MRDC\x01)
+# ---------------------------------------------------------------------------
 
 class CryptoUtils:
-    @staticmethod
-    def derive_keys(password: str, salt: bytes) -> Tuple[bytes, bytes]:
-        raw = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 100000, dklen=64)
-        return raw[:32], raw[32:]
+    """Шифрование текста (XC1\\x02) и файлов (.mrdcrypt / MRDC\\x01)."""
+
+    MAGIC_TEXT = b"XC1\x02"
+    MAGIC_FILE = b"MRDC\x01"
+    KDF_SCRYPT = 1
+    KDF_PBKDF2 = 2
+    FLAG_TIMESTAMP = 0x01
+    COMP_LZMA = 1
+    COMP_ZLIB = 2
+
+    TEXT_HEADER_LEN = 47
+    FILE_FIXED_HEADER_LEN = 58
+    TAG_LEN = 16
+    TEXT_MIN_LEN = TEXT_HEADER_LEN + TAG_LEN
+
+    _SCRYPT_R = 8
+    _SCRYPT_P = 1
+    _PBKDF2_ITERS = 600_000
+    _HAS_SCRYPT = hasattr(hashlib, "scrypt")
 
     @staticmethod
-    def encrypt(plaintext: str, password: str) -> str:
-        try:
-            timestamp = str(int(time.time()))
-            data_to_encrypt = f"{plaintext}|||{timestamp}"
-            salt = secrets.token_bytes(16)
-            key_xor, key_hmac = CryptoUtils.derive_keys(password, salt)
-            data_bytes = data_to_encrypt.encode('utf-8')
-            encrypted = bytearray()
-            for i, b in enumerate(data_bytes):
-                encrypted.append(b ^ key_xor[i % len(key_xor)])
-            mac = hmac.new(key_hmac, salt + bytes(encrypted), hashlib.sha256).digest()
-            result = salt + mac + bytes(encrypted)
-            return base64.urlsafe_b64encode(result).decode('utf-8')
-        except Exception as e:
-            raise Exception(f"Ошибка шифрования: {str(e)}")
+    def strip_prefix(text: str) -> str:
+        clean = text.strip()
+        if clean.startswith(LOCK_PREFIX):
+            return clean[len(LOCK_PREFIX):].strip()
+        return clean
 
-    @staticmethod
-    def decrypt(encrypted_text: str, password: str) -> Tuple[bool, str, Optional[str]]:
+    @classmethod
+    def _b64_decode(cls, text: str) -> bytes:
+        clean = cls.strip_prefix(text)
+        return base64.urlsafe_b64decode((clean + "=" * ((-len(clean)) % 4)).encode("ascii"))
+
+    @classmethod
+    def _derive_key(
+        cls,
+        password: str,
+        salt: bytes,
+        kdf_id: Optional[int] = None,
+        kdf_param: Optional[int] = None,
+        scrypt_log_n: int = 14,
+    ) -> Tuple[int, int, bytes]:
+        pwd_bytes = password.encode("utf-8")
+        if kdf_id is None:
+            if cls._HAS_SCRYPT:
+                kdf_id, kdf_param = cls.KDF_SCRYPT, max(12, min(16, scrypt_log_n))
+            else:
+                kdf_id, kdf_param = cls.KDF_PBKDF2, 0
+
+        if kdf_id == cls.KDF_SCRYPT:
+            if not cls._HAS_SCRYPT:
+                raise ValueError("Данная сборка Python/OpenSSL не поддерживает scrypt")
+            if kdf_param is None or not (12 <= kdf_param <= 17):
+                raise ValueError("Недопустимый параметр scrypt")
+            n = 1 << kdf_param
+            key = hashlib.scrypt(
+                pwd_bytes,
+                salt=salt,
+                n=n,
+                r=cls._SCRYPT_R,
+                p=cls._SCRYPT_P,
+                maxmem=max(64 * 1024 * 1024, 256 * cls._SCRYPT_R * n),
+                dklen=32,
+            )
+            return kdf_id, kdf_param, key
+
+        if kdf_id == cls.KDF_PBKDF2:
+            return kdf_id, 0, hashlib.pbkdf2_hmac("sha256", pwd_bytes, salt, cls._PBKDF2_ITERS, dklen=32)
+
+        raise ValueError("Неизвестный алгоритм KDF")
+
+    @classmethod
+    def encrypt(cls, plaintext: str, password: str, scrypt_log_n: int = 14, include_timestamp: bool = True) -> str:
+        salt = secrets.token_bytes(16)
+        nonce = secrets.token_bytes(24)
+        kdf_id, kdf_param, key = cls._derive_key(password, salt, scrypt_log_n=scrypt_log_n)
+        flags = cls.FLAG_TIMESTAMP if include_timestamp else 0
+        header = cls.MAGIC_TEXT + bytes((kdf_id, kdf_param, flags)) + salt + nonce
+        body = plaintext.encode("utf-8")
+        payload = (struct.pack(">Q", int(time.time())) + body) if include_timestamp else body
+        ct, tag = XChaCha20Poly1305.encrypt(key, nonce, payload, aad=header)
+        return base64.urlsafe_b64encode(header + ct + tag).decode("ascii").rstrip("=")
+
+    @classmethod
+    def decrypt(cls, encrypted_text: str, password: str) -> Tuple[bool, str, Optional[int]]:
         try:
-            data = base64.urlsafe_b64decode(encrypted_text.encode('utf-8'))
-            if len(data) <= 48:
-                return False, "Ошибка дешифрования", None
-            salt = data[:16]
-            mac = data[16:48]
-            cipher = data[48:]
-            key_xor, key_hmac = CryptoUtils.derive_keys(password, salt)
-            expected = hmac.new(key_hmac, salt + cipher, hashlib.sha256).digest()
-            if not hmac.compare_digest(mac, expected):
+            data = cls._b64_decode(encrypted_text)
+            if len(data) < cls.TEXT_MIN_LEN or not data.startswith(cls.MAGIC_TEXT):
+                return False, "Неподдерживаемый или повреждённый формат шифротекста", None
+            header = data[:cls.TEXT_HEADER_LEN]
+            _, _, key = cls._derive_key(password, header[7:23], kdf_id=header[4], kdf_param=header[5])
+            payload = XChaCha20Poly1305.decrypt(
+                key, header[23:47], data[cls.TEXT_HEADER_LEN:-cls.TAG_LEN], data[-cls.TAG_LEN:], aad=header,
+            )
+            if payload is None:
                 return False, "Неверный пароль или данные повреждены", None
-            decrypted = bytearray()
-            for i, b in enumerate(cipher):
-                decrypted.append(b ^ key_xor[i % len(key_xor)])
-            text = decrypted.decode('utf-8')
-            if '|||' in text:
-                original, ts = text.rsplit('|||', 1)
-                return True, original, ts
-            return True, text, None
-        except Exception:
-            return False, "Ошибка дешифрования", None
+            if header[6] & cls.FLAG_TIMESTAMP:
+                if len(payload) < 8:
+                    return False, "Ошибка структуры данных", None
+                return True, payload[8:].decode("utf-8"), struct.unpack(">Q", payload[:8])[0]
+            return True, payload.decode("utf-8"), None
+        except Exception as e:
+            return False, f"Ошибка дешифрования: {e}", None
 
-    @staticmethod
-    def detect_encrypted(text: str) -> bool:
+    @classmethod
+    def detect_encrypted(cls, text: str) -> bool:
         try:
-            clean = text.strip()
-            if clean.startswith("🔐 "):
-                clean = clean[2:].strip()
-            if not clean:
+            clean = cls.strip_prefix(text)
+            if not clean or any(c not in _B64_CHARS for c in clean):
                 return False
-            if any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=" for c in clean):
-                return False
-            pad = (-len(clean)) % 4
-            decoded = base64.urlsafe_b64decode(clean + "=" * pad)
-            return len(decoded) > 16
+            decoded = cls._b64_decode(clean)
+            return len(decoded) >= cls.TEXT_MIN_LEN and decoded.startswith(cls.MAGIC_TEXT)
         except Exception:
             return False
 
+    @staticmethod
+    def format_outgoing(ciphertext: str, show_icon: bool) -> str:
+        return f"{LOCK_PREFIX} {ciphertext}" if show_icon else ciphertext
+
+    @classmethod
+    def _make_compressor(cls) -> Tuple[int, Any]:
+        if _HAS_LZMA:
+            try:
+                return cls.COMP_LZMA, lzma.LZMACompressor(format=lzma.FORMAT_XZ, preset=4)
+            except Exception:
+                pass
+        return cls.COMP_ZLIB, zlib.compressobj(level=9)
+
+    @classmethod
+    def _make_decompressor(cls, comp_id: int) -> Any:
+        if comp_id == cls.COMP_LZMA:
+            if not _HAS_LZMA:
+                raise ValueError("На устройстве нет модуля lzma для распаковки этого файла")
+            return lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+        if comp_id == cls.COMP_ZLIB:
+            return zlib.decompressobj()
+        raise ValueError("Неизвестный алгоритм сжатия")
+
+    @classmethod
+    def encrypt_file(
+        cls,
+        input_path: str,
+        output_path: str,
+        password: str,
+        scrypt_log_n: int = 14,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> Tuple[int, int, str]:
+        orig_size = os.path.getsize(input_path)
+        orig_name = _sanitize_filename(os.path.basename(input_path)).encode("utf-8")[:1024]
+        salt = secrets.token_bytes(16)
+        base_nonce = secrets.token_bytes(24)
+        kdf_id, kdf_param, key = cls._derive_key(password, salt, scrypt_log_n=scrypt_log_n)
+        comp_id, compressor = cls._make_compressor()
+        comp_name = "LZMA2" if comp_id == cls.COMP_LZMA else "zlib-9"
+
+        header = (
+            cls.MAGIC_FILE
+            + bytes((kdf_id, kdf_param, comp_id))
+            + salt
+            + base_nonce
+            + struct.pack(">QH", orig_size, len(orig_name))
+            + orig_name
+        )
+        header_hash = hashlib.sha256(header).digest()
+        subkey = XChaCha20Poly1305.hchacha20(key, base_nonce[:16])
+        base_tail = int.from_bytes(base_nonce[16:24], "little")
+        pack_len = struct.Struct(">I").pack
+        pack_aad = struct.Struct("<QB").pack
+
+        chunk_idx = 0
+        bytes_read = 0
+        pending = bytearray()
+
+        def write_chunk(data_bytes: bytes, is_final: bool, fout: Any) -> None:
+            nonlocal chunk_idx
+            nonce12 = b"\x00\x00\x00\x00" + (base_tail ^ chunk_idx).to_bytes(8, "little")
+            aad = header_hash + pack_aad(chunk_idx, 1 if is_final else 0)
+            ct, tag = XChaCha20Poly1305.encrypt_subkey(subkey, nonce12, data_bytes, aad)
+            fout.write(pack_len(len(ct)))
+            fout.write(ct)
+            fout.write(tag)
+            chunk_idx += 1
+
+        try:
+            with open(input_path, "rb") as fin, open(output_path, "wb") as fout:
+                fout.write(header)
+                while raw := fin.read(_FILE_CHUNK_SIZE):
+                    bytes_read += len(raw)
+                    comp = compressor.compress(raw)
+                    if comp:
+                        pending.extend(comp)
+                        while len(pending) >= _FILE_CHUNK_SIZE:
+                            write_chunk(bytes(pending[:_FILE_CHUNK_SIZE]), False, fout)
+                            del pending[:_FILE_CHUNK_SIZE]
+                    if progress_cb:
+                        progress_cb(bytes_read, orig_size)
+
+                pending.extend(compressor.flush())
+                while len(pending) > _FILE_CHUNK_SIZE:
+                    write_chunk(bytes(pending[:_FILE_CHUNK_SIZE]), False, fout)
+                    del pending[:_FILE_CHUNK_SIZE]
+                write_chunk(bytes(pending), True, fout)
+        except Exception:
+            if os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
+            raise
+
+        return orig_size, os.path.getsize(output_path), comp_name
+
+    @classmethod
+    def decrypt_file(
+        cls,
+        input_path: str,
+        output_dir: str,
+        password: str,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> Tuple[bool, str, Optional[str]]:
+        out_path: Optional[str] = None
+        try:
+            enc_total = os.path.getsize(input_path)
+            with open(input_path, "rb") as fin:
+                fixed = fin.read(cls.FILE_FIXED_HEADER_LEN)
+                if len(fixed) < cls.FILE_FIXED_HEADER_LEN or not fixed.startswith(cls.MAGIC_FILE):
+                    return False, "Неподдерживаемый или повреждённый файл .mrdcrypt", None
+
+                kdf_id, kdf_param, comp_id = fixed[5], fixed[6], fixed[7]
+                salt, base_nonce = fixed[8:24], fixed[24:48]
+                _, name_len = struct.unpack(">QH", fixed[48:58])
+                orig_name_bytes = fin.read(name_len)
+                if len(orig_name_bytes) != name_len:
+                    return False, "Повреждённый заголовок файла", None
+
+                orig_name = _sanitize_filename(orig_name_bytes.decode("utf-8", errors="replace"))
+                header = fixed + orig_name_bytes
+                header_hash = hashlib.sha256(header).digest()
+
+                _, _, key = cls._derive_key(password, salt, kdf_id=kdf_id, kdf_param=kdf_param)
+                subkey = XChaCha20Poly1305.hchacha20(key, base_nonce[:16])
+                base_tail = int.from_bytes(base_nonce[16:24], "little")
+                decompressor = cls._make_decompressor(comp_id)
+                unpack_len = struct.Struct(">I").unpack
+                pack_aad = struct.Struct("<QB").pack
+
+                ensure_dir_exists(output_dir)
+                out_path = _unique_path(output_dir, orig_name)
+                bytes_done = len(header)
+                chunk_idx = 0
+                saw_final = False
+
+                with open(out_path, "wb") as fout:
+                    while len_buf := fin.read(4):
+                        if len(len_buf) < 4:
+                            raise ValueError("Файл оборван")
+                        ct_len = unpack_len(len_buf)[0]
+                        if ct_len > _MAX_CHUNK_CT_LEN:
+                            raise ValueError("Повреждённый размер блока данных")
+                        ct = fin.read(ct_len)
+                        tag = fin.read(cls.TAG_LEN)
+                        if len(ct) != ct_len or len(tag) != cls.TAG_LEN:
+                            raise ValueError("Повреждённый блок данных")
+
+                        bytes_done += 4 + ct_len + cls.TAG_LEN
+                        nonce12 = b"\x00\x00\x00\x00" + (base_tail ^ chunk_idx).to_bytes(8, "little")
+
+                        plain = XChaCha20Poly1305.decrypt_subkey(subkey, nonce12, ct, tag, header_hash + pack_aad(chunk_idx, 0))
+                        is_final = False
+                        if plain is None:
+                            plain = XChaCha20Poly1305.decrypt_subkey(subkey, nonce12, ct, tag, header_hash + pack_aad(chunk_idx, 1))
+                            if plain is None:
+                                raise ValueError("Неверный пароль или файл повреждён")
+                            is_final = True
+
+                        if plain:
+                            fout.write(decompressor.decompress(plain))
+                        if is_final:
+                            if hasattr(decompressor, "flush") and (tail := decompressor.flush()):
+                                fout.write(tail)
+                            saw_final = True
+                            if fin.read(1):
+                                raise ValueError("Обнаружены лишние данные после конца файла")
+                            break
+
+                        chunk_idx += 1
+                        if progress_cb:
+                            progress_cb(bytes_done, enc_total)
+
+                if not saw_final:
+                    raise ValueError("Файл был обрезан или повреждён")
+                return True, out_path, orig_name
+        except Exception as e:
+            if out_path and os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+            return False, str(e), None
+
+    @classmethod
+    def self_test(cls, scrypt_log_n: int = 14) -> Tuple[bool, float, str]:
+        t0 = time.perf_counter()
+        sample = "Crypter XChaCha20-Poly1305 self-test 🔒"
+        pwd = secrets.token_urlsafe(12)
+        enc = cls.encrypt(sample, pwd, scrypt_log_n=scrypt_log_n, include_timestamp=True)
+        ok, dec, ts = cls.decrypt(enc, pwd)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not ok or dec != sample or ts is None:
+            return False, elapsed_ms, "Ошибка проверки цикла шифрования"
+        kdf_name = f"scrypt (N={1 << scrypt_log_n})" if cls._HAS_SCRYPT else "PBKDF2-SHA256"
+        engine = "native" if _FastChaCha is not None else "pure-Python"
+        return True, elapsed_ms, f"{kdf_name}, {engine}"
+
+
+# ---------------------------------------------------------------------------
+# Plugin
+# ---------------------------------------------------------------------------
 
 class CrypterPlugin(BasePlugin):
     def __init__(self):
         super().__init__()
-        self.set_setting('enabled', self.get_setting('enabled', True), reload_settings=False)
-        self.set_setting('auto_detect', self.get_setting('auto_detect', True), reload_settings=False)
-        self.set_setting('show_encrypted_icon', self.get_setting('show_encrypted_icon', True), reload_settings=False)
-        self.set_setting('custom_command', self.get_setting('custom_command', '.cip'), reload_settings=False)
+        self._menu_ids: List[str] = []
+        self._file_handler_secret: Optional[str] = None
+        for key, default in DEFAULT_SETTINGS.items():
+            if self.get_setting(key, None) is None:
+                self.set_setting(key, default, reload_settings=False)
 
-    def on_plugin_load(self):
+    # -- Lifecycle ----------------------------------------------------------
+
+    def on_plugin_load(self) -> None:
         self.add_on_send_message_hook()
-        self.add_menu_item(MenuItemData(
-            menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
-            text="🔓 Расшифровать",
-            icon="msg_lock_solar",
-            on_click=self._handle_decrypt_menu
-        ))
-        self.add_menu_item(MenuItemData(
-            menu_type=MenuItemType.CHAT_ACTION_MENU,
-            text="🔐 Быстрое шифрование",
-            icon="msg_lock_solar",
-            on_click=self._handle_quick_encrypt
-        ))
+        self._register_menu_items()
+        self._register_file_handler()
+        self._cleanup_temp_dir()
+        self.logger.info(
+            "Crypter v%s loaded (scrypt=%s, lzma=%s, fast_aead=%s)",
+            __version__, CryptoUtils._HAS_SCRYPT, _HAS_LZMA, _FastChaCha is not None,
+        )
 
-    def create_settings(self):
+    def on_plugin_unload(self) -> None:
+        self._menu_ids.clear()
+        if self._file_handler_secret:
+            try:
+                FilesController.unregister("mrdcrypt", self._file_handler_secret)
+            except Exception:
+                self.logger.exception("Failed to unregister .mrdcrypt handler")
+            self._file_handler_secret = None
+        self.logger.info("Crypter unloaded")
+
+    def _register_file_handler(self) -> None:
+        try:
+            self._file_handler_secret = FilesController.register(
+                FilesController.FileInfo(ext="mrdcrypt", on_click=self._on_mrdcrypt_file_opened)
+            )
+        except Exception as e:
+            self.logger.warning("FilesController register skipped: %s", e)
+
+    def _register_menu_items(self) -> None:
+        items = (
+            MenuItemData(
+                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+                item_id="crypter_decrypt_msg",
+                text="🔓 Расшифровать",
+                subtext="XChaCha20-Poly1305",
+                icon="msg_lock_solar",
+                priority=10,
+                on_click=self._on_decrypt_menu_click,
+                on_long_click=self._on_copy_raw_cipher_click,
+            ),
+            MenuItemData(
+                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+                item_id="crypter_decrypt_file",
+                text="🔓 Расшифровать файл",
+                subtext=f"Файлы {FILE_EXT}",
+                icon="msg_download",
+                priority=11,
+                on_click=self._on_decrypt_file_menu_click,
+            ),
+            MenuItemData(
+                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+                item_id="crypter_encrypt_msg",
+                text="🔐 Зашифровать текст",
+                icon="msg_secret",
+                priority=9,
+                on_click=self._on_encrypt_existing_msg_click,
+            ),
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                item_id="crypter_quick_encrypt",
+                text="🔐 Быстрое шифрование",
+                subtext="Зашифровать и отправить или скопировать",
+                icon="msg_lock_solar",
+                priority=10,
+                on_click=self._on_quick_encrypt_menu_click,
+                on_long_click=self._on_quick_encrypt_clipboard_click,
+            ),
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                item_id="crypter_encrypt_file",
+                text="📦 Зашифровать файл",
+                subtext=f"Сжатие + {FILE_EXT}",
+                icon="msg_storage",
+                priority=9,
+                on_click=self._on_encrypt_file_menu_click,
+            ),
+        )
+        for item in items:
+            if item_id := self.add_menu_item(item):
+                self._menu_ids.append(item_id)
+
+    # -- Storage & Setting Helpers ------------------------------------------
+
+    @staticmethod
+    def _get_temp_dir() -> str:
+        tmp = os.path.join(get_cache_dir(), "crypter_tmp")
+        ensure_dir_exists(tmp)
+        return tmp
+
+    def _cleanup_temp_dir(self) -> None:
+        tmp_dir = self._get_temp_dir()
+        cutoff = time.time() - _TEMP_TTL_SEC
+        try:
+            for name in os.listdir(tmp_dir):
+                full = os.path.join(tmp_dir, name)
+                if os.path.isfile(full) and os.path.getmtime(full) < cutoff:
+                    os.remove(full)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _get_storage_root() -> str:
+        try:
+            from android.os import Environment
+            if ext := Environment.getExternalStorageDirectory():
+                return str(ext.getAbsolutePath())
+        except Exception:
+            pass
+        return "/storage/emulated/0"
+
+    @staticmethod
+    def _get_downloads_dir() -> str:
+        try:
+            from android.os import Environment
+            if dl := Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS):
+                path = str(dl.getAbsolutePath())
+                ensure_dir_exists(path)
+                if os.path.isdir(path) and os.access(path, os.W_OK):
+                    return path
+        except Exception:
+            pass
+        fallback = get_documents_dir()
+        ensure_dir_exists(fallback)
+        return fallback
+
+    def _get_int_setting(self, key: str, default: int, lo: int, hi: Optional[int] = None) -> int:
+        try:
+            val = int(str(self.get_setting(key, default)).strip())
+        except (ValueError, TypeError):
+            val = default
+        val = max(lo, val)
+        return min(hi, val) if hi is not None else val
+
+    def _get_scrypt_log_n(self) -> int:
+        idx = self._get_int_setting("kdf_profile", DEFAULT_SETTINGS["kdf_profile"], 0, len(SCRYPT_PROFILES) - 1)
+        return SCRYPT_PROFILES[idx][1]
+
+    def _get_command(self) -> str:
+        return str(self.get_setting("custom_command", _DEFAULT_COMMAND) or "").strip() or _DEFAULT_COMMAND
+
+    def _get_max_file_bytes(self) -> int:
+        allow_large = bool(self.get_setting("allow_large_files", False))
+        mb = self._get_int_setting("max_file_size_mb", _DEFAULT_MAX_MB, 1, None if allow_large else _DEFAULT_MAX_MB)
+        return mb * 1024 * 1024
+
+    def _get_meta_level(self) -> int:
+        """0 = Скрыть, 1 = Минимально, 2 = Подробно."""
+        if self.get_setting("hide_technical_details", False):
+            return 0
+        return self._get_int_setting("metadata_level", DEFAULT_SETTINGS["metadata_level"], 0, 2)
+
+    # -- Shared UI Helpers --------------------------------------------------
+
+    @staticmethod
+    def _style_edit_text(edit: Any) -> None:
+        try:
+            from android.content.res import ColorStateList
+            from android.graphics import Color
+            from android.graphics.drawable import ColorDrawable
+            from org.telegram.ui.ActionBar import Theme
+
+            edit.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+            edit.setHintTextColor(Theme.getColor(Theme.key_dialogTextGray3))
+            edit.setLineColors(
+                Theme.getColor(Theme.key_dialogInputField),
+                Theme.getColor(Theme.key_dialogInputFieldActivated),
+                Theme.getColor(Theme.key_text_RedBold),
+            )
+            edit.setCursorColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+            edit.setBackground(ColorDrawable(0))
+            edit.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT))
+        except Exception:
+            pass
+
+    @classmethod
+    def _make_input(
+        cls,
+        activity: Any,
+        hint: str,
+        *,
+        is_password: bool = False,
+        multiline: bool = False,
+        text: str = "",
+        pad_h_dp: int = 20,
+        pad_v_dp: int = 12,
+    ) -> EditTextBoldCursor:
+        edit = EditTextBoldCursor(activity)
+        edit.setHint(hint)
+        if is_password:
+            edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            edit.setSingleLine(True)
+        elif multiline:
+            edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+            edit.setMinLines(3)
+            edit.setMaxLines(6)
+        if text:
+            edit.setText(text)
+        cls._style_edit_text(edit)
+        ph, pv = AndroidUtilities.dp(pad_h_dp), AndroidUtilities.dp(pad_v_dp)
+        edit.setPadding(ph, pv, ph, pv)
+        return edit
+
+    @staticmethod
+    def _focus_input(activity: Any, edit: Any) -> None:
+        def _do() -> None:
+            try:
+                from android.content import Context as AndroidContext
+                edit.requestFocus()
+                if imm := activity.getSystemService(AndroidContext.INPUT_METHOD_SERVICE):
+                    imm.showSoftInput(edit, 0)
+            except Exception:
+                pass
+        run_on_ui_thread(lambda: edit.post(_do))
+
+    @staticmethod
+    def _make_progress_cb(label: str, fragment: Any) -> Callable[[int, int], None]:
+        last_notify = [time.monotonic()]
+
+        def progress(done: int, total: int) -> None:
+            now = time.monotonic()
+            if now - last_notify[0] >= _PROGRESS_INTERVAL_SEC:
+                last_notify[0] = now
+                pct = min(99, max(0, int(done * 100 / total))) if total > 0 else 0
+                BulletinHelper.show_info(
+                    f"{label}: {pct}% ({_format_size(done)} / {_format_size(total)})",
+                    fragment,
+                )
+
+        return progress
+
+    def _show_password_prompt(
+        self,
+        title: str,
+        message: str,
+        positive_text: str,
+        on_submit: Callable[[str, Any, Any], None],
+        activity: Any = None,
+        fragment: Any = None,
+    ) -> None:
+        fragment = fragment or get_last_fragment()
+        activity = activity or (fragment.getParentActivity() if fragment else None)
+        if not activity:
+            BulletinHelper.show_error("Не удалось открыть диалог")
+            return
+
+        builder = AlertDialogBuilder(activity)
+        builder.set_title(title)
+        builder.set_message(message)
+        pwd_input = self._make_input(activity, "Пароль", is_password=True)
+        builder.set_view(pwd_input)
+
+        def on_ok(bld: AlertDialogBuilder, _which: int) -> None:
+            password = str(pwd_input.getText())
+            if not password:
+                BulletinHelper.show_error("Введите пароль", fragment)
+                return
+            bld.dismiss()
+            on_submit(password, activity, fragment)
+
+        builder.set_positive_button(positive_text, on_ok)
+        builder.set_negative_button("Отмена", lambda b, _: b.dismiss())
+        builder.show()
+        self._focus_input(activity, pwd_input)
+
+    @staticmethod
+    def _show_spinner(activity: Any, title: str) -> AlertDialogBuilder:
+        spinner = AlertDialogBuilder(activity, AlertDialogBuilder.ALERT_TYPE_SPINNER)
+        spinner.set_title(title)
+        spinner.set_message("Пожалуйста, подождите...")
+        spinner.show()
+        spinner.set_cancelable(False)
+        return spinner
+
+    # -- Settings UI --------------------------------------------------------
+
+    def create_settings(self) -> List[Any]:
+        cmd = self._get_command()
+        kdf_idx = self._get_int_setting("kdf_profile", 1, 0, len(SCRYPT_PROFILES) - 1)
+        kdf_label = SCRYPT_PROFILES[kdf_idx][0] if CryptoUtils._HAS_SCRYPT else "PBKDF2-SHA256 (fallback)"
+        limit_mb = self._get_max_file_bytes() // (1024 * 1024)
+        comp_label = "LZMA2" if _HAS_LZMA else "zlib-9"
+
         return [
-            Header(text="Настройки шифрования"),
+            Header(text="Основные"),
+            Switch(key="enabled", text="Включить плагин", subtext="Активировать команды, автоопределение и меню", icon="msg_settings", default=DEFAULT_SETTINGS["enabled"], link_alias="enabled"),
+            Switch(key="auto_detect", text="Автоопределение шифротекста", subtext="Автоматически добавлять значок к отправляемым шифротекстам", icon="msg_search", default=DEFAULT_SETTINGS["auto_detect"]),
+            Switch(key="show_encrypted_icon", text=f"Показывать иконку {LOCK_PREFIX}", subtext="Добавлять замок перед зашифрованным сообщением", icon="msg_lock_solar", default=DEFAULT_SETTINGS["show_encrypted_icon"]),
+            Switch(key="include_timestamp", text="Сохранять время шифрования", subtext="Отключение уменьшает длину сообщения на 8 байт", icon="msg_recent", default=DEFAULT_SETTINGS["include_timestamp"]),
             Switch(
-                key="enabled",
-                text="Включить плагин",
-                subtext="Активировать шифрование/дешифрование",
-                default=True
+                key="hide_technical_details",
+                text="Скрыть все тех. данные",
+                subtext="Одной галочкой убирает алгоритмы, размеры и подписи в сообщениях",
+                icon="msg_hide",
+                default=DEFAULT_SETTINGS["hide_technical_details"],
+                on_change=lambda v: self.set_setting("hide_technical_details", v, reload_settings=True),
+            ),
+            Selector(
+                key="metadata_level",
+                text="Уровень тех. данных в сообщениях",
+                icon="msg_info",
+                default=DEFAULT_SETTINGS["metadata_level"],
+                items=list(METADATA_LEVELS),
             ),
             Divider(),
+            Header(text="Управление и ввод"),
+            Input(key="custom_command", text="Команда шифрования", subtext="Например: .cip, .enc, .шифр", icon="msg_text", default=DEFAULT_SETTINGS["custom_command"]),
+            Selector(key="quick_action_mode", text="Быстрое шифрование из меню чата", icon="msg_send", default=DEFAULT_SETTINGS["quick_action_mode"], items=list(QUICK_ACTION_MODES)),
+            Divider(text=f"Текст: {cmd} пароль сообщение  •  Долгое нажатие на «Быстрое шифрование» берёт текст из буфера."),
+            Header(text=f"Файлы ({FILE_EXT})"),
             Switch(
-                key="auto_detect",
-                text="Автоопределение",
-                subtext="Автоматически определять зашифрованные сообщения",
-                default=True
+                key="allow_large_files",
+                text="Файлы больше 50 МБ (на свой риск)",
+                subtext="Разрешить превышение стандартного лимита. Возможны зависания или нехватка памяти.",
+                icon="msg_warning",
+                default=DEFAULT_SETTINGS["allow_large_files"],
+                on_change=lambda v: self.set_setting("allow_large_files", v, reload_settings=True),
             ),
-            Switch(
-                key="show_encrypted_icon",
-                text="Показывать иконку 🔐",
-                subtext="Добавлять значок замка к зашифрованным сообщениям",
-                default=True
-            ),
-            Divider(),
-            Input(
-                key="custom_command",
-                text="Пользовательская команда",
-                default=".cip",
-                subtext="Можно изменить на .encrypt, .шифр и т.д."
-            ),
-            Divider(text="Использование: [команда] [пароль] [текст]. Пример: .cip мойпароль секретное сообщение")
+            Input(key="max_file_size_mb", text="Лимит размера файла (МБ)", subtext=f"Текущий предел: {limit_mb} МБ • Сжатие: {comp_label}", icon="msg_storage", default=DEFAULT_SETTINGS["max_file_size_mb"]),
+            Divider(text="Перед шифрованием файл сжимается (LZMA2 / zlib-9) и режется на 64 КБ AEAD-блоки."),
+            Header(text="Безопасность и сервис"),
+            Text(text="Настройки криптографии", subtext=f"XChaCha20-Poly1305 • {kdf_label}", icon="msg_secret", create_sub_fragment=self._create_crypto_subpage, link_alias="crypto"),
+            Text(text="Проверить скорость и целостность", subtext="Самопроверка шифрования в фоновом потоке", icon="msg_info", accent=True, on_click=self._on_run_self_test),
+            Text(text="Сбросить настройки", icon="msg_reset", red=True, on_click=self._on_reset_settings_click),
         ]
 
-    def _extract_password_and_text(self, text: str) -> Tuple[Optional[str], Optional[str]]:
-        cmd_match = re.match(r'^(\.\w+)\s+', text)
-        if not cmd_match:
-            return None, None
-        rest = text[len(cmd_match.group(1)):].strip()
-        quoted = re.findall(r'"([^"]*)"', rest)
-        if len(quoted) >= 2:
-            return quoted[0], quoted[1]
-        words = rest.split()
-        if len(words) >= 2:
-            return words[0], ' '.join(words[1:])
-        return None, None
+    def _create_crypto_subpage(self) -> List[Any]:
+        scrypt_status = "Доступен (рекомендуется)" if CryptoUtils._HAS_SCRYPT else "Недоступен — используется PBKDF2-SHA256"
+        comp_status = "LZMA2 (preset 4)" if _HAS_LZMA else "zlib (уровень 9)"
+        engine_status = "native (cryptography)" if _FastChaCha is not None else "pure-Python (без зависимостей)"
+        return [
+            Header(text="Параметры KDF"),
+            Selector(
+                key="kdf_profile",
+                text="Сложность scrypt",
+                icon="msg_speed",
+                default=DEFAULT_SETTINGS["kdf_profile"],
+                items=[label for label, _ in SCRYPT_PROFILES],
+                on_change=lambda _: BulletinHelper.show_info("Профиль KDF обновлён для новых сообщений и файлов"),
+            ),
+            Divider(text=f"Статус scrypt: {scrypt_status}.\nДвижок AEAD: {engine_status}.\nСжатие файлов: {comp_status}."),
+            Header(text="Форматы контейнеров"),
+            Text(text="Текст: XC1v2", subtext="XChaCha20-Poly1305 (256-bit key, 192-bit nonce, 128-bit tag, AAD)", icon="msg_lock_solar"),
+            Text(text=f"Файлы: MRDCv1 ({FILE_EXT})", subtext="Сжатие + потоковые 64 КБ блоки с защитой от обрезания и перестановки", icon="msg_list"),
+        ]
 
-    def on_send_message_hook(self, account, params):
-        if not hasattr(params, "message") or not isinstance(params.message, str) or not self.get_setting("enabled", True):
+    def on_setting_updated(self, key: str, value: Any) -> None:
+        super().on_setting_updated(key, value)
+        if key == "custom_command":
+            cleaned = str(value or "").strip()
+            if not cleaned:
+                self.set_setting("custom_command", _DEFAULT_COMMAND, reload_settings=True)
+                BulletinHelper.show_info(f"Команда сброшена на {_DEFAULT_COMMAND}")
+            else:
+                BulletinHelper.show_success(f"Команда изменена на: {cleaned}")
+        elif key == "max_file_size_mb":
+            try:
+                mb = int(str(value).strip())
+                if mb < 1:
+                    raise ValueError
+            except ValueError:
+                self.set_setting("max_file_size_mb", str(_DEFAULT_MAX_MB), reload_settings=True)
+                BulletinHelper.show_error("Введите положительное число мегабайт")
+                return
+            if mb > _DEFAULT_MAX_MB and not self.get_setting("allow_large_files", False):
+                BulletinHelper.show_info("Включите «Файлы больше 50 МБ (на свой риск)», чтобы снять лимит 50 МБ")
+
+    def _on_run_self_test(self, _view: View) -> None:
+        fragment = get_last_fragment()
+        log_n = self._get_scrypt_log_n()
+
+        def task() -> None:
+            try:
+                ok, elapsed_ms, info = CryptoUtils.self_test(scrypt_log_n=log_n)
+                if ok:
+                    BulletinHelper.show_success(f"Тест пройден: {info} за {elapsed_ms:.0f} мс", fragment)
+                else:
+                    BulletinHelper.show_error(info, fragment)
+            except Exception as e:
+                self.logger.exception("Self-test failed")
+                BulletinHelper.show_error(f"Ошибка теста: {e}", fragment)
+
+        run_on_queue(task, PLUGINS_QUEUE)
+
+    def _on_reset_settings_click(self, _view: View) -> None:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment else None
+        if not activity:
+            return
+        builder = AlertDialogBuilder(activity)
+        builder.set_title("Сбросить настройки?")
+        builder.set_message("Все параметры плагина Crypter вернутся к значениям по умолчанию.")
+        builder.set_positive_button(
+            "Сбросить",
+            lambda b, _: (
+                self.import_settings(dict(DEFAULT_SETTINGS), reload_settings=True),
+                BulletinHelper.show_success("Настройки сброшены", fragment),
+                b.dismiss(),
+            ),
+        )
+        builder.set_negative_button("Отмена", lambda b, _: b.dismiss())
+        builder.create()
+        builder.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
+        builder.show()
+
+    # -- Outgoing Message Hook ----------------------------------------------
+
+    @staticmethod
+    def _parse_command_args(message: str, command: str) -> Tuple[Optional[str], Optional[str]]:
+        rest = message[len(command):].strip()
+        if rest.startswith('"'):
+            end_pwd = rest.find('"', 1)
+            if end_pwd > 1:
+                pwd = rest[1:end_pwd]
+                after = rest[end_pwd + 1:].strip()
+                if len(after) >= 2 and after.startswith('"') and after.endswith('"'):
+                    after = after[1:-1]
+                return (pwd, after) if after else (None, None)
+        parts = rest.split(maxsplit=1)
+        return (parts[0], parts[1]) if len(parts) == 2 and all(parts) else (None, None)
+
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        if not self.get_setting("enabled", True) or not isinstance(getattr(params, "message", None), str):
             return HookResult()
 
         message = params.message.strip()
-        custom_command = self.get_setting("custom_command", ".cip")
+        command = self._get_command()
+        show_icon = bool(self.get_setting("show_encrypted_icon", True))
 
-        if message.lower().startswith(custom_command.lower() + " "):
+        if message.lower().startswith(command.lower() + " "):
+            password, plaintext = self._parse_command_args(message, command)
+            if not password or not plaintext:
+                BulletinHelper.show_error(f"Формат: {command} пароль текст  или  {command} \"пароль\" \"текст\"")
+                return HookResult(strategy=HookStrategy.CANCEL)
             try:
-                password, plaintext = self._extract_password_and_text(message)
-                if not password or not plaintext:
-                    BulletinHelper.show_error("Используйте формат: .cip пароль \"текст\" или .cip пароль текст")
-                    return HookResult(strategy=HookStrategy.CANCEL)
-
-                encrypted = CryptoUtils.encrypt(plaintext, password)
-                params.message = f"🔐 {encrypted}" if self.get_setting("show_encrypted_icon", True) else encrypted
-                BulletinHelper.show_success("Сообщение зашифровано!")
+                encrypted = CryptoUtils.encrypt(
+                    plaintext, password,
+                    scrypt_log_n=self._get_scrypt_log_n(),
+                    include_timestamp=bool(self.get_setting("include_timestamp", True)),
+                )
+                params.message = CryptoUtils.format_outgoing(encrypted, show_icon)
+                lvl = self._get_meta_level()
+                if lvl >= 2:
+                    BulletinHelper.show_success("Зашифровано (XChaCha20-Poly1305)")
+                elif lvl == 1:
+                    BulletinHelper.show_success("Сообщение зашифровано")
                 return HookResult(strategy=HookStrategy.MODIFY, params=params)
             except Exception as e:
-                BulletinHelper.show_error(str(e))
+                self.logger.exception("Encryption failed in send hook")
+                BulletinHelper.show_error(f"Ошибка шифрования: {e}")
                 return HookResult(strategy=HookStrategy.CANCEL)
 
-        if self.get_setting("auto_detect", True) and CryptoUtils.detect_encrypted(message) and self.get_setting("show_encrypted_icon", True) and not message.startswith("🔐"):
-            params.message = f"🔐 {message}"
+        if self.get_setting("auto_detect", True) and show_icon and not message.startswith(LOCK_PREFIX) and CryptoUtils.detect_encrypted(message):
+            params.message = CryptoUtils.format_outgoing(message, True)
             return HookResult(strategy=HookStrategy.MODIFY, params=params)
 
         return HookResult()
 
-    def _handle_decrypt_menu(self, context):
+    # -- Message / Document Resolution --------------------------------------
+
+    @staticmethod
+    def _extract_message_text(context: Dict[str, Any]) -> str:
+        msg_obj = context.get("message")
+        if not msg_obj:
+            return ""
+        return str(getattr(msg_obj, "messageText", None) or getattr(msg_obj, "text", None) or "").strip()
+
+    def _resolve_account(self, context: Dict[str, Any]) -> int:
+        acc = context.get("account")
+        if isinstance(acc, int) and acc >= 0:
+            return acc
+        try:
+            from org.telegram.messenger import UserConfig
+            return int(UserConfig.selectedAccount)
+        except Exception:
+            return 0
+
+    def _resolve_message_document(self, msg_obj: Any, account: int) -> Tuple[str, str]:
+        doc = None
+        doc_name = ""
+        try:
+            if hasattr(msg_obj, "getDocument"):
+                doc = msg_obj.getDocument()
+        except Exception:
+            doc = None
+
+        try:
+            if hasattr(msg_obj, "getDocumentName"):
+                raw_name = msg_obj.getDocumentName()
+                if raw_name:
+                    doc_name = str(raw_name).strip()
+        except Exception:
+            pass
+
+        if not doc_name and doc is not None:
+            try:
+                attrs = getattr(doc, "attributes", None)
+                if attrs is not None:
+                    count = attrs.size() if hasattr(attrs, "size") else len(attrs)
+                    for i in range(count):
+                        attr = attrs.get(i) if hasattr(attrs, "get") else attrs[i]
+                        fname = getattr(attr, "file_name", None)
+                        if fname:
+                            doc_name = str(fname).strip()
+                            break
+            except Exception:
+                pass
+
+        local_path = ""
+        try:
+            msg_owner = getattr(msg_obj, "messageOwner", None)
+            attach_path = getattr(msg_obj, "attachPath", None)
+            if not attach_path and msg_owner is not None:
+                attach_path = getattr(msg_owner, "attachPath", None)
+            if attach_path and str(attach_path).strip() and os.path.isfile(str(attach_path)):
+                local_path = str(attach_path)
+
+            loader = FileLoader.getInstance(account)
+            if not local_path and msg_owner is not None:
+                f = loader.getPathToMessage(msg_owner)
+                if f is not None and f.exists() and f.length() > 0:
+                    local_path = str(f.getAbsolutePath())
+            if not local_path and doc is not None:
+                for force_cache in (True, False):
+                    try:
+                        f = loader.getPathToAttach(doc, force_cache)
+                        if f is not None and f.exists() and f.length() > 0:
+                            local_path = str(f.getAbsolutePath())
+                            break
+                    except Exception:
+                        continue
+        except Exception:
+            self.logger.exception("Failed to resolve document path")
+
+        if not doc_name and local_path:
+            doc_name = os.path.basename(local_path)
+        return doc_name, local_path
+
+    # -- Text Menu & Dialog Handlers ----------------------------------------
+
+    def _on_decrypt_menu_click(self, context: Dict[str, Any]) -> None:
+        clean = CryptoUtils.strip_prefix(self._extract_message_text(context))
+        if not CryptoUtils.detect_encrypted(clean):
+            BulletinHelper.show_error("Это сообщение не зашифровано или имеет старый формат")
+            return
+        run_on_ui_thread(lambda: self._show_text_decrypt_dialog(clean))
+
+    def _on_copy_raw_cipher_click(self, context: Dict[str, Any]) -> None:
+        clean = CryptoUtils.strip_prefix(self._extract_message_text(context))
+        if not CryptoUtils.detect_encrypted(clean):
+            BulletinHelper.show_error("Это сообщение не зашифровано")
+            return
+        copy_to_clipboard(clean)
+
+    def _on_encrypt_existing_msg_click(self, context: Dict[str, Any]) -> None:
+        raw_text = self._extract_message_text(context)
+        if not raw_text:
+            BulletinHelper.show_error("В сообщении нет текста")
+            return
+        run_on_ui_thread(lambda: self._show_encrypt_dialog(prefill_text=raw_text, dialog_id=context.get("dialog_id")))
+
+    def _on_quick_encrypt_menu_click(self, context: Dict[str, Any]) -> None:
+        run_on_ui_thread(lambda: self._show_encrypt_dialog(dialog_id=context.get("dialog_id")))
+
+    def _on_quick_encrypt_clipboard_click(self, context: Dict[str, Any]) -> None:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment else None
+        if not activity:
+            return
+        try:
+            from android.content import Context as AndroidContext
+            clipboard = activity.getSystemService(AndroidContext.CLIPBOARD_SERVICE)
+            clip_text = ""
+            if clipboard and clipboard.hasPrimaryClip():
+                item = clipboard.getPrimaryClip().getItemAt(0)
+                if item and item.getText():
+                    clip_text = str(item.getText())
+            run_on_ui_thread(lambda: self._show_encrypt_dialog(prefill_text=clip_text, dialog_id=context.get("dialog_id")))
+        except Exception:
+            self.logger.exception("Clipboard read failed")
+            BulletinHelper.show_error("Не удалось прочитать буфер обмена", fragment)
+
+    def _show_text_decrypt_dialog(self, encrypted_text: str) -> None:
+        def submit(password: str, activity: Any, fragment: Any) -> None:
+            spinner = self._show_spinner(activity, "Расшифровка...")
+
+            def worker() -> None:
+                ok, result, ts = CryptoUtils.decrypt(encrypted_text, password)
+
+                def on_done() -> None:
+                    spinner.dismiss()
+                    if not ok:
+                        BulletinHelper.show_error(result, fragment)
+                        return
+                    res = AlertDialogBuilder(activity)
+                    res.set_title("✅ Расшифрованный текст")
+                    body = result if (ts is None or self._get_meta_level() == 0) else f"{result}\n\n🕐 Зашифровано: {datetime.fromtimestamp(ts).strftime('%d.%m.%Y %H:%M')}"
+                    res.set_message(body)
+                    res.set_message_text_view_clickable(True)
+                    res.set_positive_button("Копировать", lambda b, _: (copy_to_clipboard(result), b.dismiss()))
+                    res.set_negative_button("Закрыть", lambda b, _: b.dismiss())
+                    res.show()
+
+                run_on_ui_thread(on_done)
+
+            run_on_queue(worker, PLUGINS_QUEUE)
+
+        prompt_msg = "Введите пароль (XChaCha20-Poly1305):" if self._get_meta_level() >= 2 else "Введите пароль:"
+        self._show_password_prompt("🔓 Расшифровать сообщение", prompt_msg, "Расшифровать", submit)
+
+    def _show_encrypt_dialog(self, prefill_text: str = "", dialog_id: Optional[int] = None) -> None:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment else None
+        if not activity:
+            BulletinHelper.show_error("Не удалось открыть диалог")
+            return
+
+        builder = AlertDialogBuilder(activity)
+        builder.set_title("🔐 Шифрование сообщения")
+
+        layout = LinearLayout(activity)
+        layout.setOrientation(LinearLayout.VERTICAL)
+        lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.setMargins(AndroidUtilities.dp(20), 0, AndroidUtilities.dp(20), 0)
+        layout.setLayoutParams(lp)
+
+        password_input = self._make_input(activity, "Пароль", is_password=True, pad_h_dp=16)
+        text_input = self._make_input(activity, "Текст для шифрования", multiline=True, text=prefill_text, pad_h_dp=16)
+
+        for edit in (password_input, text_input):
+            le = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            le.setMargins(0, AndroidUtilities.dp(6), 0, AndroidUtilities.dp(6))
+            edit.setLayoutParams(le)
+            layout.addView(edit)
+        builder.set_view(layout)
+
+        def run_encrypt(bld: AlertDialogBuilder, send_directly: bool) -> None:
+            password, plaintext = str(password_input.getText()), str(text_input.getText())
+            if not password or not plaintext:
+                BulletinHelper.show_error("Заполните пароль и текст", fragment)
+                return
+            bld.dismiss()
+            spinner = self._show_spinner(activity, "Шифрование...")
+            log_n = self._get_scrypt_log_n()
+            with_ts = bool(self.get_setting("include_timestamp", True))
+            show_icon = bool(self.get_setting("show_encrypted_icon", True))
+
+            def worker() -> None:
+                try:
+                    formatted = CryptoUtils.format_outgoing(
+                        CryptoUtils.encrypt(plaintext, password, scrypt_log_n=log_n, include_timestamp=with_ts),
+                        show_icon,
+                    )
+
+                    def on_done() -> None:
+                        spinner.dismiss()
+                        if send_directly and dialog_id:
+                            send_text(dialog_id, formatted)
+                            BulletinHelper.show_success("Зашифрованное сообщение отправлено", fragment)
+                        else:
+                            copy_to_clipboard(formatted)
+
+                    run_on_ui_thread(on_done)
+                except Exception as e:
+                    self.logger.exception("Quick encrypt failed")
+                    run_on_ui_thread(lambda: (spinner.dismiss(), BulletinHelper.show_error(f"Ошибка шифрования: {e}", fragment)))
+
+            run_on_queue(worker, PLUGINS_QUEUE)
+
+        mode = self._get_int_setting("quick_action_mode", DEFAULT_SETTINGS["quick_action_mode"], 0, 2)
+        if dialog_id is not None and mode in (1, 2):
+            builder.set_positive_button("Отправить", lambda b, _: run_encrypt(b, True))
+            builder.set_neutral_button("Копировать", lambda b, _: run_encrypt(b, False))
+        else:
+            builder.set_positive_button("Копировать", lambda b, _: run_encrypt(b, False))
+            if dialog_id is not None:
+                builder.set_neutral_button("Отправить", lambda b, _: run_encrypt(b, True))
+
+        builder.set_negative_button("Отмена", lambda b, _: b.dismiss())
+        builder.show()
+        self._focus_input(activity, password_input)
+
+    # -- File Encrypt / Decrypt Handlers ------------------------------------
+
+    def _on_encrypt_file_menu_click(self, context: Dict[str, Any]) -> None:
+        dialog_id = context.get("dialog_id")
+        if not dialog_id:
+            BulletinHelper.show_error("Не удалось определить текущий чат")
+            return
+        start_dir = self._get_downloads_dir()
+        if not (os.path.isdir(start_dir) and os.access(start_dir, os.R_OK)):
+            start_dir = self._get_storage_root()
+        run_on_ui_thread(lambda: self._show_file_picker(start_dir, dialog_id))
+
+    def _show_file_picker(self, current_dir: str, dialog_id: int) -> None:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment else None
+        if not activity:
+            return
+
+        root = self._get_storage_root()
+        try:
+            raw_entries = os.listdir(current_dir)
+        except Exception as e:
+            BulletinHelper.show_error(f"Нет доступа к папке: {e}", fragment)
+            if current_dir != root:
+                self._show_file_picker(root, dialog_id)
+            return
+
+        dirs: List[str] = []
+        files: List[str] = []
+        for name in raw_entries:
+            if name.startswith("."):
+                continue
+            full = os.path.join(current_dir, name)
+            try:
+                if os.path.isdir(full):
+                    dirs.append(name)
+                elif os.path.isfile(full):
+                    files.append(name)
+            except OSError:
+                continue
+
+        dirs.sort(key=str.lower)
+        files.sort(key=str.lower)
+
+        labels: List[str] = []
+        targets: List[Tuple[str, str]] = []
+        parent = os.path.dirname(current_dir)
+        if parent and parent != current_dir:
+            labels.append("⬆️ .. (назад)")
+            targets.append(("dir", parent))
+        for d in dirs:
+            labels.append(f"📁 {d}")
+            targets.append(("dir", os.path.join(current_dir, d)))
+        for f in files:
+            full = os.path.join(current_dir, f)
+            try:
+                sz = _format_size(os.path.getsize(full))
+            except OSError:
+                sz = "?"
+            labels.append(f"📄 {f} ({sz})")
+            targets.append(("file", full))
+
+        if not labels:
+            labels.append("(пустая папка)")
+            targets.append(("none", ""))
+
+        builder = AlertDialogBuilder(activity)
+        builder.set_title(f"📂 {current_dir.replace(root, 'Хранилище')}")
+        builder.set_items(
+            labels,
+            lambda b, idx: (
+                b.dismiss(),
+                self._show_file_picker(targets[idx][1], dialog_id) if targets[idx][0] == "dir"
+                else self._confirm_and_encrypt_file(targets[idx][1], dialog_id) if targets[idx][0] == "file"
+                else None,
+            ),
+        )
+        builder.set_neutral_button("Корень", lambda b, _: (b.dismiss(), self._show_file_picker(root, dialog_id)))
+        builder.set_negative_button("Отмена", lambda b, _: b.dismiss())
+        builder.show()
+
+    def _confirm_and_encrypt_file(self, file_path: str, dialog_id: int) -> None:
+        fragment = get_last_fragment()
+        try:
+            size_bytes = os.path.getsize(file_path)
+        except OSError as e:
+            BulletinHelper.show_error(f"Не удалось прочитать файл: {e}", fragment)
+            return
+
+        max_bytes = self._get_max_file_bytes()
+        if size_bytes > max_bytes:
+            BulletinHelper.show_error(
+                f"Файл {_format_size(size_bytes)} превышает лимит {max_bytes // (1024 * 1024)} МБ (настройка в плагине)",
+                fragment,
+            )
+            return
+
+        filename = os.path.basename(file_path)
+        lvl = self._get_meta_level()
+        conf_msg = (
+            f"{filename} ({_format_size(size_bytes)})\nБудет сжат и отправлен как {filename}{FILE_EXT}"
+            if lvl >= 1 else f"{filename}{FILE_EXT}"
+        )
+        self._show_password_prompt(
+            "📦 Зашифровать файл",
+            conf_msg,
+            "Зашифровать и отправить",
+            lambda pwd, _act, frag: self._run_file_encryption(file_path, dialog_id, pwd, size_bytes, frag),
+        )
+
+    def _run_file_encryption(self, file_path: str, dialog_id: int, password: str, total_bytes: int, fragment: Any) -> None:
+        filename = os.path.basename(file_path)
+        out_path = os.path.join(self._get_temp_dir(), f"{filename}{FILE_EXT}")
+        log_n = self._get_scrypt_log_n()
+
+        BulletinHelper.show_info(f"🔐 Начато шифрование: {filename} ({_format_size(total_bytes)})", fragment)
+        progress = self._make_progress_cb("🔐 Шифрование", fragment)
+
+        def worker() -> None:
+            try:
+                orig_sz, enc_sz, comp_name = CryptoUtils.encrypt_file(file_path, out_path, password, scrypt_log_n=log_n, progress_cb=progress)
+                lvl = self._get_meta_level()
+                if lvl == 0:
+                    caption = ""
+                elif lvl == 1:
+                    caption = f"{LOCK_PREFIX} {filename}{FILE_EXT}"
+                else:
+                    ratio = (1.0 - enc_sz / orig_sz) * 100 if orig_sz > 0 else 0.0
+                    caption = f"{LOCK_PREFIX} {filename}{FILE_EXT}\nСжатие: {comp_name} ({ratio:+.0f}%) • {_format_size(orig_sz)} → {_format_size(enc_sz)} • XChaCha20-Poly1305"
+
+                def on_done() -> None:
+                    if caption:
+                        send_document(dialog_id, out_path, caption=caption)
+                    else:
+                        send_document(dialog_id, out_path)
+                    if lvl >= 2:
+                        BulletinHelper.show_success(f"Файл зашифрован (100%): {_format_size(enc_sz)} → отправка", fragment)
+                    elif lvl == 1:
+                        BulletinHelper.show_success("Файл зашифрован и отправляется", fragment)
+
+                run_on_ui_thread(on_done)
+            except Exception as e:
+                self.logger.exception("File encryption failed")
+                BulletinHelper.show_error(f"Ошибка шифрования файла: {e}", fragment)
+
+        run_on_queue(worker, PLUGINS_QUEUE)
+
+    def _on_mrdcrypt_file_opened(self, args: Any) -> None:
+        try:
+            if args.file and args.file.exists():
+                path = str(args.file.getAbsolutePath())
+                dialog_id = None
+                msg = getattr(args, "message", None)
+                if msg is not None and hasattr(msg, "getDialogId"):
+                    dialog_id = msg.getDialogId()
+                run_on_ui_thread(lambda: self._show_decrypt_file_dialog(path, dialog_id=dialog_id))
+                return
+        except Exception:
+            self.logger.exception("Error opening .mrdcrypt file")
+        BulletinHelper.show_error(f"Сначала дождитесь загрузки файла {FILE_EXT}")
+
+    def _on_decrypt_file_menu_click(self, context: Dict[str, Any]) -> None:
         try:
             msg_obj = context.get("message")
             if not msg_obj:
                 BulletinHelper.show_error("Не удалось получить сообщение")
                 return
 
-            raw_text = getattr(msg_obj, 'messageText', getattr(msg_obj, 'text', ''))
-            if not raw_text:
-                BulletinHelper.show_error("Не удалось получить текст сообщения")
+            account = self._resolve_account(context)
+            doc_name, local_path = self._resolve_message_document(msg_obj, account)
+            self.logger.info("Decrypt file click: doc=%r path=%r account=%s", doc_name, local_path, account)
+
+            is_mrdcrypt = doc_name.lower().endswith(FILE_EXT) or local_path.lower().endswith(FILE_EXT)
+            if not is_mrdcrypt:
+                BulletinHelper.show_error(f"Это не файл {FILE_EXT}")
+                return
+            if not local_path or not os.path.isfile(local_path):
+                BulletinHelper.show_error("Файл ещё не загружен — сначала скачайте его в Telegram")
                 return
 
-            clean = str(raw_text).strip()
-            if clean.startswith("🔐 "):
-                clean = clean[2:].strip()
-
-            if not CryptoUtils.detect_encrypted(clean):
-                BulletinHelper.show_error("Это сообщение не зашифровано")
-                return
-
-            self._current_encrypted_text = clean
-            run_on_ui_thread(self._show_password_dialog)
-        except Exception as e:
-            BulletinHelper.show_error(f"Ошибка: {str(e)}")
-
-    def _show_password_dialog(self):
-        try:
-            fragment = get_last_fragment()
-            if not fragment or not hasattr(fragment, 'getParentActivity'):
-                BulletinHelper.show_error("Не удалось открыть диалог")
-                return
-
-            context = fragment.getParentActivity()
-            encrypted_text = getattr(self, '_current_encrypted_text', '')
-
-            if not encrypted_text:
-                BulletinHelper.show_error("Нет текста для расшифровки")
-                return
-
-            builder = AlertDialogBuilder(context, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
-            builder.set_title("🔓 Расшифровать сообщение")
-            builder.set_message("Введите пароль для расшифровки:")
-
-            edit_text = EditTextBoldCursor(context)
-            edit_text.setHint("Пароль")
-            edit_text.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
-            edit_text.setSingleLine(True)
-
-            try:
-                from org.telegram.ui.ActionBar import Theme
-                from android.graphics.drawable import ColorDrawable
-                from android.content.res import ColorStateList
-                from android.graphics import Color
-                edit_text.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
-                edit_text.setHintTextColor(Theme.getColor(Theme.key_dialogTextGray3))
-                edit_text.setLineColors(Theme.getColor(Theme.key_dialogInputField), Theme.getColor(Theme.key_dialogInputFieldActivated), Theme.getColor(Theme.key_text_RedBold))
-                edit_text.setCursorColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-                edit_text.setBackground(ColorDrawable(0))
-                edit_text.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT))
-            except:
-                pass
-
-            padding_h = AndroidUtilities.dp(20)
-            padding_v = AndroidUtilities.dp(12)
-            edit_text.setPadding(padding_h, padding_v, padding_h, padding_v)
-            builder.set_view(edit_text)
-
-            def on_decrypt(dialog_builder, which):
-                password = str(edit_text.getText())
-                if not password:
-                    BulletinHelper.show_error("Введите пароль")
-                    return
-
-                success, decrypted, timestamp = CryptoUtils.decrypt(encrypted_text, password)
-
-                if success:
-                    result_builder = AlertDialogBuilder(context, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
-                    result_builder.set_title("✅ Расшифрованный текст")
-                    msg = decrypted
-                    if timestamp:
-                        dt = datetime.fromtimestamp(int(timestamp))
-                        msg += f"\n\n🕐 Зашифровано: {dt.strftime('%d.%m.%Y %H:%M')}"
-                    result_builder.set_message(msg)
-
-                    def copy_to_clipboard(dialog, which_button):
-                        try:
-                            clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
-                            clip = ClipData.newPlainText("Расшифрованный текст", decrypted)
-                            clipboard.setPrimaryClip(clip)
-                            BulletinHelper.show_success("Скопировано в буфер обмена")
-                        except:
-                            BulletinHelper.show_error("Ошибка копирования")
-
-                    result_builder.set_positive_button("Копировать", copy_to_clipboard)
-                    result_builder.set_negative_button("Закрыть", lambda b, w: b.dismiss())
-                    result_builder.show()
-                else:
-                    BulletinHelper.show_error(decrypted)
-
-                dialog_builder.dismiss()
-
-            builder.set_positive_button("Расшифровать", on_decrypt)
-            builder.set_negative_button("Отмена", lambda b, w: b.dismiss())
-            builder.show()
-
-            def focus_edit():
-                edit_text.requestFocus()
-                imm = context.getSystemService(Context.INPUT_METHOD_SERVICE)
-                if imm:
-                    imm.showSoftInput(edit_text, 0)
-
-            run_on_ui_thread(lambda: edit_text.post(focus_edit))
-        except Exception as e:
-            BulletinHelper.show_error(f"Ошибка: {str(e)}")
-
-    def _handle_quick_encrypt(self, context):
-        def show_encrypt_dialog():
-            try:
-                fragment = get_last_fragment()
-                if not fragment or not hasattr(fragment, 'getParentActivity'):
-                    BulletinHelper.show_error("Не удалось открыть диалог")
-                    return
-
-                context = fragment.getParentActivity()
-                builder = AlertDialogBuilder(context, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
-                builder.set_title("🔐 Шифрование сообщения")
-
-                layout = LinearLayout(context)
-                layout.setOrientation(LinearLayout.VERTICAL)
-                lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                lp.setMargins(AndroidUtilities.dp(20), 0, AndroidUtilities.dp(20), 0)
-                layout.setLayoutParams(lp)
-
-                password_input = EditTextBoldCursor(context)
-                password_input.setHint("Пароль")
-                password_input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
-                password_input.setSingleLine(True)
-
-                text_input = EditTextBoldCursor(context)
-                text_input.setHint("Текст для шифрования")
-                text_input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE)
-                text_input.setMinLines(3)
-                text_input.setMaxLines(5)
-
+            dialog_id = context.get("dialog_id")
+            if dialog_id is None and hasattr(msg_obj, "getDialogId"):
                 try:
-                    from org.telegram.ui.ActionBar import Theme
-                    from android.graphics.drawable import ColorDrawable
-                    from android.content.res import ColorStateList
-                    from android.graphics import Color
+                    dialog_id = msg_obj.getDialogId()
+                except Exception:
+                    dialog_id = None
 
-                    for edit in [password_input, text_input]:
-                        edit.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
-                        edit.setHintTextColor(Theme.getColor(Theme.key_dialogTextGray3))
-                        edit.setLineColors(Theme.getColor(Theme.key_dialogInputField), Theme.getColor(Theme.key_dialogInputFieldActivated), Theme.getColor(Theme.key_text_RedBold))
-                        edit.setCursorColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-                        edit.setBackground(ColorDrawable(0))
-                        edit.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT))
+            frag = context.get("fragment") or get_last_fragment()
+            act = context.get("context") or (frag.getParentActivity() if frag else None)
+            run_on_ui_thread(lambda: self._show_decrypt_file_dialog(local_path, dialog_id=dialog_id, activity=act, fragment=frag))
+        except Exception as e:
+            self.logger.exception("Error in _on_decrypt_file_menu_click")
+            BulletinHelper.show_error(f"Ошибка открытия: {e}")
 
-                        pad_h = AndroidUtilities.dp(16)
-                        pad_v = AndroidUtilities.dp(12)
-                        edit.setPadding(pad_h, pad_v, pad_h, pad_v)
+    def _show_decrypt_file_dialog(
+        self,
+        file_path: str,
+        dialog_id: Optional[int] = None,
+        activity: Any = None,
+        fragment: Any = None,
+    ) -> None:
+        try:
+            filename = os.path.basename(file_path)
+            size_str = _format_size(os.path.getsize(file_path)) if os.path.isfile(file_path) else "?"
+            prompt_msg = f"{filename} ({size_str})\nВведите пароль:" if self._get_meta_level() >= 1 else "Введите пароль:"
 
-                        le = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                        le.setMargins(0, AndroidUtilities.dp(8), 0, AndroidUtilities.dp(8))
-                        edit.setLayoutParams(le)
-                except:
+            def submit(password: str, act: Any, frag: Any) -> None:
+                tmp_dir = self._get_temp_dir()
+                BulletinHelper.show_info(f"🔓 Начата расшифровка: {filename}", frag)
+                progress = self._make_progress_cb("🔓 Расшифровка", frag)
+
+                def worker() -> None:
+                    try:
+                        ok, result_or_err, orig_name = CryptoUtils.decrypt_file(file_path, tmp_dir, password, progress_cb=progress)
+                        run_on_ui_thread(
+                            lambda: self._show_after_decrypt_menu(act, frag, result_or_err, orig_name or "file", dialog_id)
+                            if ok else BulletinHelper.show_error(f"Ошибка: {result_or_err}", frag)
+                        )
+                    except Exception as err:
+                        self.logger.exception("File decryption worker failed")
+                        BulletinHelper.show_error(f"Ошибка расшифровки: {err}", frag)
+
+                run_on_queue(worker, PLUGINS_QUEUE)
+
+            self._show_password_prompt(
+                "🔓 Расшифровать файл",
+                prompt_msg,
+                "Расшифровать",
+                submit,
+                activity=activity,
+                fragment=fragment,
+            )
+        except Exception as e:
+            self.logger.exception("Error in _show_decrypt_file_dialog")
+            BulletinHelper.show_error(f"Ошибка диалога: {e}")
+
+    def _save_decrypted_to_dir(self, temp_path: str, orig_name: str, target_dir: str, fragment: Any) -> None:
+        try:
+            ensure_dir_exists(target_dir)
+            dest = _unique_path(target_dir, orig_name)
+            shutil.move(temp_path, dest)
+            BulletinHelper.show_success(f"Сохранено: {os.path.basename(dest)}", fragment)
+        except Exception as e:
+            self.logger.exception("Failed to save decrypted file")
+            BulletinHelper.show_error(f"Ошибка сохранения: {e}", fragment)
+
+    def _show_folder_picker(
+        self,
+        current_dir: str,
+        on_select: Callable[[str], None],
+        on_cancel: Optional[Callable[[], None]] = None,
+    ) -> None:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment else None
+        if not activity:
+            return
+
+        root = self._get_storage_root()
+        try:
+            entries = sorted(
+                (n for n in os.listdir(current_dir) if not n.startswith(".") and os.path.isdir(os.path.join(current_dir, n))),
+                key=str.lower,
+            )
+        except Exception as e:
+            BulletinHelper.show_error(f"Нет доступа к папке: {e}", fragment)
+            if current_dir != root:
+                self._show_folder_picker(root, on_select, on_cancel)
+            return
+
+        labels: List[str] = []
+        targets: List[str] = []
+        parent = os.path.dirname(current_dir)
+        if parent and parent != current_dir:
+            labels.append("⬆️ .. (назад)")
+            targets.append(parent)
+        for d in entries:
+            labels.append(f"📁 {d}")
+            targets.append(os.path.join(current_dir, d))
+
+        if not labels:
+            labels.append("(нет подпапок)")
+            targets.append(current_dir)
+
+        builder = AlertDialogBuilder(activity)
+        builder.set_title(f"📂 Куда сохранить: {current_dir.replace(root, 'Хранилище')}")
+        builder.set_items(labels, lambda b, idx: (b.dismiss(), self._show_folder_picker(targets[idx], on_select, on_cancel)))
+        builder.set_positive_button("Сохранить сюда", lambda b, _: (b.dismiss(), on_select(current_dir)))
+        builder.set_neutral_button("Корень", lambda b, _: (b.dismiss(), self._show_folder_picker(root, on_select, on_cancel)))
+        builder.set_negative_button("Отмена", lambda b, _: (b.dismiss(), on_cancel() if on_cancel else None))
+        builder.show()
+
+    def _show_after_decrypt_menu(
+        self,
+        activity: Any,
+        fragment: Any,
+        temp_path: str,
+        orig_name: str,
+        dialog_id: Optional[int],
+    ) -> None:
+        size_str = _format_size(os.path.getsize(temp_path)) if os.path.isfile(temp_path) else "?"
+        lvl = self._get_meta_level()
+
+        def cleanup() -> None:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
                     pass
 
-                layout.addView(password_input)
-                layout.addView(text_input)
-                builder.set_view(layout)
+        options: List[str] = ["📥 Сохранить в Загрузки", "📁 Выбрать папку"]
+        actions: List[str] = ["downloads", "pick_folder"]
+        if dialog_id is not None:
+            options.append("📤 Отправить в чат")
+            actions.append("send_chat")
 
-                def encrypt_action(dialog_builder, which):
-                    password = str(password_input.getText())
-                    plaintext = str(text_input.getText())
+        title = f"✅ Расшифровано: {orig_name} ({size_str})" if lvl >= 1 else "✅ Файл расшифрован"
+        builder = AlertDialogBuilder(activity)
+        builder.set_title(title)
 
-                    if not password or not plaintext:
-                        BulletinHelper.show_error("Заполните все поля")
-                        return
+        def on_choose(bld: AlertDialogBuilder, idx: int) -> None:
+            bld.dismiss()
+            action = actions[idx]
+            if action == "downloads":
+                self._save_decrypted_to_dir(temp_path, orig_name, self._get_downloads_dir(), fragment)
+            elif action == "pick_folder":
+                self._show_folder_picker(
+                    self._get_downloads_dir(),
+                    lambda folder: self._save_decrypted_to_dir(temp_path, orig_name, folder, fragment),
+                    on_cancel=cleanup,
+                )
+            elif action == "send_chat" and dialog_id is not None:
+                send_document(dialog_id, temp_path)
+                if lvl >= 1:
+                    BulletinHelper.show_success(f"Отправлено в чат: {orig_name}", fragment)
 
-                    try:
-                        encrypted = CryptoUtils.encrypt(plaintext, password)
-                        clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
-                        encrypted_text = f"🔐 {encrypted}" if self.get_setting("show_encrypted_icon", True) else encrypted
-                        clip = ClipData.newPlainText("Зашифрованное сообщение", encrypted_text)
-                        clipboard.setPrimaryClip(clip)
-                        BulletinHelper.show_success("Текст зашифрован и скопирован в буфер обмена")
-                    except Exception as e:
-                        BulletinHelper.show_error(f"Ошибка шифрования: {str(e)}")
-
-                    dialog_builder.dismiss()
-
-                builder.set_positive_button("Зашифровать", encrypt_action)
-                builder.set_negative_button("Отмена", lambda b, w: b.dismiss())
-                builder.show()
-
-                def focus_password():
-                    password_input.requestFocus()
-                    imm = context.getSystemService(Context.INPUT_METHOD_SERVICE)
-                    if imm:
-                        imm.showSoftInput(password_input, 0)
-
-                run_on_ui_thread(lambda: password_input.post(focus_password))
-            except Exception as e:
-                BulletinHelper.show_error(f"Ошибка: {str(e)}")
-
-        run_on_ui_thread(show_encrypt_dialog)
-
-    def on_setting_updated(self, key: str, value):
-        super().on_setting_updated(key, value)
-        if key == "custom_command" and value:
-            BulletinHelper.show_success(f"Команда изменена на: {value}")
+        builder.set_items(options, on_choose)
+        builder.set_negative_button("Отмена", lambda b, _: (cleanup(), b.dismiss()))
+        builder.show()
 
 
-def encrypt_text(text: str, password: str) -> str:
-    return CryptoUtils.encrypt(text, password)
+# ---------------------------------------------------------------------------
+# Public module helpers
+# ---------------------------------------------------------------------------
+
+def encrypt_text(text: str, password: str, scrypt_log_n: int = 14) -> str:
+    return CryptoUtils.encrypt(text, password, scrypt_log_n=scrypt_log_n)
 
 
 def decrypt_text(encrypted: str, password: str) -> Tuple[bool, str]:
