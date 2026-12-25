@@ -1,0 +1,1159 @@
+import time
+
+from android.app import Dialog
+from android.graphics import Bitmap, Canvas, Color, Paint, Path, RectF
+from android.content.res import ColorStateList
+from android.graphics.drawable import GradientDrawable, RippleDrawable
+from android.os import Build
+from android.widget import EditText, FrameLayout, HorizontalScrollView, ImageView, LinearLayout, ScrollView, TextView
+from android.os import Bundle
+from android.view import View
+from java import dynamic_proxy, jclass
+from java.lang import Boolean, Integer
+from org.telegram.messenger import AndroidUtilities, ChatObject, DialogObject, MessageObject, R, UserConfig
+from org.telegram.tgnet import TLRPC
+from org.telegram.ui import ChatActivity, LaunchActivity
+from org.telegram.ui.ActionBar import BaseFragment, Theme
+from org.telegram.ui.Components import AvatarDrawable, BackupImageView, LayoutHelper
+
+from android_utils import OnClickListener, run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from client_utils import (get_connections_manager, get_last_fragment, get_messages_controller, run_on_queue,
+                          send_request, send_text)
+from ui.bulletin import BulletinHelper
+from extera_utils.classes import Base, java_subclass, joverride
+from hook_utils import find_class, get_private_field, set_private_field
+from ui.settings import Divider, Header, Input, Switch, Text
+
+__id__ = "unread_inbox"
+__name__ = "Unread Inbox"
+__description__ = "A dedicated inbox for unread chats and stories, with quick replies, reactions, and flexible filters."
+__author__ = "@ruidzi | @ruiplugins"
+__version__ = "2.4.1"
+__icon__ = "exteraPlugins/1"
+__category__ = ["chats", "tools"]
+__app_version__ = ">=13.1.1"
+__sdk_version__ = ">=1.4.4.3"
+
+MAX_CHATS = 30    # ограничения, чтобы не поймать FloodWait
+PER_CHAT = 20
+DELAY_MS = 250
+
+
+PLUGIN = None
+
+
+@java_subclass(BaseFragment)
+class InboxPage(Base):
+    """Настоящая страница в перелистывании вкладок."""
+
+    @joverride("createActionBar", ["android.content.Context"])
+    def create_bar(self, context):
+        return None
+
+    @joverride("createView", ["android.content.Context"])
+    def create_view(self, context):
+        view = PLUGIN._build_page(context)
+        set_private_field(self.java, "fragmentView", view)
+        return view
+
+    @joverride("onResume", [])
+    def on_resume(self):
+        super().on_resume()
+        PLUGIN._refresh()
+
+
+class KeepTouch(dynamic_proxy(View.OnTouchListener)):
+    """Не даёт перелистыванию вкладок перехватить прокрутку историй."""
+
+    def __init__(self, strip):
+        super().__init__()
+        self.strip = strip
+
+    def onTouch(self, view, event):
+        # запрет ставим выше ленты историй: сама она должна перехватывать свайп и листаться
+        parent = self.strip.getParent()
+        if parent is not None:
+            parent.requestDisallowInterceptTouchEvent(True)
+        return False
+
+
+class DragRow(dynamic_proxy(View.OnTouchListener)):
+    """Строка, которую зажимают и тащат на новое место."""
+
+    def __init__(self, rows, index, step, drop):
+        super().__init__()
+        self.rows, self.index, self.step, self.drop = rows, index, step, drop
+        self.start, self.target = 0.0, index
+
+    def onTouch(self, view, event):
+        action = event.getActionMasked()
+        if action == 0:  # палец нажат: приподнимаем строку
+            self.start, self.target = event.getRawY(), self.index
+            view.getParent().requestDisallowInterceptTouchEvent(True)
+            view.performHapticFeedback(0)
+            view.setTranslationZ(20.0)
+            view.animate().scaleX(1.05).scaleY(1.05).setDuration(120).start()
+        elif action == 2:  # тащим, остальные расступаются
+            last = len(self.rows) - 1
+            shift = event.getRawY() - self.start
+            shift = max(-self.index * self.step, min((last - self.index) * self.step, shift))
+            view.setTranslationY(float(shift))
+            target = int(round(self.index + shift / self.step))
+            if target != self.target:
+                self.target = target
+                view.performHapticFeedback(3)
+                for i, row in enumerate(self.rows):
+                    if i == self.index:
+                        continue
+                    offset = 0
+                    if self.index < i <= target:
+                        offset = -self.step
+                    elif target <= i < self.index:
+                        offset = self.step
+                    row.animate().translationY(float(offset)).setDuration(160).start()
+        elif action in (1, 3):  # отпустили
+            self.drop(self.index, self.target if action == 1 else self.index)
+        return True
+
+
+class After(MethodHook):
+    def __init__(self, fn):
+        self.fn = fn
+
+    def after_hooked_method(self, param):
+        self.fn(param)
+
+
+class UnreadInbox(BasePlugin):
+    def on_plugin_load(self):
+        global PLUGIN
+        PLUGIN = self
+        self._gen = 0
+        self._tab = None
+        self._main = None
+        self._views = None
+        self._page = 4
+        self._pages = []
+        self._tab_error = False
+        self._alive = True
+        self._applied = None
+        self._theme = None
+        main = find_class("org.telegram.ui.MainTabsActivity")
+        for name, fn in (("getFragmentsCount", self._on_count),
+                         ("createBaseFragmentAt", self._on_create),
+                         ("selectTab", self._on_select),
+                         ("onViewPagerTabAnimationUpdate", self._on_scroll),
+                         ("canScrollBackward", self._on_can_scroll),
+                         ("canScrollForward", self._on_can_scroll)):
+            self.hook_all_methods(main, name, After(fn))
+        run_on_ui_thread(self._watch_tabs, 1000)
+
+    def on_plugin_unload(self):
+        self._alive = False
+        self._gen += 1
+        run_on_ui_thread(self._remove_tab)
+
+    # ---------- пятая страница ----------
+    def _on_count(self, param):
+        self._page = int(param.getResult())
+        param.setResult(Integer(self._page + 1))
+
+    def _on_create(self, param):
+        if int(param.args[0]) == self._page:
+            page = InboxPage.new_instance()
+            self._pages.append(page)
+            param.setResult(page.java)
+
+    def _on_select(self, param):
+        if int(param.args[0]) == self._page:
+            run_on_ui_thread(self._refresh, 100)
+        if self._tab is not None:
+            self._tab.setSelected(int(param.args[0]) == self._page, bool(param.args[1]))
+            run_on_ui_thread(self._tint_icon, 400)
+
+    def _on_scroll(self, param):
+        pager = get_private_field(param.thisObject, "viewPager")
+        if self._tab is not None and pager is not None:
+            part = max(0.0, 1.0 - abs(pager.getPositionAnimated() - self._page))
+            self._tab.setGestureSelectedOverride(float(part), not bool(param.args[0]))
+
+    def _on_can_scroll(self, param):
+        pager = get_private_field(param.thisObject, "viewPager")
+        if pager is not None and pager.getCurrentPosition() == self._page:
+            param.setResult(Boolean(True))
+
+    def _show_page(self):
+        activity = self._main
+        pager = get_private_field(activity, "viewPager") if activity is not None else None
+        if pager is None or pager.getCurrentPosition() == self._page:
+            return
+        activity.selectTab(self._page, True)
+        pager.scrollToPosition(self._page)
+
+    def _watch_tabs(self):
+        # после смены аккаунта Telegram строит новую панель, поэтому проверяем постоянно
+        if not self._alive:
+            return
+        try:
+            launch = LaunchActivity.instance
+            stack = launch.getActionBarLayout().getFragmentStack() if launch else None
+            for i in range(stack.size() if stack is not None else 0):
+                fragment = stack.get(i)
+                if "MainTabs" in str(fragment.getClass().getName()):
+                    self._add_tab(fragment)
+                    self._apply_order()
+            self._check_theme()
+        except Exception as e:
+            self.logger.warning("tab watch: %s", e)
+        run_on_ui_thread(self._watch_tabs, 1500)
+
+    # ---------- цвета темы ----------
+    def _accent(self):
+        return Theme.getColor(Theme.key_featuredStickers_addButton)
+
+    def _on_accent(self):
+        return Theme.getColor(Theme.key_featuredStickers_buttonText)
+
+    def _accent_text(self):
+        return Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4)
+
+    # каналы считаем сами: Color.red() из Python попадает в версию для long и даёт NaN
+    def _rgb_of(self, color):
+        return (color >> 16) & 255, (color >> 8) & 255, color & 255
+
+    def _paint_color(self, paint, color):
+        paint.setARGB((color >> 24) & 255, *self._rgb_of(color))
+
+    def _alpha(self, color, alpha):
+        return Color.argb(alpha, *self._rgb_of(color))
+
+    def _mix(self, base, other, part):
+        pairs = zip(self._rgb_of(base), self._rgb_of(other))
+        return Color.rgb(*[int(a + (b - a) * part) for a, b in pairs])
+
+    def _check_theme(self):
+        # тему могли сменить на ходу: перекрашиваем уже построенную страницу
+        state = (self._accent(), self._accent_text(),
+                 Theme.getColor(Theme.key_windowBackgroundWhite),
+                 Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+        if state == self._theme:
+            return
+        first, self._theme = self._theme is None, state
+        if first:
+            return
+        self._tint_icon()
+        if self._views is not None:
+            self._root.setBackgroundColor(state[2])
+            self._title_view.setTextColor(state[3])
+            self._loaded = None
+            self._refresh()
+
+    def _report(self, text):
+        self.logger.error(text)
+
+    def _add_tab(self, activity):
+        try:
+            tabs = get_private_field(activity, "tabsView")
+            if tabs is None:
+                return
+            for i in range(tabs.getChildCount()):
+                child = tabs.getChildAt(i)
+                if child.getTag() == "unread_inbox":
+                    if child == self._tab:
+                        return
+                    tabs.removeView(child)
+                    break
+            self._drop_page(activity)
+            context = tabs.getContext()
+            GlassTabView = jclass("org.telegram.ui.Components.glass.GlassTabView")
+            Animation = jclass("org.telegram.ui.Components.glass.GlassTabView$TabAnimation")
+            tab = GlassTabView.createMainTab(context, activity.getResourceProvider(),
+                                             Animation.CHATS, R.string.MainTabsChats)
+            tab.setTag("unread_inbox")
+            tab.setText(self._title())
+            tab.setOnClickListener(OnClickListener(lambda *a: self._show_page()))
+            try:
+                self._set_icon(tab)
+            except Exception as e:
+                self._report("Иконка не поменялась: %s" % e)
+            self._main = activity
+            self._tab = tab
+            tabs.addView(tab)
+            tabs.addTabToIgnoreClick(tab)  # иначе панель перехватывает нажатие
+            tabs.setViewVisible(tab, True, False)
+        except Exception as e:
+            if not self._tab_error:
+                self._tab_error = True
+                self._report("Вкладка не добавилась: %s" % e)
+
+    def _drop_page(self, activity):
+        # иначе Telegram продолжит показывать страницу, созданную старой версией
+        try:
+            pager = get_private_field(activity, "viewPager")
+            if pager is not None and pager.getCurrentPosition() == self._page:
+                pager.setPosition(0)
+                activity.selectTab(0, False)
+            activity.JA.dropFragmentAtPosition(self._page)
+        except Exception as e:
+            self.logger.warning("drop page: %s", e)
+
+    def _remove_tab(self):
+        try:
+            self._apply_order(reset=True)
+        except Exception as e:
+            self.logger.warning("order reset: %s", e)
+        if self._main is not None:
+            self._drop_page(self._main)
+        if self._tab is not None and self._tab.getParent() is not None:
+            self._tab.getParent().removeView(self._tab)
+        self._tab = None
+
+    # ---------- порядок нижних кнопок ----------
+    def _bottom_tabs(self):
+        """Нижняя панель и её кнопки (название, кнопка) в родном порядке."""
+        if self._main is None:
+            return None, []
+        tabs = get_private_field(self._main, "tabsView")
+        result = []
+        for i in range(tabs.getChildCount() if tabs is not None else 0):
+            child = tabs.getChildAt(i)
+            if child.getVisibility() != 0:  # скрытые Telegram вкладки не трогаем
+                continue
+            name = ""
+            for j in range(child.getChildCount()):
+                part = child.getChildAt(j)
+                if hasattr(part, "getText"):
+                    name = str(part.getText())
+                    break
+            result.append((name or "Кнопка %d" % (i + 1), child))
+        return tabs, result
+
+    def _ordered(self, buttons):
+        saved = (self.get_setting("tab_order", "") or "").split("|")
+        return sorted(buttons, key=lambda b: saved.index(b[0]) if b[0] in saved else len(saved))
+
+    def _apply_order(self, reset=False):
+        order = "" if reset else (self.get_setting("tab_order", "") or "")
+        state = (self._tab, order)
+        if not reset and (self._applied == state or (self._applied is None and not order)):
+            return
+        tabs, buttons = self._bottom_tabs()
+        if tabs is None or not buttons:
+            return
+        if order:
+            buttons = self._ordered(buttons)
+        for position, (name, child) in enumerate(buttons):
+            tabs.setPriority(child, position if order else 0)
+        tabs.requestLayout()
+        self._applied = state
+
+    def _order_dialog(self, context):
+        try:
+            names = [name for name, child in self._ordered(self._bottom_tabs()[1])]
+        except Exception as e:
+            self.logger.error("order: %s" % e)
+            names = []
+        if not names:
+            BulletinHelper.show_error("Не нашёл нижнюю панель")
+            return
+
+        dp = AndroidUtilities.dp
+        dialog = Dialog(context)
+        dialog.requestWindowFeature(1)
+
+        box = self._sheet_box(context)
+        icon = self._label(context, "≡", 22)
+        icon.setPadding(0, 0, 0, 0)
+        icon.setGravity(17)
+        icon.setTextColor(self._on_accent())
+        icon.setBackground(self._fill(self._accent(), 22))
+        self._sheet_header(context, box, dialog, icon,
+                           "Порядок кнопок", "Зажми и перетащи. Верхняя стоит слева")
+
+        items = LinearLayout(context)
+        items.setOrientation(LinearLayout.VERTICAL)
+        items.setClipChildren(False)
+        box.addView(items, LayoutHelper.createLinear(-1, -2, 0.0, 14.0, 0.0, 0.0))
+
+        def save(value):
+            self.set_setting("tab_order", value)
+            try:
+                self._apply_order()
+            except Exception as e:
+                self.logger.error("order: %s" % e)
+                BulletinHelper.show_error("Не получилось переставить: %s" % e)
+
+        def drop(source, target):
+            if source != target:
+                names.insert(target, names.pop(source))
+                save("|".join(names))
+            run_on_ui_thread(draw)  # после того как касание обработано
+
+        def draw():
+            items.removeAllViews()
+            rows = []
+            for index, name in enumerate(names):
+                row = LinearLayout(context)
+                row.setGravity(16)
+                row.setPadding(dp(18), 0, dp(18), 0)
+                row.setBackground(self._fill(self._surface(), 21))
+                label = self._label(context, name, 16)
+                label.setPadding(0, 0, 0, 0)
+                label.setTextColor(Color.WHITE)
+                row.addView(label, self._params(0, -2, 1.0, 0))
+                grip = self._label(context, "≡", 22)
+                grip.setPadding(0, 0, 0, 0)
+                grip.setTextColor(self._accent())
+                row.addView(grip)
+                params = LinearLayout.LayoutParams(-1, dp(52))
+                params.setMargins(0, 0, 0, dp(8))
+                items.addView(row, params)
+                rows.append(row)
+            for index, row in enumerate(rows):
+                row.setOnTouchListener(DragRow(rows, index, dp(52) + dp(8), drop))
+
+        def reset():
+            try:
+                self._apply_order(reset=True)
+                self.set_setting("tab_order", "")
+                self._applied = None
+                dialog.dismiss()
+            except Exception as e:
+                BulletinHelper.show_error("Не получилось сбросить: %s" % e)
+
+        def pill(text, action, color, text_color):
+            button = self._label(context, text, 16)
+            button.setGravity(17)
+            button.setPadding(0, 0, 0, 0)
+            button.setTextColor(text_color)
+            button.getPaint().setFakeBoldText(True)
+            button.setBackground(self._ripple(self._fill(color, 21), 21))
+            button.setOnClickListener(OnClickListener(lambda *a: action()))
+            return button
+
+        draw()
+        bottom = self._sheet_capsule(context)
+        bottom.addView(pill("Сбросить", reset, Color.TRANSPARENT, Color.argb(190, 255, 255, 255)),
+                       self._params(0, 42, 1.0, 0))
+        bottom.addView(pill("Готово", dialog.dismiss, self._accent(), self._on_accent()),
+                       self._params(0, 42, 1.0, 6))
+        box.addView(bottom, LayoutHelper.createLinear(-1, -2, 0.0, 10.0, 0.0, 0.0))
+
+        self._sheet_show(context, dialog, box)
+
+    # ---------- общий стиль всплывающих окон ----------
+    def _fill(self, color, radius):
+        return self._glass([color, color], None, radius)
+
+    def _surface(self):
+        return self._mix(Color.rgb(42, 42, 46), self._accent(), 0.10)
+
+    def _sheet_box(self, context):
+        dp = AndroidUtilities.dp
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(dp(14), dp(14), dp(14), dp(10))
+        box.setClipChildren(False)
+        box.setClipToPadding(False)
+        return box
+
+    def _sheet_header(self, context, box, dialog, picture, name, note):
+        def text(value, size, alpha):
+            label = self._label(context, value, size)
+            label.setTextColor(Color.argb(alpha, 255, 255, 255))
+            label.setPadding(0, 0, 0, 0)
+            return label
+
+        header = LinearLayout(context)
+        header.setGravity(16)
+        header.addView(picture, LayoutHelper.createLinear(44, 44))
+        names = LinearLayout(context)
+        names.setOrientation(LinearLayout.VERTICAL)
+        title = text(name, 17, 255)
+        title.setSingleLine(True)
+        title.getPaint().setFakeBoldText(True)
+        names.addView(title)
+        names.addView(text(note, 13, 140))
+        header.addView(names, self._params(0, -2, 1.0, 12))
+        close = text("✕", 15, 210)
+        close.setGravity(17)
+        close.setBackground(self._ripple(self._fill(Color.argb(36, 255, 255, 255), 18), 18))
+        close.setOnClickListener(OnClickListener(lambda *a: dialog.dismiss()))
+        header.addView(close, self._params(36, 36, 0.0, 8))
+        box.addView(header)
+
+    def _sheet_capsule(self, context):
+        dp = AndroidUtilities.dp
+        accent = self._accent()
+        capsule = LinearLayout(context)
+        capsule.setBaselineAligned(False)  # иначе круглая кнопка съезжает и обрезается
+        capsule.setGravity(80)
+        capsule.setPadding(dp(5), dp(5), dp(5), dp(5))
+        capsule.setBackground(self._glass(
+            [self._mix(Color.rgb(32, 32, 36), accent, 0.08),
+             self._mix(Color.rgb(23, 23, 27), accent, 0.06)], self._alpha(accent, 70), 26))
+        return capsule
+
+    def _sheet_show(self, context, dialog, box):
+        dp = AndroidUtilities.dp
+        window = dialog.getWindow()
+        dialog.setContentView(box)
+        window.setBackgroundDrawable(self._fill(Color.TRANSPARENT, 0))
+        window.setGravity(80)
+        window.addFlags(2)  # затемнение позади
+        window.setDimAmount(0.88)
+        if Build.VERSION.SDK_INT >= 31:
+            try:
+                if context.getSystemService("window").isCrossWindowBlurEnabled():
+                    window.addFlags(4)  # размытие всего, что позади
+                    attrs = window.getAttributes()
+                    attrs.setBlurBehindRadius(dp(30))
+                    window.setAttributes(attrs)
+                    window.setDimAmount(0.7)
+            except Exception as e:
+                self.logger.warning("blur: %s", e)
+        dialog.show()
+        window.setLayout(-1, -2)
+
+    def _tint_icon(self):
+        tab = self._tab
+        if tab is not None and tab.getChildCount() > 2:
+            tab.getChildAt(2).setColorFilter(tab.getChildAt(1).getCurrentTextColor())
+
+    def create_settings(self):
+        def switch(key, text, default, subtext, icon):
+            return Switch(key=key, text=text, default=default, subtext=subtext, icon=icon,
+                          on_change=self._settings_changed)
+
+        return [
+            Header(text="От кого показывать"),
+            switch("dms", "Личные сообщения", True, "Непрочитанное от людей", "msg_contacts"),
+            switch("mentions", "Группы", True, "Только упоминания и ответы тебе", "msg_groups"),
+            switch("bots", "Боты", False, "Личные чаты с ботами и их теги в группах", "msg_bot"),
+            switch("channels", "Каналы", False, "Посты каналов и сообщения от их имени", "msg_channel"),
+            Divider(text="Выключенное не попадает в ленту."),
+            Header(text="Внешний вид"),
+            switch("stories", "Истории", True, "Кружки историй под названием", "msg_stories_saved"),
+            switch("actions", "Кнопки под сообщением", True, "Ответить, открыть, сердечко", "msg_reactions2"),
+            switch("dividers", "Разделители", True, "Тонкая черта между чатами", "msg_list"),
+            Divider(),
+            Header(text="Нижняя вкладка"),
+            Input(key="title", text="Название", default="Входящие",
+                  subtext="Применится после перезапуска", icon="msg_edit"),
+            Text(text="Порядок кнопок", icon="msg_list",
+                 on_click=lambda view: self._order_dialog(view.getContext())),
+            Divider(text="Входящие · версия " + __version__),
+        ]
+
+    def _settings_changed(self, value):
+        self._loaded = None  # при следующем открытии вкладки лента соберётся заново
+
+    def _title(self):
+        return self.get_setting("title", "Входящие") or "Входящие"
+
+    def _set_icon(self, tab):
+        # своя иконка: лоток входящих с точкой; цвет панель накладывает сама
+        size = AndroidUtilities.dp(24)
+        bitmap = Bitmap.createBitmap(size, size, jclass("android.graphics.Bitmap$Config").ARGB_8888)
+        canvas = Canvas(bitmap)
+        u = size / 24.0
+        paint = Paint(1)  # сглаживание
+        paint.setARGB(255, 255, 255, 255)
+        paint.setStyle(jclass("android.graphics.Paint$Style").STROKE)
+        paint.setStrokeWidth(2 * u)
+        paint.setStrokeCap(jclass("android.graphics.Paint$Cap").ROUND)
+        paint.setStrokeJoin(jclass("android.graphics.Paint$Join").ROUND)
+        canvas.drawRoundRect(RectF(3 * u, 4 * u, 21 * u, 21 * u), 4 * u, 4 * u, paint)
+        path = Path()
+        path.moveTo(3 * u, 13 * u)
+        path.lineTo(8 * u, 13 * u)
+        path.lineTo(10 * u, 16 * u)
+        path.lineTo(14 * u, 16 * u)
+        path.lineTo(16 * u, 13 * u)
+        path.lineTo(21 * u, 13 * u)
+        canvas.drawPath(path, paint)
+        paint.setStyle(jclass("android.graphics.Paint$Style").FILL)
+        canvas.drawCircle(12 * u, 9 * u, 2 * u, paint)
+        # прячем родную анимированную иконку и кладём свою на то же место
+        tab.getChildAt(0).setVisibility(4)
+        image = ImageView(tab.getContext())
+        image.setImageBitmap(bitmap)
+        image.setColorFilter(tab.getChildAt(1).getCurrentTextColor())
+        tab.addView(image, LayoutHelper.createFrame(24, 24, 49, 0.0, 4.0, 0.0, 0.0))
+
+    # ---------- содержимое страницы ----------
+    def _build_page(self, context):
+        root = LinearLayout(context)
+        root.setOrientation(LinearLayout.VERTICAL)
+        root.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
+        root.setPadding(0, AndroidUtilities.statusBarHeight, 0, 0)
+        title = self._label(context, "exteraGram", 22)
+        title.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(14),
+                         AndroidUtilities.dp(18), AndroidUtilities.dp(8))
+        title.getPaint().setFakeBoldText(True)
+        root.addView(title)
+        status = self._label(context, "", 13)
+        status.setAlpha(0.6)
+        status.setVisibility(8)  # в шапке, как в Telegram, только название и истории
+        root.addView(status)
+        stories = HorizontalScrollView(context)
+        stories.setHorizontalScrollBarEnabled(False)
+        stories.setOnTouchListener(KeepTouch(stories))
+        self._stories = LinearLayout(context)
+        self._stories.setPadding(AndroidUtilities.dp(8), AndroidUtilities.dp(6),
+                                 AndroidUtilities.dp(8), AndroidUtilities.dp(6))
+        stories.addView(self._stories)
+        root.addView(stories, LayoutHelper.createLinear(-1, -2))
+        scroll = ScrollView(context)
+        scroll.setFillViewport(True)
+        scroll.setClipToPadding(False)
+        scroll.setPadding(0, 0, 0, AndroidUtilities.dp(100))
+        feed = LinearLayout(context)
+        feed.setOrientation(LinearLayout.VERTICAL)
+        scroll.addView(feed)
+        root.addView(scroll, LayoutHelper.createLinear(-1, 0, 1.0))
+        self._views = (context, feed, status)
+        self._root, self._title_view = root, title
+        self._loaded = None
+        self._pending = 0
+        self._tick(title)
+        return root
+
+    def _tick(self, view):
+        # пока эта страница жива, заголовок показывает состояние сети
+        if not self._alive or (self._views is None or view.getContext() != self._views[0]):
+            return
+        state = get_connections_manager(UserConfig.selectedAccount).getConnectionState()
+        loading = self._pending > 0 and self._loaded and time.time() - self._loaded[1] < 10
+        if state == 5 or (state == 3 and loading):
+            text = "Обновление…"
+        elif state != 3:
+            text = "Соединение…"
+        else:
+            text = "exteraGram"
+        if str(view.getText()) != text:
+            view.setText(text)
+        if view.getParent() is not None:
+            run_on_ui_thread(lambda: self._tick(view), 500)
+
+    def _refresh(self):
+        if self._views is None:
+            return
+        activity, feed, status = self._views
+        account = UserConfig.selectedAccount
+        self._show_stories(account, activity)
+        run_on_ui_thread(lambda: self._show_stories(account, activity), 2000)
+        now = time.time()
+        if self._loaded and self._loaded[0] == account and now - self._loaded[1] < 8:
+            if self._pending <= 0 and feed.getChildCount() == 0:
+                self._show_empty(activity, feed, status)
+            return
+        self._loaded = (account, now)
+        self._gen += 1
+        self._items = []
+        self._pending = 0
+        gen = self._gen
+        try:
+            self._load(account, gen, activity, feed, status)
+        except Exception as e:
+            self.logger.error("load: %s" % e)
+            feed.removeAllViews()
+            feed.addView(self._label(activity, "Лента не загрузилась: %s" % e, 13))
+
+        def give_up():
+            if gen == self._gen and self._pending > 0:
+                self._pending = 1
+                self._show(account, gen, activity, feed, status, None, None)
+
+        run_on_ui_thread(give_up, 10000)
+
+    def _label(self, context, text, size):
+        view = TextView(context)
+        view.setText(text)
+        view.setTextSize(size)
+        view.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+        pad = AndroidUtilities.dp(14)
+        view.setPadding(pad, pad // 2, pad, pad // 2)
+        return view
+
+    # ---------- загрузка ----------
+    def _targets(self, account):
+        controller = get_messages_controller(account)
+        dialogs = controller.getAllDialogs()
+        people, channels = [], []
+        for i in range(dialogs.size()):
+            d = dialogs.get(i)
+            did = d.id
+            if DialogObject.isEncryptedDialog(did):
+                continue
+            if did > 0:
+                user = controller.getUser(did)
+                if user is None or d.unread_count <= 0:
+                    continue
+                if not self.get_setting("bots" if user.bot else "dms", not user.bot):
+                    continue
+                people.append((did, False, d.read_inbox_max_id))
+                continue
+            chat = controller.getChat(-did)
+            if chat is None:
+                continue
+            if ChatObject.isChannelAndNotMegaGroup(chat):
+                if self.get_setting("channels", False) and d.unread_count > 0:
+                    channels.append((did, False, d.read_inbox_max_id))
+            elif self.get_setting("mentions", True) and d.unread_mentions_count > 0:
+                people.append((did, True, d.read_inbox_max_id))
+        return (people + channels)[:MAX_CHATS]  # люди важнее каналов
+
+    def _load(self, account, gen, activity, box, status):
+        targets = self._targets(account)
+        if not targets:
+            self._show_empty(activity, box, status)
+            return
+        self._pending = len(targets)
+        for index, target in enumerate(targets):
+            run_on_queue(lambda t=target: self._request(account, gen, activity, box, t, status),
+                         delay=index * DELAY_MS)
+
+    def _request(self, account, gen, activity, box, target, status):
+        if gen != self._gen:
+            return
+        did, is_group, read_max = target
+        controller = get_messages_controller(account)
+        req = TLRPC.TL_messages_getUnreadMentions() if is_group else TLRPC.TL_messages_getHistory()
+        req.peer = controller.getInputPeer(did)
+        req.limit = PER_CHAT
+
+        def done(response, error):
+            if error:
+                self.logger.warning("load error: %s", error.text)
+            run_on_ui_thread(lambda: self._show(account, gen, activity, box, status, target,
+                                                None if error else response))
+
+        send_request(req, done, account=account)
+
+    def _show(self, account, gen, activity, feed, status, target, response):
+        if gen != self._gen:
+            return
+        self._pending -= 1
+        if response is not None:
+            self._collect(account, target, response)
+        self._items.sort(key=lambda item: item[0].date, reverse=True)
+        if self._pending > 0 and feed.getChildCount() > 0:
+            return
+        self._render(account, activity, feed, status)
+
+    def _render(self, account, activity, feed, status):
+        feed.removeAllViews()
+        feed.setGravity(48)
+        seen = {}
+        for item in self._items:
+            did = item[0].dialog_id
+            seen.setdefault(did, [item, 0])[1] += 1
+        for index, (item, count) in enumerate(seen.values()):
+            if index and self.get_setting("dividers", True):
+                line = View(activity)
+                dark = self._is_dark()
+                line.setBackgroundColor(Color.argb(24, 255, 255, 255) if dark
+                                        else Color.argb(28, 0, 0, 0))
+                params = LinearLayout.LayoutParams(-1, max(1, AndroidUtilities.dp(1)))
+                params.setMargins(AndroidUtilities.dp(80), 0, 0, 0)  # начинается после аватарки
+                feed.addView(line, params)
+            try:
+                feed.addView(self._row(account, activity, count, *item),
+                             LayoutHelper.createLinear(-1, -2))
+            except Exception as e:
+                self.logger.error("row: %s" % e)
+                feed.addView(self._label(activity, "Ошибка отрисовки: %s" % e, 13))
+        if self._pending > 0:
+            return
+        if self._items:
+            status.setText("Непрочитанных: %d" % len(self._items))
+        else:
+            self._show_empty(activity, feed, status)
+
+    # ---------- истории ----------
+    def _show_stories(self, account, context):
+        strip = self._stories
+        if not self.get_setting("stories", True):
+            strip.getParent().setVisibility(8)
+            return
+        strip.getParent().setVisibility(0)
+        try:
+            controller = get_messages_controller(account)
+            stories = controller.getStoriesController()
+            ids = []
+            own = UserConfig.getInstance(account).getClientUserId()
+            if stories.hasSelfStories():
+                ids.append(own)
+            items = stories.getDialogListStories()
+            if items.size() == 0:
+                stories.loadAllStories()
+            for i in range(items.size()):
+                did = DialogObject.getPeerDialogId(items.get(i).peer)
+                if did != own:
+                    ids.append(did)
+            strip.removeAllViews()
+            for did in ids:
+                peer = controller.getUser(did) if did > 0 else controller.getChat(-did)
+                if peer is None:
+                    continue
+                if did == own:
+                    name = "Моя история"
+                else:
+                    name = (peer.first_name if did > 0 else peer.title) or "Без имени"
+                unread = stories.hasUnreadStories(did)
+                strip.addView(self._story(account, context, did, peer, name, unread))
+        except Exception as e:
+            self.logger.error("stories: %s" % e)
+            strip.removeAllViews()
+            strip.addView(self._label(context, "Истории не загрузились: %s" % e, 12))
+
+    def _story(self, account, context, did, peer, name, unread):
+        dp = AndroidUtilities.dp
+        item = LinearLayout(context)
+        item.setOrientation(LinearLayout.VERTICAL)
+        item.setGravity(1)
+
+        ring = FrameLayout(context)
+        accent = self._accent()
+        colors = ([self._mix(accent, Color.WHITE, 0.35), accent] if unread
+                  else [Color.argb(90, 140, 140, 150)] * 2)
+        outer = self._glass(colors, None, 33)
+        ring.setBackground(outer)
+        gap = View(context)
+        color = Theme.getColor(Theme.key_windowBackgroundWhite)
+        gap.setBackground(self._glass([color, color], None, 31))
+        ring.addView(gap, LayoutHelper.createFrame(61 if unread else 63, 61 if unread else 63, 17))
+        avatar = BackupImageView(context)
+        avatar.setRoundRadius(dp(28))
+        drawable = AvatarDrawable()
+        drawable.setInfo(account, peer)
+        avatar.setForUserOrChat(peer, drawable)
+        ring.addView(avatar, LayoutHelper.createFrame(56, 56, 17))
+        item.addView(ring, self._params(66, 66, 0.0, 0))
+
+        label = self._label(context, name, 12)
+        label.setPadding(0, dp(4), 0, 0)
+        label.setGravity(1)
+        label.setSingleLine(True)
+        label.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
+        item.addView(label, self._params(72, -2, 0.0, 0))
+        item.setPadding(dp(4), 0, dp(4), 0)
+        item.setOnTouchListener(KeepTouch(self._stories.getParent()))
+        item.setOnClickListener(OnClickListener(lambda *a: self._open_story(did)))
+        return item
+
+    def _open_story(self, did):
+        fragment = get_last_fragment()
+        if fragment is None:
+            return
+        try:
+            fragment.getOrCreateStoryViewer().open(fragment.getContext(), did, None)
+        except Exception as e:
+            self.logger.error("story open: %s" % e)
+            BulletinHelper.show_error("Не удалось открыть историю")
+
+    # ---------- пустой экран ----------
+    def _show_empty(self, context, feed, status):
+        status.setText("")
+        feed.removeAllViews()
+        feed.setGravity(17)
+        # сначала текст: он должен быть виден, даже если с рисунком что-то не так
+        for text, text_size, alpha, bold in (("Нет непрочитанных сообщений", 18, 1.0, True),
+                                             ("Всё прочитано, можно отдыхать", 14, 0.55, False)):
+            label = self._label(context, text, text_size)
+            label.setGravity(17)
+            label.setAlpha(alpha)
+            label.getPaint().setFakeBoldText(bold)
+            feed.addView(label, LayoutHelper.createLinear(-1, -2))
+        try:
+            feed.addView(self._picture(context), 0, self._params(220, 220, 0.0, 0))
+        except Exception as e:
+            self.logger.error("empty picture: %s" % e)
+            feed.addView(self._label(context, "Рисунок не загрузился: %s" % e, 12))
+
+    def _picture(self, context):
+        # круги, галочка и искорки из обычных элементов, без рисования на Canvas
+        accent = self._accent()
+        frame = FrameLayout(context)
+
+        def dot(size, left, top, color):
+            view = View(context)
+            view.setBackground(self._fill(color, size // 2))
+            frame.addView(view, LayoutHelper.createFrame(size, size, 51, float(left), float(top), 0.0, 0.0))
+
+        dot(210, 5, 5, self._alpha(accent, 18))
+        dot(160, 30, 30, self._alpha(accent, 30))
+        for size, left, top in ((12, 32, 56), (18, 176, 72), (10, 166, 166), (8, 44, 166), (10, 136, 28)):
+            dot(size, left, top, self._alpha(accent, 170))
+        check = self._label(context, "✓", 52)
+        check.setPadding(0, 0, 0, 0)
+        check.setGravity(17)
+        check.setTextColor(self._on_accent())
+        check.getPaint().setFakeBoldText(True)
+        check.setBackground(self._fill(accent, 52))
+        frame.addView(check, LayoutHelper.createFrame(104, 104, 17))
+        return frame
+
+    def _collect(self, account, target, response):
+        did, is_group, read_max = target
+        controller = get_messages_controller(account)
+        controller.putUsers(response.users, False)
+        controller.putChats(response.chats, False)
+        for i in range(response.messages.size()):
+            msg = response.messages.get(i)
+            if msg.out or (not is_group and msg.id <= read_max):
+                continue
+            msg.dialog_id = did
+            if is_group:
+                place = controller.getChat(-did).title
+                peer = msg.from_id
+                user_id = peer.user_id if peer is not None else 0
+                owner = controller.getUser(user_id) if user_id else None
+                if owner is not None:
+                    if owner.bot and not self.get_setting("bots", False):
+                        continue
+                    name = owner.first_name or "Без имени"
+                else:  # пишет канал или группа от своего имени
+                    if not self.get_setting("channels", False):
+                        continue
+                    channel_id = peer.channel_id if peer is not None else 0
+                    owner = controller.getChat(channel_id or -did)
+                    name = owner.title if owner is not None else place
+            elif did < 0:  # канал
+                owner = controller.getChat(-did)
+                name, place = "", owner.title
+            else:
+                owner = controller.getUser(did)
+                name, place = owner.first_name or "Без имени", "Личное сообщение"
+            self._items.append((msg, owner, name, place))
+
+    def _row(self, account, activity, count, msg, owner, name, place):
+        dp = AndroidUtilities.dp
+        dark = self._is_dark()
+        is_group = msg.dialog_id < 0
+        is_channel = is_group and not name
+        clear = Color.TRANSPARENT
+
+        row = LinearLayout(activity)
+        row.setPadding(dp(12), dp(9), dp(14), dp(9))
+        row.setBackground(self._ripple(self._glass([clear, clear], None, 0), 0))
+
+        # как в списке чатов: для группы аватарка и название группы
+        chat = get_messages_controller(account).getChat(-msg.dialog_id) if is_group else owner
+        avatar = BackupImageView(activity)
+        avatar.setRoundRadius(dp(28))
+        drawable = AvatarDrawable()
+        drawable.setInfo(account, chat)
+        avatar.setForUserOrChat(chat, drawable)
+        row.addView(avatar, LayoutHelper.createLinear(56, 56))
+
+        column = LinearLayout(activity)
+        column.setOrientation(LinearLayout.VERTICAL)
+        row.addView(column, self._params(0, -2, 1.0, 12))
+
+        def text_line(text, size, alpha, lines):
+            label = self._label(activity, text, size)
+            label.setPadding(0, 0, 0, dp(1))
+            label.setMaxLines(lines)
+            label.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
+            label.setAlpha(alpha)
+            return label
+
+        top = LinearLayout(activity)
+        top.setGravity(16)
+        title = text_line(place if is_group else name, 16, 1.0, 1)
+        title.getPaint().setFakeBoldText(True)
+        top.addView(title, LayoutHelper.createLinear(0, -2, 1.0))
+        stamp = text_line(time.strftime("%H:%M", time.localtime(msg.date)), 13, 0.5, 1)
+        top.addView(stamp, self._params(-2, -2, 0.0, 8))
+        column.addView(top)
+
+        middle = LinearLayout(activity)
+        texts = LinearLayout(activity)
+        texts.setOrientation(LinearLayout.VERTICAL)
+        with_sender = is_group and not is_channel
+        if with_sender:
+            texts.addView(text_line(name, 15, 1.0, 1))
+        texts.addView(text_line(msg.message or "[вложение]", 15, 0.55, 1 if with_sender else 2))
+        middle.addView(texts, LayoutHelper.createLinear(0, -2, 1.0))
+        badge = self._label(activity, str(count), 13)
+        badge.setGravity(17)
+        badge.setMinWidth(dp(24))
+        badge.setPadding(dp(7), dp(2), dp(7), dp(2))
+        badge.setTextColor(self._on_accent())
+        badge.setBackground(self._fill(self._accent(), 12))
+        middle.addView(badge, self._params(-2, -2, 0.0, 8))
+        column.addView(middle)
+
+        actions = LinearLayout(activity)
+        if self.get_setting("actions", True):
+            column.addView(actions, LayoutHelper.createLinear(-2, -2, 0.0, 7.0, 0.0, 0.0))
+        soft = Color.argb(20, 255, 255, 255) if dark else Color.argb(14, 0, 0, 0)
+
+        def chip(text, action, left):
+            button = self._label(activity, text, 13)
+            button.setGravity(17)
+            button.setPadding(dp(14), 0, dp(14), 0)
+            button.setTextColor(self._accent_text())
+            button.setBackground(self._ripple(self._glass([soft, soft], None, 15), 15))
+            button.setOnClickListener(OnClickListener(lambda *a: action()))
+            actions.addView(button, self._params(-2, 30, 0.0, left))
+
+        if not is_channel:  # в канал ответить нельзя
+            chip("Ответить", lambda: self._reply(account, activity, msg, name, owner, place), 0)
+        chip("Открыть", lambda: self._open_chat(msg.dialog_id, msg.id), 0 if is_channel else 8)
+        chip("❤", lambda: self._like(account, msg), 8)
+
+        row.setOnClickListener(OnClickListener(lambda *a: self._open_chat(msg.dialog_id, msg.id)))
+        return row
+
+    def _params(self, width, height, weight, left):
+        dp = AndroidUtilities.dp
+        params = LinearLayout.LayoutParams(dp(width) if width > 0 else width,
+                                           dp(height) if height > 0 else height, float(weight))
+        params.setMargins(dp(left), 0, 0, 0)
+        return params
+
+    def _is_dark(self):
+        color = Theme.getColor(Theme.key_windowBackgroundWhite)
+        return ((color >> 16) & 255) + ((color >> 8) & 255) + (color & 255) < 384
+
+    def _glass(self, colors, edge, radius):
+        orientation = jclass("android.graphics.drawable.GradientDrawable$Orientation").TL_BR
+        shape = GradientDrawable(orientation, colors)
+        shape.setCornerRadius(float(AndroidUtilities.dp(radius)))
+        if edge is not None:
+            shape.setStroke(max(1, AndroidUtilities.dp(1)), edge)
+        return shape
+
+    def _ripple(self, shape, radius):
+        mask = GradientDrawable()
+        mask.setCornerRadius(float(AndroidUtilities.dp(radius)))
+        mask.setColor(Color.WHITE)
+        return RippleDrawable(ColorStateList.valueOf(self._alpha(self._accent(), 55)), shape, mask)
+
+    def _like(self, account, msg):
+        req = TLRPC.TL_messages_sendReaction()
+        req.peer = get_messages_controller(account).getInputPeer(msg.dialog_id)
+        req.msg_id = msg.id
+        reaction = TLRPC.TL_reactionEmoji()
+        reaction.emoticon = "\u2764"
+        req.reaction.add(reaction)
+        req.flags = 1
+
+        did, message_id = msg.dialog_id, msg.id
+
+        def done(response, error):
+            # MESSAGE_NOT_MODIFIED: сердечко уже стоит, это тоже успех
+            if error and "NOT_MODIFIED" not in str(error.text):
+                self.logger.warning("like failed: %s", error.text)
+                run_on_ui_thread(lambda: BulletinHelper.show_error("Реакция не поставилась"))
+                return
+            if not error:
+                get_messages_controller(account).processUpdates(response, False)
+            run_on_ui_thread(lambda: self._mark_read(account, did, message_id))
+
+        send_request(req, done, account=account)
+
+    def _mark_read(self, account, did, message_id):
+        controller = get_messages_controller(account)
+        try:
+            dialog = controller.dialogs_dict.get(did)
+            top = max(message_id, dialog.top_message) if dialog is not None else message_id
+            date = dialog.last_message_date if dialog is not None else int(time.time())
+            controller.markDialogAsRead(did, top, top, date, False, 0, 0, True, 0)
+            if did < 0:
+                controller.markMentionsAsRead(did, 0)
+        except Exception as e:
+            self.logger.error("mark read: %s" % e)
+            return
+        if self._views is None or account != UserConfig.selectedAccount:
+            return
+        activity, feed, status = self._views
+        self._items = [item for item in self._items if item[0].dialog_id != did]
+        self._render(account, activity, feed, status)
+
+    def _open_chat(self, did, message_id):
+        fragment = get_last_fragment()
+        if fragment is None:
+            return
+        args = Bundle()
+        if did > 0:
+            args.putLong("user_id", did)
+        else:
+            args.putLong("chat_id", -did)
+        args.putInt("message_id", message_id)
+        fragment.presentFragment(ChatActivity(args))
+
+    # ---------- ответ ----------
+    def _reply(self, account, activity, msg, name, owner, place):
+        # без панели: экран размывается, поверх лежат собеседник, его сообщение и поле ввода
+        dp = AndroidUtilities.dp
+        dialog = Dialog(activity)
+        dialog.requestWindowFeature(1)
+        window = dialog.getWindow()
+
+        def white(view):
+            view.setTextColor(Color.WHITE)
+            view.setPadding(0, 0, 0, 0)
+
+        box = self._sheet_box(activity)
+        avatar = BackupImageView(activity)
+        avatar.setRoundRadius(dp(22))
+        drawable = AvatarDrawable()
+        drawable.setInfo(account, owner)
+        avatar.setForUserOrChat(owner, drawable)
+        self._sheet_header(activity, box, dialog, avatar, name, place)
+
+        bubble = self._label(activity, msg.message or "[вложение]", 16)
+        white(bubble)
+        bubble.setPadding(dp(15), dp(10), dp(15), dp(10))
+        bubble.setMaxLines(8)
+        bubble.setMaxWidth(dp(300))
+        bubble.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
+        bubble.setBackground(self._fill(self._surface(), 21))
+        box.addView(bubble, LayoutHelper.createLinear(-2, -2, 0.0, 14.0, 0.0, 0.0))
+
+        capsule = self._sheet_capsule(activity)
+
+        field = EditText(activity)
+        field.setHint("Ответить…")
+        field.setTextSize(16)
+        field.setTextColor(Color.WHITE)
+        field.setHintTextColor(Color.argb(110, 255, 255, 255))
+        field.setInputType(1 | 16384 | 131072)
+        field.setMaxLines(5)
+        field.setMinimumHeight(dp(40))
+        field.setBackground(None)
+        field.setHighlightColor(self._alpha(self._accent(), 90))
+        if Build.VERSION.SDK_INT >= 29:  # курсор тоже в цвет темы
+            cursor = self._fill(self._accent(), 1)
+            cursor.setSize(dp(2), dp(20))
+            field.setTextCursorDrawable(cursor)
+        field.setPadding(dp(14), dp(8), dp(8), dp(8))
+        capsule.addView(field, LayoutHelper.createLinear(0, -2, 1.0))
+
+        button = self._label(activity, "↑", 21)
+        white(button)
+        button.setTextColor(self._on_accent())
+        button.setGravity(17)
+        button.getPaint().setFakeBoldText(True)
+        button.setBackground(self._ripple(self._fill(self._accent(), 20), 20))
+        capsule.addView(button, self._params(40, 40, 0.0, 6))
+        box.addView(capsule, LayoutHelper.createLinear(-1, -2, 0.0, 18.0, 0.0, 0.0))
+
+        def send(*args):
+            text = str(field.getText()).strip()
+            if not text:
+                return
+            reply_to = MessageObject(account, msg, False, False)
+            send_text(msg.dialog_id, text, replyToMsg=reply_to, account=account)
+            dialog.dismiss()
+            BulletinHelper.show_success("Отправлено")
+
+        button.setOnClickListener(OnClickListener(send))
+        window.setSoftInputMode(16 | 4)
+        self._sheet_show(activity, dialog, box)
+        field.requestFocus()
