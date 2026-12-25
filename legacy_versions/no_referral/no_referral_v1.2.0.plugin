@@ -1,0 +1,550 @@
+import re
+from urllib.parse import urlparse, parse_qs, unquote
+
+from java import jclass, cast, dynamic_proxy
+from base_plugin import BasePlugin, MethodHook, HookResult, HookStrategy
+from android_utils import run_on_ui_thread, log
+from client_utils import get_last_fragment
+from ui.settings import Header, Switch, Input, Text
+from ui.bulletin import BulletinHelper
+
+__id__ = "no_referral"
+__name__ = "No Referral"
+__description__ = (
+    "Защита от реферальных ссылок на ботов (t.me/бот?start=...). "
+    "Вместо перехода по ссылке открывается чат с ботом без start-параметра или поиск с его юзернеймом. "
+    "Реферальные ссылки в сообщениях подсвечиваются выбранным цветом, в том числе под словами. "
+    "Чаты, где плагин работает, выбираются в настройках или командой .noref в нужном чате."
+)
+__usage__ = (
+    "Отправьте .noref в нужном чате, чтобы добавить или убрать его из списка. "
+    "Для работы во всех чатах отключите настройку «Только в выбранных чатах»."
+)
+__author__ = "@exteraGem"
+# Иконка плагина: "короткое_имя_набора_стикеров/номер_стикера" (номер с 0).
+# Короткое имя берётся из ссылки t.me/addstickers/ИМЯ
+__icon__ = "exteraPlugins/0"
+__version__ = "1.2.0"
+__min_version__ = "13.1.1"
+__category__ = ["tools", "privacy"]
+
+HOSTS = {"t.me", "telegram.me", "telegram.dog"}
+START_KEYS = {"start", "startapp", "startgroup", "startchannel", "startattach", "ref"}
+RESERVED = {
+    "joinchat", "addstickers", "addemoji", "addtheme", "setlanguage", "share",
+    "proxy", "socks", "login", "confirmphone", "contact", "boost", "invoice",
+    "c", "s", "m", "iv", "giftcode", "addlist", "bg", "msg",
+}
+USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+COMMAND = ".noref"
+
+
+def extract_bot(url):
+    try:
+        url = url.strip()
+        if url.startswith("tg:"):
+            if url.startswith("tg:resolve"):
+                url = url.replace("tg:resolve", "tg://resolve", 1)
+            p = urlparse(url)
+            if p.netloc != "resolve":
+                return None
+            q = parse_qs(p.query)
+            name = (q.get("domain") or [""])[0]
+            if USERNAME_RE.match(name) and START_KEYS & set(q.keys()):
+                return name
+            return None
+        if "://" not in url:
+            url = "https://" + url
+        p = urlparse(url)
+        if (p.hostname or "").lower() not in HOSTS:
+            return None
+        parts = [unquote(x) for x in p.path.split("/") if x]
+        if not parts or len(parts) > 2:
+            return None
+        name = parts[0]
+        if name.lower() in RESERVED or not USERNAME_RE.match(name):
+            return None
+        if START_KEYS & set(parse_qs(p.query).keys()):
+            return name
+    except Exception as e:
+        log("no_referral parse error: " + str(e))
+    return None
+
+
+def fill_search(fragment, username):
+    """Пробуем несколько способов вставить текст в поиск диалогов."""
+    # 1. прямой метод DialogsActivity.search(String, boolean)
+    try:
+        fragment.search(username, True)
+        return True
+    except Exception as e:
+        log("no_referral search() failed: " + str(e))
+    # 2. через ActionBar
+    try:
+        fragment.getActionBar().openSearchField(username, False)
+        return True
+    except Exception as e:
+        log("no_referral openSearchField failed: " + str(e))
+    # 3. через поле searchItem (рефлексия)
+    try:
+        cls = fragment.getClass()
+        while cls is not None:
+            try:
+                f = cls.getDeclaredField("searchItem")
+                f.setAccessible(True)
+                item = f.get(fragment)
+                item.openSearch(True)
+                item.setSearchFieldText(username, False)
+                return True
+            except Exception:
+                cls = cls.getSuperclass()
+    except Exception as e:
+        log("no_referral searchItem failed: " + str(e))
+    return False
+
+
+def open_bot(username):
+    """Открывает чат с ботом по юзернейму, но без start-параметра."""
+    fragment = get_last_fragment()
+    try:
+        MessagesController = jclass("org.telegram.messenger.MessagesController")
+        UserConfig = jclass("org.telegram.messenger.UserConfig")
+        account = UserConfig.selectedAccount
+        MessagesController.getInstance(account).openByUserName(username, fragment, 1)
+    except Exception as e:
+        log("no_referral open_bot failed: " + str(e))
+        BulletinHelper.show_info("Не удалось открыть бота, ищу через поиск")
+        open_search(username)
+
+
+def open_search(username, attempt=0):
+    fragment = get_last_fragment()
+    if fragment is None:
+        return
+    if fragment.getClass().getName().endswith("DialogsActivity"):
+        def go():
+            ok = fill_search(get_last_fragment(), username)
+            if not ok:
+                BulletinHelper.show_info("Не удалось открыть поиск. Бот: @" + username)
+        # даём списку диалогов дорисоваться
+        run_on_ui_thread(go, 400)
+        return
+    if attempt < 5:
+        try:
+            fragment.finishFragment()
+        except Exception:
+            return
+        run_on_ui_thread(lambda: open_search(username, attempt + 1), 300)
+
+
+def current_chat_id():
+    fragment = get_last_fragment()
+    if fragment is None:
+        return None
+    if fragment.getClass().getName().endswith("ChatActivity"):
+        try:
+            return int(fragment.getDialogId())
+        except Exception:
+            return None
+    return None
+
+
+class LinkHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if not self.plugin.active:
+                return
+            url = None
+            for a in param.args:
+                if a is None:
+                    continue
+                if isinstance(a, str):
+                    if a.startswith(("http", "tg:", "t.me", "telegram")):
+                        url = a
+                        break
+                elif hasattr(a, "getScheme") and hasattr(a, "toString"):
+                    url = str(a.toString())
+                    break
+            if not url:
+                return
+            bot = extract_bot(url)
+            if not bot:
+                return
+            if not self.plugin.is_active_in(current_chat_id()):
+                return
+            param.setResult(True)
+            if self.plugin.get_setting("open_bot", True):
+                run_on_ui_thread(lambda: open_bot(bot))
+            else:
+                run_on_ui_thread(lambda: open_search(bot))
+        except Exception as e:
+            log("no_referral hook error: " + str(e))
+
+
+GREEN = 0xFF2ECC71
+if GREEN > 0x7FFFFFFF:
+    GREEN -= 1 << 32
+
+
+DEFAULT_HEX = "#2ECC71"
+# В каждой строке 7 цветов по порядку радуги: красный, оранжевый, жёлтый, зелёный, голубой, синий, фиолетовый.
+# Строки идут от бледных (сверху) к насыщенным (снизу).
+PALETTE = [
+    # серые и нейтральные
+    "#FFFFFF", "#ECEFF1", "#B0BEC5", "#78909C", "#607D8B", "#37474F", "#000000",
+    # пастельные
+    "#FFCDD2", "#FFE0B2", "#FFF9C4", "#C8E6C9", "#B2EBF2", "#BBDEFB", "#E1BEE7",
+    # светлые
+    "#EF9A9A", "#FFCC80", "#FFF59D", "#A5D6A7", "#80DEEA", "#90CAF9", "#CE93D8",
+    # коричневые и земляные
+    "#795548", "#8D6E63", "#5D4037", "#A1887F", "#D7CCC8", "#BF360C", "#827717",
+    # тёмные
+    "#B71C1C", "#E65100", "#F9A825", "#1B5E20", "#006064", "#0D47A1", "#4A148C",
+    # промежуточные оттенки
+    "#E91E63", "#FF5722", "#CDDC39", "#76FF03", "#009688", "#3F51B5", "#673AB7",
+    # классические
+    "#F44336", "#FF9800", "#FFEB3B", "#4CAF50", "#00BCD4", "#2196F3", "#9C27B0",
+    # насыщенные
+    "#D32F2F", "#F57C00", "#FBC02D", "#388E3C", "#0097A7", "#1976D2", "#7B1FA2",
+    # яркие
+    "#FF1744", "#FF6D00", "#FFD600", "#00C853", "#00E5FF", "#2979FF", "#D500F9",
+    # неоновые
+    "#FF073A", "#FF9100", "#FFFF00", "#39FF14", "#0FF0FC", "#1F51FF", "#FF00FF",
+]
+
+
+class ClickProxy(dynamic_proxy(jclass("android.view.View$OnClickListener"))):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onClick(self, view):
+        try:
+            self.fn()
+        except Exception as e:
+            log("no_referral click error: " + str(e))
+
+
+def show_palette(plugin):
+    """Диалог с сеткой цветных кружков."""
+    try:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment is not None else None
+        if activity is None:
+            BulletinHelper.show_info("Откройте палитру из настроек плагина")
+            return
+        density = activity.getResources().getDisplayMetrics().density
+
+        def dp(v):
+            return int(v * density)
+
+        View = jclass("android.view.View")
+        GridLayout = jclass("android.widget.GridLayout")
+        GridParams = jclass("android.widget.GridLayout$LayoutParams")
+        Drawable = jclass("android.graphics.drawable.GradientDrawable")
+        Builder = jclass("android.app.AlertDialog$Builder")
+        LinearLayout = jclass("android.widget.LinearLayout")
+        LinearParams = jclass("android.widget.LinearLayout$LayoutParams")
+        ScrollView = jclass("android.widget.ScrollView")
+        TextView = jclass("android.widget.TextView")
+        ColorDrawable = jclass("android.graphics.drawable.ColorDrawable")
+
+        current = str(plugin.get_setting("color_hex", DEFAULT_HEX)).upper()
+
+        # сплошной чёрный фон со скруглёнными углами
+        background = Drawable()
+        background.setColor(parse_color("#FF000000"))
+        background.setCornerRadius(float(dp(24)))
+
+        root = LinearLayout(activity)
+        root.setOrientation(1)  # VERTICAL
+        root.setBackground(background)
+        root.setPadding(dp(18), dp(20), dp(18), dp(16))
+
+        title = TextView(activity)
+        title.setText("Цвет подсветки")
+        title.setTextColor(parse_color("#FFFFFFFF"))
+        title.setTextSize(19.0)
+        title.setPadding(dp(8), 0, dp(8), dp(10))
+        root.addView(title)
+
+        grid = GridLayout(activity)
+        grid.setColumnCount(7)
+        grid.setPadding(dp(2), dp(2), dp(2), dp(2))
+
+        scroll = ScrollView(activity)
+        scroll.setVerticalScrollBarEnabled(False)
+        scroll.addView(grid)
+        root.addView(scroll, LinearParams(-2, dp(360)))
+
+        builder = Builder(activity)
+        builder.setView(root)
+        dialog = builder.create()
+
+        def make_pick(hexc):
+            def pick():
+                plugin.set_setting("color_hex", hexc)
+                dialog.dismiss()
+                BulletinHelper.show_info("Цвет сохранён. Переоткройте чат")
+            return pick
+
+        for hexc in PALETTE:
+            v = View(activity)
+            d = Drawable()
+            d.setShape(0)  # RECTANGLE (квадрат)
+            d.setCornerRadius(float(dp(3)))
+            d.setColor(parse_color(hexc))
+            selected = hexc.upper() == current
+            d.setStroke(dp(3 if selected else 1), parse_color("#FFFFFFFF" if selected else "#90FFFFFF"))
+            v.setBackground(d)
+            lp = GridParams()
+            lp.width = dp(32)
+            lp.height = dp(32)
+            lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+            v.setLayoutParams(lp)
+            v.setOnClickListener(ClickProxy(make_pick(hexc)))
+            grid.addView(v)
+
+        dialog.show()
+
+        # прозрачное окно, чтобы были видны скруглённые углы чёрной подложки
+        try:
+            dialog.getWindow().setBackgroundDrawable(ColorDrawable(0))
+        except Exception as e:
+            log("no_referral window style error: " + str(e))
+    except Exception as e:
+        log("no_referral palette error: " + str(e))
+        BulletinHelper.show_info("Не удалось открыть палитру")
+
+
+def parse_color(value):
+    """'#RRGGBB' или '#AARRGGBB' -> знаковый int для Android. При ошибке — зелёный."""
+    try:
+        s = str(value).strip().lstrip("#")
+        if len(s) == 6:
+            s = "FF" + s
+        if len(s) != 8:
+            return GREEN
+        c = int(s, 16)
+        if c > 0x7FFFFFFF:
+            c -= 1 << 32
+        return c
+    except Exception:
+        return GREEN
+
+
+_BOT_CACHE = {}
+_REFS = {}
+
+
+def cached_bot(url):
+    """extract_bot с кэшем: функция вызывается при каждой отрисовке сообщения, поэтому результат запоминаем."""
+    if url in _BOT_CACHE:
+        return _BOT_CACHE[url]
+    result = extract_bot(url)
+    if len(_BOT_CACHE) > 1000:
+        _BOT_CACHE.clear()
+    _BOT_CACHE[url] = result
+    return result
+
+
+def refs():
+    """Java-классы ищем один раз, а не при каждой прокрутке."""
+    if not _REFS:
+        Class = jclass("java.lang.Class")
+        _REFS["spannable"] = jclass("android.text.Spannable")
+        _REFS["spannable_cls"] = Class.forName("android.text.Spannable")
+        _REFS["url"] = jclass("android.text.style.URLSpan")
+        _REFS["url_cls"] = Class.forName("android.text.style.URLSpan")
+        _REFS["fg"] = jclass("android.text.style.ForegroundColorSpan")
+        _REFS["fg_cls"] = Class.forName("android.text.style.ForegroundColorSpan")
+        _REFS["message_object"] = jclass("org.telegram.messenger.MessageObject")
+    return _REFS
+
+
+def paint_links(text, color=GREEN):
+    """Красит ссылки с start-параметром в выбранный цвет, в том числе ссылки под словами."""
+    try:
+        if text is None:
+            return 0
+        r = refs()
+        if not r["spannable_cls"].isInstance(text):
+            return 0
+        sp = cast(r["spannable"], text)
+        URLSpanJ = r["url"]
+        FgJ = r["fg"]
+        url_cls = r["url_cls"]
+        fg_cls = r["fg_cls"]
+    except Exception as e:
+        log("no_referral paint init error: " + str(e))
+        return 0
+    count = 0
+    for span in sp.getSpans(0, sp.length(), url_cls):
+        try:
+            span = cast(URLSpanJ, span)
+            url = span.getURL()
+            if not url or not cached_bot(str(url)):
+                continue
+            start = sp.getSpanStart(span)
+            end = sp.getSpanEnd(span)
+            if start < 0 or end <= start:
+                continue
+            already = False
+            for fg in sp.getSpans(start, end, fg_cls):
+                if cast(FgJ, fg).getForegroundColor() == color:
+                    already = True
+                    break
+            if not already:
+                # 33 = SPAN_EXCLUSIVE_EXCLUSIVE; добавляется после URLSpan, поэтому перекрывает цвет ссылки
+                sp.setSpan(FgJ(color), start, end, 33)
+                count += 1
+        except Exception as e:
+            log("no_referral paint error: " + str(e))
+    return count
+
+
+class HighlightHook(MethodHook):
+    """Красит ссылки в тексте MessageObject. mode: 'self' — после generateLayout, 'arg' — до setMessageObject."""
+
+    def __init__(self, plugin, mode):
+        self.plugin = plugin
+        self.mode = mode
+
+    def run(self, obj):
+        if obj is None or not self.plugin.active or not self.plugin.get_setting("highlight", True):
+            return
+        obj = cast(refs()["message_object"], obj)
+        color = parse_color(self.plugin.get_setting("color_hex", DEFAULT_HEX))
+        for field in ("messageText", "caption"):
+            try:
+                paint_links(getattr(obj, field), color)
+            except Exception as e:
+                log("no_referral field error " + field + ": " + str(e))
+
+    def before_hooked_method(self, param):
+        try:
+            if self.mode == "arg" and len(param.args) > 0:
+                self.run(param.args[0])
+        except Exception as e:
+            log("no_referral highlight before error: " + str(e))
+
+    def after_hooked_method(self, param):
+        try:
+            if self.mode == "self":
+                self.run(param.thisObject)
+        except Exception as e:
+            log("no_referral highlight after error: " + str(e))
+
+
+class NoReferralPlugin(BasePlugin):
+    active = False
+
+    def on_plugin_load(self):
+        self.active = True
+        Browser = jclass("org.telegram.messenger.browser.Browser")
+        self.hook_all_methods(Browser, "openUrl", LinkHook(self))
+        try:
+            MessageObject = jclass("org.telegram.messenger.MessageObject")
+            self.hook_all_methods(MessageObject, "generateLayout", HighlightHook(self, "self"))
+        except Exception as e:
+            log("no_referral generateLayout hook failed: " + str(e))
+        try:
+            ChatMessageCell = jclass("org.telegram.ui.Cells.ChatMessageCell")
+            self.hook_all_methods(ChatMessageCell, "setMessageObject", HighlightHook(self, "arg"))
+        except Exception as e:
+            log("no_referral setMessageObject hook failed: " + str(e))
+        self.add_on_send_message_hook()
+
+    def on_plugin_unload(self):
+        # все хуки при выключении становятся холостыми и ничего не меняют в клиенте
+        self.active = False
+        _BOT_CACHE.clear()
+        _REFS.clear()
+
+    # ---- список чатов ----
+    def get_ids(self):
+        raw = self.get_setting("chat_ids", "") or ""
+        ids = set()
+        for x in re.split(r"[,\s;]+", raw):
+            if x.lstrip("-").isdigit():
+                ids.add(int(x))
+        return ids
+
+    def save_ids(self, ids):
+        self.set_setting("chat_ids", ", ".join(str(i) for i in sorted(ids)))
+
+    def is_active_in(self, chat_id):
+        # режим "все чаты, кроме выбранных" или "только выбранные"
+        only_selected = self.get_setting("only_selected", True)
+        ids = self.get_ids()
+        if chat_id is None:
+            return not only_selected
+        return (chat_id in ids) if only_selected else (chat_id not in ids)
+
+    # ---- команда .noref в чате: добавить/убрать текущий чат ----
+    def on_send_message_hook(self, account, params):
+        try:
+            if not self.active:
+                return HookResult()
+            msg = getattr(params, "message", None)
+            if not isinstance(msg, str) or msg.strip().lower() != COMMAND:
+                return HookResult()
+            chat_id = getattr(params, "peer", None)
+            if chat_id is None:
+                chat_id = current_chat_id()
+            if chat_id is None:
+                return HookResult()
+            chat_id = int(chat_id)
+            ids = self.get_ids()
+            if chat_id in ids:
+                ids.discard(chat_id)
+                text = "Чат убран из списка"
+            else:
+                ids.add(chat_id)
+                text = "Чат добавлен в список"
+            self.save_ids(ids)
+            run_on_ui_thread(lambda: BulletinHelper.show_info(text))
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+        except Exception as e:
+            log("no_referral cmd error: " + str(e))
+            return HookResult()
+
+    # ---- настройки ----
+    def create_settings(self):
+        return [
+            Header(text="Подсветка"),
+            Switch(
+                key="highlight",
+                text="Подсвечивать рефералки зелёным",
+                default=True,
+                subtext="Работает и для ссылок под словами. Применяется к сообщениям при загрузке, для старых переоткройте чат",
+            ),
+            Text(
+                text="Выбрать цвет подсветки (палитра)",
+                on_click=lambda *args: run_on_ui_thread(lambda: show_palette(self)),
+            ),
+            Header(text="Что делать со ссылкой"),
+            Switch(
+                key="open_bot",
+                text="Открывать бота без реферала",
+                default=True,
+                subtext="Выключено: юзернейм бота вставляется в поиск",
+            ),
+            Header(text="Где обходить рефералки"),
+            Switch(
+                key="only_selected",
+                text="Только в выбранных чатах",
+                default=True,
+                subtext="Выключено: работает везде, кроме чатов из списка",
+            ),
+            Input(
+                key="chat_ids",
+                text="ID чатов (через запятую)",
+                default="",
+                subtext="Или отправьте .noref в нужном чате, чтобы добавить/убрать его",
+            ),
+            Text(text="Команда: " + COMMAND),
+        ]
