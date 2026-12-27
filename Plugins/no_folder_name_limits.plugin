@@ -1,0 +1,324 @@
+import json
+
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import find_class
+from ui.settings import Header, Text
+from android_utils import run_on_ui_thread
+from java import jclass, jarray
+
+__id__ = "no_folder_name_limits"
+__name__ = "NoFolderNameLimits"
+__description__ = "Длинные названия папок на этом устройстве. На сервер уходят первые 12 символов."
+__author__ = "@despensed"
+__version__ = "1.0.1"
+__min_version__ = "13.2.2"
+__app_version__ = ">=13.2.2"
+__category__ = ["tools", "chats"]
+__sdk_version__ = ">=1.4.3.6"
+
+SERVER_LIMIT = 12
+LOCAL_LIMIT = 1000
+STORAGE_KEY = "names"
+SCREEN = "org.telegram.ui.FilterCreateActivity"
+LIMIT_FIELDS = ("maxlen", "max_len", "maxchar", "maxsymbol", "charlimit",
+                "lengthlimit", "limitlength", "textlimit")
+NOT_LIMITS = ("last", "count", "line", "height", "width", "size", "scroll", "progress", "anim")
+
+
+def shorten(text):
+    return text[:SERVER_LIMIT].strip()
+
+
+def find_field(obj, name):
+    cls = obj.getClass()
+    while cls is not None:
+        try:
+            field = cls.getDeclaredField(name)
+            field.setAccessible(True)
+            return field
+        except Exception:
+            cls = cls.getSuperclass()
+    return None
+
+
+def read(obj, name):
+    field = find_field(obj, name) if obj is not None else None
+    return field.get(obj) if field else None
+
+
+def get_title(folder):
+    """Returns (owner, field, text). The title is a String or TL_textWithEntities."""
+    for name in ("title", "name"):
+        field = find_field(folder, name)
+        value = field.get(folder) if field else None
+        if value is None:
+            continue
+        if isinstance(value, str):
+            return folder, field, value
+        inner = find_field(value, "text")
+        if inner:
+            return value, inner, str(inner.get(value))
+    return None
+
+
+def current_folders():
+    account = jclass("org.telegram.messenger.UserConfig").selectedAccount
+    controller = jclass("org.telegram.messenger.MessagesController").getInstance(account)
+    folders = read(controller, "dialogFilters")
+    return account, [folders.get(i) for i in range(folders.size())] if folders else []
+
+
+def raise_int_limits(obj):
+    if obj is None:
+        return
+    cls = obj.getClass()
+    while cls is not None and str(cls.getName()).startswith(("org.telegram", "com.exteragram")):
+        for field in cls.getDeclaredFields():
+            name = str(field.getName()).lower()
+            if str(field.getType().getName()) != "int":
+                continue
+            if not any(k in name for k in LIMIT_FIELDS) or any(k in name for k in NOT_LIMITS):
+                continue
+            field.setAccessible(True)
+            if 0 < field.getInt(obj) < LOCAL_LIMIT:
+                field.setInt(obj, LOCAL_LIMIT)
+        cls = cls.getSuperclass()
+
+
+def unlock_name_cell(cell):
+    raise_int_limits(cell)
+    emoji_edit = read(cell, "editTextEmoji")
+    raise_int_limits(emoji_edit)
+    edit = read(emoji_edit, "editText")
+    if edit is None:
+        return
+    raise_int_limits(edit)
+    # TextWatchers keep their own copy of the limit
+    watchers = read(edit, "mListeners")
+    for i in range(watchers.size() if watchers else 0):
+        raise_int_limits(watchers.get(i))
+
+
+class Hook(MethodHook):
+    """Keeps a broken hook from crashing the client."""
+
+    def __init__(self, plugin, before=None, after=None):
+        self.plugin = plugin
+        self.before = before
+        self.after = after
+
+    def before_hooked_method(self, param):
+        self._run(self.before, param)
+
+    def after_hooked_method(self, param):
+        self._run(self.after, param)
+
+    def _run(self, func, param):
+        if func is None:
+            return
+        try:
+            func(param)
+        except Exception as e:
+            self.plugin.log("%s: %s" % (func.__name__, e))
+
+
+class FolderNameUnlimit(BasePlugin):
+
+    def on_plugin_load(self):
+        try:
+            self.names = json.loads(self.get_setting(STORAGE_KEY, "{}"))
+        except ValueError:
+            self.names = {}
+        self.pending = {}        # short -> full, until the folder id is known
+        self.screen_open = False
+        self.swapped = []
+        self.expanded = []
+        self.cut = []
+
+        for cls in ("android.text.InputFilter$LengthFilter",
+                    "org.telegram.ui.Components.CodepointsLengthInputFilter"):
+            self.add_hook(cls, "filter", before=self.skip_filter)
+        self.add_hook("android.widget.TextView", "setFilters", before=self.drop_filters)
+        cell_cls = find_class("org.telegram.ui.Cells.EditEmojiTextCell")
+        if cell_cls:
+            self.hook_all_constructors(cell_cls, Hook(self, after=self.unlock_new_cell))
+        self.add_hook(SCREEN, "createView", before=self.open_screen)
+        self.add_hook(SCREEN, "onFragmentDestroy", after=self.close_screen)
+        self.add_hook(SCREEN, "checkDoneButton", before=self.unlock_screen)
+        for method in ("checkDoneButton", "processErrors", "processDone", "save",
+                       "saveFilterToServer", "processAddFilter"):
+            self.add_hook(SCREEN, method, self.cut_screen_name, self.restore_screen_name)
+        self.add_hook(SCREEN, "hasChanges", self.expand_screen_name, self.collapse_screen_name)
+
+        self.add_hook("org.telegram.ui.Components.FilterTabsView", "addTab", before=self.rename_tab)
+        self.add_hook("org.telegram.tgnet.TLRPC$DialogFilter", "TLdeserialize", after=self.restore_loaded)
+        for cls in ("TL_dialogFilter", "TL_dialogFilterChatlist"):
+            self.add_hook("org.telegram.tgnet.TLRPC$" + cls, "serializeToStream",
+                      self.cut_for_server, self.restore_after_send)
+
+        self.apply_names()
+        run_on_ui_thread(self.apply_names, 3000)
+
+    def on_plugin_unload(self):
+        self.close_screen(None)
+        # without the serialize hook a long title must not stay in memory
+        for folder in current_folders()[1]:
+            title = get_title(folder)
+            if title and len(title[2]) > SERVER_LIMIT:
+                title[1].set(title[0], shorten(title[2]))
+        self.names = {}
+
+    def add_hook(self, class_name, method, before=None, after=None):
+        cls = find_class(class_name)
+        if not cls:
+            self.log("class not found: " + class_name)
+            return []
+        return self.hook_all_methods(cls, method, Hook(self, before, after)) or []
+
+    # stored names, keyed by folder id
+
+    def save_names(self):
+        self.set_setting(STORAGE_KEY, json.dumps(self.names, ensure_ascii=False))
+
+    def restore_title(self, folder):
+        full = self.names.get(str(read(folder, "id")))
+        title = get_title(folder)
+        # a different short title means the folder was renamed elsewhere
+        if full and title and title[2].strip() == shorten(full):
+            title[1].set(title[0], full)
+            return True
+        return False
+
+    def apply_names(self):
+        account, folders = current_folders()
+        if sum(self.restore_title(f) for f in folders):
+            center = jclass("org.telegram.messenger.NotificationCenter")
+            run_on_ui_thread(lambda: center.getInstance(account).postNotificationName(
+                center.dialogFiltersUpdated))
+
+    # folder screen
+
+    def open_screen(self, param):
+        self.screen_open = True
+        screen = param.thisObject
+        name = read(screen, "newFilterName")
+        folder = read(screen, "filter")
+        full = self.names.get(str(read(folder, "id")))
+        if full and name is not None and str(name).strip() == shorten(full):
+            find_field(screen, "newFilterName").set(screen, full)
+
+    def close_screen(self, param):
+        self.screen_open = False
+
+    def unlock_new_cell(self, param):
+        if self.screen_open:
+            unlock_name_cell(param.thisObject)
+
+    def unlock_screen(self, param):
+        cell = read(param.thisObject, "nameEditTextCell")
+        if cell is not None:
+            unlock_name_cell(cell)
+
+    def skip_filter(self, param):
+        if self.screen_open:
+            param.setResult(None)
+
+    def drop_filters(self, param):
+        if self.screen_open and len(param.args) == 1:
+            param.args[0] = jarray(jclass("android.text.InputFilter"))([])
+
+    def cut_screen_name(self, param):
+        screen = param.thisObject
+        field = find_field(screen, "newFilterName")
+        value = field.get(screen)
+        full = str(value) if value is not None else ""
+        record = None
+        if len(full) > SERVER_LIMIT:
+            self.pending[shorten(full)] = full
+            if hasattr(value, "subSequence"):
+                # Java counts UTF-16 units, Python counts code points
+                end = len(full[:SERVER_LIMIT].encode("utf-16-le")) // 2
+                field.set(screen, value.subSequence(0, end))
+            else:
+                field.set(screen, full[:SERVER_LIMIT])
+            record = (field, screen, value)
+        self.swapped.append(record)
+
+    def restore_screen_name(self, param):
+        record = self.swapped.pop() if self.swapped else None
+        if record:
+            field, screen, value = record
+            field.set(screen, value)
+
+    def expand_screen_name(self, param):
+        # hasChanges has to compare the full name, or the Save button disappears
+        outer = next((r for r in reversed(self.swapped) if r), None)
+        record = None
+        if outer:
+            field, screen, value = outer
+            record = (field, screen, field.get(screen))
+            field.set(screen, value)
+        self.expanded.append(record)
+
+    def collapse_screen_name(self, param):
+        record = self.expanded.pop() if self.expanded else None
+        if record:
+            field, screen, value = record
+            field.set(screen, value)
+
+    # server and tabs
+
+    def cut_for_server(self, param):
+        folder = param.thisObject
+        title = get_title(folder)
+        record = None
+        if title:
+            owner, field, text = title
+            key = str(read(folder, "id"))
+            full = text if len(text) > SERVER_LIMIT else self.pending.pop(text.strip(), None)
+            if full:
+                if self.names.get(key) != full:
+                    self.names[key] = full
+                    self.save_names()
+            elif key in self.names and text.strip() != shorten(self.names[key]):
+                del self.names[key]
+                self.save_names()
+            if len(text) > SERVER_LIMIT:
+                field.set(owner, shorten(text))
+                record = title
+        self.cut.append(record)
+
+    def restore_after_send(self, param):
+        record = self.cut.pop() if self.cut else None
+        if record:
+            owner, field, text = record
+            field.set(owner, text)
+
+    def restore_loaded(self, param):
+        if param.getResult() is not None:
+            self.restore_title(param.getResult())
+
+    def rename_tab(self, param):
+        # addTab(id, localId, title, ...)
+        local_id = param.args[1]
+        for folder in current_folders()[1]:
+            if read(folder, "localId") == local_id:
+                self.restore_title(folder)
+                full = self.names.get(str(read(folder, "id")))
+                if full and str(param.args[2]).strip() == shorten(full):
+                    param.args[2] = full
+                return
+
+    # settings
+
+    def clear_names(self, view):
+        self.names = {}
+        self.set_setting(STORAGE_KEY, "{}", reload_settings=True)
+
+    def create_settings(self):
+        saved = [Text(text=name) for name in self.names.values()]
+        return [
+            Header(text="Сохранённые названия / Saved names"),
+            *(saved or [Text(text="Пусто / Empty")]),
+            Text(text="Очистить / Clear", icon="msg_delete", red=True, on_click=self.clear_names),
+        ]
