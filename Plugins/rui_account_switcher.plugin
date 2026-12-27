@@ -1,0 +1,587 @@
+"""Переключение между своими аккаунтами и каналами прямо из любого чата Telegram."""
+from java import jclass, dynamic_proxy
+
+from android.app import Dialog
+from android.graphics import Color
+from android.graphics.drawable import GradientDrawable
+from android.os import Bundle
+from android.view import Gravity, View, ViewTreeObserver
+from android.widget import FrameLayout, LinearLayout, ScrollView, TextView
+
+from org.telegram.messenger import (AndroidUtilities, ApplicationLoader, ChatObject,
+                                    MessagesController, UserConfig, UserObject)
+from org.telegram.ui.ActionBar import Theme
+from org.telegram.ui.Components import AvatarDrawable, BackupImageView, LayoutHelper
+
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import find_class, get_method, get_private_field
+from android_utils import log, run_on_ui_thread, OnClickListener
+from client_utils import get_last_fragment, send_request, RequestCallback
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Switch, Divider, Text
+
+__id__ = "rui_account_switcher"
+__name__ = "Account Switcher"
+__description__ = "Быстро переключайтесь между своими аккаунтами и каналами прямо из любого чата Telegram."
+__author__ = "@ruidzi | @ruiplugins"
+__version__ = "2.4.0"
+__icon__ = "exteraPlugins/1"
+__min_version__ = "13.1.1"
+__category__ = ["chats", "tools"]
+
+MODE_NAMES = ["Все аккаунты", "Только каналы", "Аккаунты + каналы"]
+ACCOUNTS, CHANNELS, ALL = 0, 1, 2
+dp = AndroidUtilities.dp
+
+
+def safe(fn):
+    """Ошибка плагина не должна ронять приложение."""
+    def wrapper(*args):
+        try:
+            return fn(*args)
+        except Exception as e:
+            log(f"[{__id__}] {fn.__name__}: {e}")
+    return wrapper
+
+
+def click(view, fn):
+    view.setOnClickListener(OnClickListener(lambda *a: safe(fn)()))
+
+
+def avatar(context, account, obj, size):
+    image = BackupImageView(context)
+    image.setRoundRadius(dp(size / 2))
+    image.getImageReceiver().setCurrentAccount(account)
+    drawable = AvatarDrawable()
+    try:
+        drawable.setInfo(account, obj)
+    except Exception:
+        drawable.setInfo(obj)
+    image.setForUserOrChat(obj, drawable)
+    return image
+
+
+def rect(color, radius, stroke=None):
+    shape = GradientDrawable()
+    shape.setColor(color)
+    shape.setCornerRadius(float(dp(radius)))
+    if stroke is not None:
+        shape.setStroke(dp(1), stroke)
+    return shape
+
+
+def field(obj, name):
+    try:
+        return get_private_field(obj, name)
+    except Exception:
+        return None
+
+
+class InputButton(dynamic_proxy(ViewTreeObserver.OnPreDrawListener)):
+    """Держит аватарку в строке ввода и подстраивается под Telegram."""
+
+    def __init__(self, plugin, fragment):
+        super().__init__()
+        self.plugin = plugin
+        self.fragment = fragment
+        self.root = fragment.getFragmentView()
+        self.button = None
+        self.shifted = []
+        self.padding = None  # (поле, исходный правый отступ)
+
+
+    def make(self, size):
+        context = self.root.getContext()
+        account = self.fragment.getCurrentAccount()
+        user = UserConfig.getInstance(account).getCurrentUser()
+        view = avatar(context, account, user, size)
+        click(view, lambda: self.plugin.show_menu(self.fragment))
+        return view
+
+    def restore(self):
+        for view in self.shifted:
+            view.setTranslationX(0.0)
+        self.shifted = []
+        if self.padding:
+            edit, right = self.padding
+            edit.setPadding(edit.getPaddingLeft(), edit.getPaddingTop(),
+                            right, edit.getPaddingBottom())
+            self.padding = None
+
+    def sync_input(self, enter, mode):
+        native = field(enter, "senderSelectView")
+        emoji = field(enter, "emojiButton")
+        edit = field(enter, "messageEditText")
+        native_on = native is not None and native.getVisibility() == View.VISIBLE
+        if mode == CHANNELS or native_on or emoji is None or edit is None:
+            if self.button is not None:
+                self.button.setVisibility(View.GONE)
+            self.restore()
+            return
+        if self.button is None:
+            self.button = self.make(32)
+            emoji.getParent().addView(self.button, LayoutHelper.createFrame(
+                32, 32, Gravity.BOTTOM | Gravity.LEFT, 10, 8, 10, 8))
+        menu = field(enter, "botCommandsMenuButton")
+        shift = 0
+        position = 0.0
+        if menu is not None and menu.getVisibility() == View.VISIBLE and menu.getWidth() > 0:
+            left = max(menu.getRight() + dp(6), emoji.getLeft() + dp(2))
+            shift = max(0, left - emoji.getLeft() - dp(2))
+            position = float(left - self.button.getLeft())
+        # как у Telegram: смайлики и текст уезжают вправо
+        self.button.setTranslationX(position)
+        emoji.setTranslationX(float(shift + dp(39)))
+        edit.setTranslationX(float(shift + dp(39)))
+        if self.padding is None:
+            self.padding = (edit, edit.getPaddingRight())
+        edit.setPadding(edit.getPaddingLeft(), edit.getPaddingTop(),
+                        self.padding[1] + shift + dp(39), edit.getPaddingBottom())
+        self.shifted = [emoji, edit]
+        self.button.setVisibility(emoji.getVisibility())
+        self.button.setAlpha(emoji.getAlpha())
+
+    def sync(self):
+        enter = field(self.fragment, "chatActivityEnterView")
+        typing = enter is not None and enter.isShown()
+        mode = self.plugin.get_setting("mode", ALL)
+
+        if typing:
+            self.sync_input(enter, mode)
+        else:
+            if self.button is not None:
+                self.button.setVisibility(View.GONE)
+            self.restore()
+
+    def onPreDraw(self):
+        try:
+            if self.plugin.alive:
+                self.sync()
+        except Exception as e:
+            log(f"[{__id__}] sync: {e}")
+        return True
+
+    def remove(self):
+        self.restore()
+        for view in (self.button,):
+            if view is not None and view.getParent() is not None:
+                view.getParent().removeView(view)
+        observer = self.root.getViewTreeObserver()
+        if observer.isAlive():
+            observer.removeOnPreDrawListener(self)
+
+
+class ChatHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        fragment = param.thisObject
+        run_on_ui_thread(lambda: safe(self.plugin.attach)(fragment))
+
+
+class SendAsHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        safe(self.plugin.replace_native)(param.thisObject)
+
+
+class AccountSwitcher(BasePlugin):
+    def on_plugin_load(self):
+        self.alive = True
+        self.inputs = []
+        chat = "org.telegram.ui.ChatActivity"
+        for method in (get_method(chat, "createView", "android.content.Context"),
+                       get_method(chat, "onResume")):
+            if method:
+                self.hook_method(method, ChatHook(self))
+        enter = find_class("org.telegram.ui.Components.ChatActivityEnterView")
+        if enter:
+            self.hook_all_methods(enter, "updateSendAsButton", SendAsHook(self))
+        run_on_ui_thread(lambda: safe(self.attach_current)())
+
+    def on_plugin_unload(self):
+        self.alive = False
+        run_on_ui_thread(lambda: safe(self.remove_inputs)())
+
+    # ---------- настройки ----------
+    def create_settings(self):
+        mode = self.get_setting("mode", ALL)
+        return [
+            Header(text="Переключатель"),
+            Text(text="Настроить список", subtext=MODE_NAMES[mode], icon="msg_list",
+                 on_click=lambda *a: run_on_ui_thread(lambda: safe(self.show_config)())),
+            Switch(key="draft", text="Переносить набранный текст", default=True, icon="msg_edit"),
+            Divider(),
+            Text(text="Наш канал", subtext="@ruiplugins", icon="msg_channel", accent=True,
+                 on_click=lambda *a: run_on_ui_thread(lambda: safe(self.open_channel)())),
+        ]
+
+    def toggle(self, context, checked):
+        """Переключатель в стиле Telegram; возвращает (view, функция установки)."""
+        track = FrameLayout(context)
+        thumb = View(context)
+        thumb.setBackground(rect(Color.WHITE, 8))
+        track.addView(thumb, LayoutHelper.createFrame(
+            16, 16, Gravity.LEFT | Gravity.CENTER_VERTICAL, 3, 0, 0, 0))
+
+        def apply(value, animate=True):
+            key = (Theme.key_windowBackgroundWhiteBlueText if value
+                   else Theme.key_windowBackgroundWhiteGrayText)
+            track.setBackground(rect(Theme.getColor(key), 11))
+            x = float(dp(16)) if value else 0.0
+            if animate:
+                thumb.animate().translationX(x).setDuration(180).start()
+            else:
+                thumb.setTranslationX(x)
+
+        apply(checked, False)
+        return track, apply
+
+    def show_config(self):
+        fragment = get_last_fragment()
+        context = fragment.getParentActivity() if fragment else None
+        if context is None:
+            return
+        dialog = Dialog(context)
+        dialog.requestWindowFeature(1)
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(dp(8), dp(12), dp(8), dp(12))
+        self.add_header(box, "Что показывать")
+
+        chips = LinearLayout(context)
+        chips.setPadding(dp(4), dp(4), dp(4), dp(4))
+        chips.setBackground(rect(Theme.getColor(Theme.key_windowBackgroundGray), 20))
+        views = []
+
+        def paint():
+            selected = self.get_setting("mode", ALL)
+            for index, view in enumerate(views):
+                active = index == selected
+                view.setBackground(rect(Theme.getColor(
+                    Theme.key_windowBackgroundWhiteBlueText), 16) if active else None)
+                view.setTextColor(Color.WHITE if active else Theme.getColor(
+                    Theme.key_windowBackgroundWhiteGrayText))
+
+        def choose(index):
+            self.set_setting("mode", index, reload_settings=True)
+            paint()
+            self.refresh()
+
+        for index, title in enumerate(("Аккаунты", "Каналы", "Всё")):
+            view = self.label(context, title, 14, Theme.key_windowBackgroundWhiteGrayText)
+            view.setGravity(Gravity.CENTER)
+            click(view, lambda index=index: choose(index))
+            views.append(view)
+            chips.addView(view, LayoutHelper.createLinear(0, 32, 1.0))
+        paint()
+        box.addView(chips, LayoutHelper.createLinear(-1, 40, Gravity.CENTER, 8, 4, 8, 8))
+
+        self.add_header(box, "Аккаунты в списке")
+        for i in range(UserConfig.MAX_ACCOUNT_COUNT):
+            config = UserConfig.getInstance(i)
+            user = config.getCurrentUser()
+            if config.isClientActivated() and user is not None:
+                self.add_account_toggle(box, i, user)
+
+        scroll = ScrollView(context)
+        scroll.addView(box)
+        dialog.setContentView(scroll)
+        window = dialog.getWindow()
+        window.setBackgroundDrawable(rect(Theme.getColor(Theme.key_dialogBackground), 24))
+        window.setLayout(dp(320), -2)
+        window.setDimAmount(0.5)
+        dialog.show()
+
+    def add_account_toggle(self, box, account, user):
+        context = box.getContext()
+        key = f"show_{user.id}"
+        row = LinearLayout(context)
+        row.setGravity(Gravity.CENTER_VERTICAL)
+        row.setPadding(dp(10), dp(6), dp(10), dp(6))
+        row.addView(avatar(context, account, user, 38), LayoutHelper.createLinear(38, 38))
+        name = self.label(context, UserObject.getUserName(user), 16,
+                          Theme.key_windowBackgroundWhiteBlackText)
+        row.addView(name, LayoutHelper.createLinear(0, -2, 1.0, Gravity.CENTER_VERTICAL, 12, 0, 8, 0))
+        track, apply = self.toggle(context, self.get_setting(key, True))
+        row.addView(track, LayoutHelper.createLinear(38, 22))
+
+        def flip():
+            value = not self.get_setting(key, True)
+            self.set_setting(key, value)
+            apply(value)
+
+        click(row, flip)
+        box.addView(row)
+
+    def open_channel(self):
+        fragment = get_last_fragment()
+        if fragment:
+            MessagesController.getInstance(fragment.getCurrentAccount()).openByUserName(
+                "ruiplugins", fragment, 1)
+
+    # ---------- строка ввода ----------
+    def attach_current(self):
+        fragment = get_last_fragment()
+        if fragment and fragment.getClass().getName() == "org.telegram.ui.ChatActivity":
+            self.attach(fragment)
+
+    def refresh(self):
+        self.remove_inputs()
+        self.attach_current()
+
+    def remove_inputs(self):
+        for item in self.inputs:
+            safe(item.remove)()
+        self.inputs = []
+
+    def attach(self, fragment):
+        if not self.alive:
+            return
+        root = fragment.getFragmentView()
+        if root is None or any(i.root == root for i in self.inputs):
+            return
+        for old in [i for i in self.inputs if not i.root.isAttachedToWindow()]:
+            safe(old.remove)()
+            self.inputs.remove(old)
+        item = InputButton(self, fragment)
+        self.inputs.append(item)
+        root.getViewTreeObserver().addOnPreDrawListener(item)
+        root.invalidate()
+
+    def replace_native(self, enter):
+        if not self.alive or self.get_setting("mode", ALL) == CHANNELS:
+            return
+        button = field(enter, "senderSelectView")
+        fragment = field(enter, "parentFragment")
+        if button is not None and fragment is not None:
+            click(button, lambda: self.show_menu(fragment))
+
+    # ---------- меню ----------
+    def label(self, context, text, size, key):
+        view = TextView(context)
+        view.setText(text)
+        view.setTextSize(1, size)
+        view.setTextColor(Theme.getColor(key))
+        view.setSingleLine(True)
+        return view
+
+    def add_header(self, box, text):
+        view = self.label(box.getContext(), text, 14, Theme.key_windowBackgroundWhiteBlueText)
+        view.setPadding(dp(16), dp(10), dp(16), dp(4))
+        box.addView(view)
+
+    def add_row(self, box, account, obj, title, subtitle, selected, action):
+        context = box.getContext()
+        row = LinearLayout(context)
+        row.setGravity(Gravity.CENTER_VERTICAL)
+        row.setPadding(dp(14), dp(7), dp(14), dp(7))
+        holder = FrameLayout(context)
+        if selected:
+            ring = rect(0, 24)
+            ring.setStroke(dp(2), Theme.getColor(Theme.key_windowBackgroundWhiteBlueText))
+            holder.setBackground(ring)
+        holder.addView(avatar(context, account, obj, 38 if selected else 44),
+                       LayoutHelper.createFrame(38 if selected else 44, 38 if selected else 44,
+                                                Gravity.CENTER))
+        row.addView(holder, LayoutHelper.createLinear(46, 46))
+        texts = LinearLayout(context)
+        texts.setOrientation(LinearLayout.VERTICAL)
+        texts.addView(self.label(context, title, 16, Theme.key_windowBackgroundWhiteBlackText))
+        texts.addView(self.label(context, subtitle, 13, Theme.key_windowBackgroundWhiteGrayText))
+        row.addView(texts, LayoutHelper.createLinear(0, -2, 1.0, Gravity.CENTER_VERTICAL, 12, 0, 8, 0))
+        click(row, action)
+        box.addView(row)
+
+    def show_menu(self, fragment):
+        if not self.alive:
+            return
+        context = fragment.getParentActivity()
+        if context is None:
+            return
+        mode = self.get_setting("mode", ALL)
+        current = fragment.getCurrentAccount()
+        dialog = Dialog(context)
+        dialog.requestWindowFeature(1)
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(0, dp(6), 0, dp(10))
+
+        if mode != CHANNELS:
+            self.add_header(box, "Написать от имени…")
+            for i in range(UserConfig.MAX_ACCOUNT_COUNT):
+                config = UserConfig.getInstance(i)
+                user = config.getCurrentUser()
+                if not config.isClientActivated() or user is None:
+                    continue
+                if i != current and not self.get_setting(f"show_{user.id}", True):
+                    continue
+                name = UserObject.getUserName(user)
+                username = UserObject.getPublicUsername(user)
+                self.add_row(box, i, user, name, f"@{username}" if username else "аккаунт",
+                             i == current,
+                             lambda i=i: (dialog.dismiss(), self.switch(fragment, i)))
+
+        if mode != ACCOUNTS:
+            self.add_header(box, "Каналы")
+            self.load_channels(fragment, dialog, box)
+
+        scroll = ScrollView(context)
+        scroll.addView(box)
+        dialog.setContentView(scroll)
+        self.style_window(context, dialog)
+        dialog.show()
+
+    def style_window(self, context, dialog):
+        window = dialog.getWindow()
+        window.setBackgroundDrawable(
+            rect(Theme.getColor(Theme.key_actionBarDefaultSubmenuBackground), 16))
+        window.setGravity(Gravity.BOTTOM | Gravity.LEFT)
+        tall = self.get_setting("mode", ALL) != ACCOUNTS
+        window.setLayout(dp(290), dp(420) if tall else -2)
+        attrs = window.getAttributes()
+        attrs.x, attrs.y = dp(8), dp(64)
+        window.setAttributes(attrs)
+        window.setDimAmount(0.2)
+
+    def load_channels(self, fragment, dialog, box):
+        chat = fragment.getCurrentChat()
+        hint = self.label(box.getContext(), "В этом чате недоступно", 13,
+                          Theme.key_windowBackgroundWhiteGrayText)
+        hint.setPadding(dp(16), dp(4), dp(16), dp(6))
+        box.addView(hint)
+        if chat is None or not ChatObject.isChannel(chat):
+            return
+        hint.setText("Загрузка…")
+        account = fragment.getCurrentAccount()
+        controller = MessagesController.getInstance(account)
+        request = jclass("org.telegram.tgnet.TLRPC$TL_channels_getSendAs")()
+        request.peer = controller.getInputPeer(fragment.getDialogId())
+
+        def fill(response, error):
+            if not dialog.isShowing():
+                return
+            if error is not None or response is None:
+                hint.setText("Список каналов недоступен")
+                return
+            box.removeView(hint)
+            controller.putUsers(response.users, False)
+            controller.putChats(response.chats, False)
+            full = controller.getChatFull(chat.id)
+            chosen = full.default_send_as if full else None
+            for n in range(response.peers.size()):
+                item = response.peers.get(n)
+                peer = getattr(item, "peer", item)
+                if peer.channel_id:
+                    pid, obj = -peer.channel_id, controller.getChat(peer.channel_id)
+                elif peer.chat_id:
+                    pid, obj = -peer.chat_id, controller.getChat(peer.chat_id)
+                else:
+                    pid, obj = peer.user_id, controller.getUser(peer.user_id)
+                if obj is None:
+                    continue
+                title = UserObject.getUserName(obj) if pid > 0 else obj.title
+                selected = chosen is not None and (
+                    chosen.channel_id, chosen.chat_id, chosen.user_id) == (
+                    peer.channel_id, peer.chat_id, peer.user_id)
+                self.add_row(box, account, obj, title, "от этого имени", selected,
+                             lambda pid=pid, peer=peer: (
+                                 dialog.dismiss(), self.set_send_as(fragment, pid, peer)))
+
+        send_request(request, RequestCallback(
+            lambda r, e: run_on_ui_thread(lambda: safe(fill)(r, e))))
+
+    def set_send_as(self, fragment, peer_id, peer):
+        controller = MessagesController.getInstance(fragment.getCurrentAccount())
+        chat = fragment.getCurrentChat()
+        request = jclass("org.telegram.tgnet.TLRPC$TL_messages_saveDefaultSendAs")()
+        request.peer = controller.getInputPeer(fragment.getDialogId())
+        request.send_as = controller.getInputPeer(peer_id)
+
+        def done(response, error):
+            if error is not None:
+                BulletinHelper.show_error(f"Не получилось: {error.text}")
+                return
+            full = controller.getChatFull(chat.id)
+            if full:
+                full.default_send_as = peer
+                full.flags |= 1 << 29
+                enter = get_private_field(fragment, "chatActivityEnterView")
+                if enter:
+                    enter.updateSendAsButton(True)
+            BulletinHelper.show_success("Отправитель изменён")
+
+        send_request(request, RequestCallback(
+            lambda r, e: run_on_ui_thread(lambda: safe(done)(r, e))))
+
+    # ---------- смена аккаунта ----------
+    def switch(self, fragment, account):
+        source = fragment.getCurrentAccount()
+        launch = jclass("org.telegram.ui.LaunchActivity").instance
+        if account == source or launch is None:
+            return
+        did = fragment.getDialogId()
+        saved = did == UserConfig.getInstance(source).getClientUserId()
+        user, chat = fragment.getCurrentUser(), fragment.getCurrentChat()
+        username = None
+        if user is not None:
+            username = UserObject.getPublicUsername(user)
+        elif chat is not None:
+            username = ChatObject.getPublicUsername(chat)
+        text = ""
+        enter = get_private_field(fragment, "chatActivityEnterView")
+        if enter and self.get_setting("draft", True):
+            value = enter.getFieldText()
+            text = str(value) if value else ""
+
+        launch.switchToAccount(account, True)
+
+        def open_chat(tries=40):
+            last = get_last_fragment()
+            if last is None or UserConfig.selectedAccount != account:
+                return later(tries)
+            controller = MessagesController.getInstance(account)
+            target = UserConfig.getInstance(account).getClientUserId() if saved else did
+            args = Bundle()
+            if target > 0 and (saved or controller.getUser(target) is not None):
+                args.putLong("user_id", target)
+            elif target < 0 and controller.getChat(-target) is not None:
+                args.putLong("chat_id", -target)
+            elif username:
+                controller.openByUserName(username, last, 1)
+                return self.restore_text(account, text)
+            else:
+                BulletinHelper.show_info("Этот аккаунт не видит чат: нужна ссылка-приглашение")
+                return
+            screen = jclass("org.telegram.ui.ChatActivity")(args)
+            # без анимации перехода
+            if not last.presentFragment(screen, False, True):
+                return later(tries)
+            self.restore_text(account, text)
+
+        def later(tries):
+            if tries > 0:
+                run_on_ui_thread(lambda: safe(open_chat)(tries - 1), 30)
+
+        run_on_ui_thread(lambda: safe(open_chat)())
+
+    def restore_text(self, account, text, tries=60):
+        if not text:
+            return
+
+        def put():
+            fragment = get_last_fragment()
+            if (fragment and fragment.getClass().getName() == "org.telegram.ui.ChatActivity"
+                    and fragment.getCurrentAccount() == account):
+                enter = field(fragment, "chatActivityEnterView")
+                if enter:
+                    if not enter.getFieldText():
+                        enter.setFieldText(text)
+                    return
+            if tries > 0:
+                self.restore_text(account, text, tries - 1)
+
+        run_on_ui_thread(lambda: safe(put)(), 50)
