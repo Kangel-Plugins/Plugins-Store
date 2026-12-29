@@ -1,0 +1,1983 @@
+__id__ = "circle_reactions"
+__name__ = "Circle Reactions"
+__description__ = "Добавляет в кружки реакции по типу тех, что есть в iOS: если сделать жест рукой, появится соответствующая анимация. Жесты распознаются на телефоне, видео для этого никуда не отправляется.\nПри первом запуске скачивает библиотеку TensorFlow Lite и модели MediaPipe."
+__author__ = "zelenfoll, euphoric_copse, claude"
+__version__ = "1.1.2"
+__app_version__ = ">=13.1.1"
+__category__ = ["media", "fun"]
+
+import ctypes
+import hashlib
+import math
+import os
+import random
+import re
+import struct
+import tarfile
+import threading
+import time
+import zipfile
+from array import array
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from java import jarray, jbyte, jclass, jfloat, jint
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Selector, Switch, Text
+
+# старая камера
+OLD_RENDERER = "org.telegram.ui.Components.InstantCameraView$EncoderRenderer"
+# новая камера (Camera2)
+RENDERER = "org.telegram.utils.recorder.round.RoundVideoGlProcessor"
+RECORDER = "org.telegram.utils.recorder.round.RoundVideoCodecRecorder"
+OVERLAY = "org.telegram.utils.recorder.round.RoundVideoOverlayRenderer"
+
+RUNTIME_URL = "https://repo1.maven.org/maven2/org/tensorflow/tensorflow-lite/2.16.1/tensorflow-lite-2.16.1.aar"
+MODELS_URL = "https://registry.npmjs.org/@mediapipe/hands/-/hands-0.4.1675469240.tgz"
+# контрольные суммы: чужой или битый файл не запускаем
+SHA256 = {MODELS_URL: "bdd5be939c60cbd72a49f4b6141407683cf2a67263598e1a44757d70b3dfcb8a"}
+LIB_SHA256 = {"arm64-v8a": "a4f950ebb6ddb191"}  # начало суммы libtensorflowlite_jni.so из архива выше
+PALM_SIZE, HAND_SIZE = 192, 224
+
+
+# ======================= распознавание (без Android) =======================
+
+class TFLite:
+    """Минимальная обёртка над C API TensorFlow Lite."""
+
+    def __init__(self, lib_path, model_path, threads=2):
+        lib = self.lib = ctypes.CDLL(lib_path)
+        P, I, S = ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t
+        for name, res, args in (
+                ("TfLiteModelCreateFromFile", P, [ctypes.c_char_p]),
+                ("TfLiteModelDelete", None, [P]),
+                ("TfLiteInterpreterDelete", None, [P]),
+                ("TfLiteInterpreterOptionsDelete", None, [P]),
+                ("TfLiteInterpreterOptionsCreate", P, []),
+                ("TfLiteInterpreterOptionsSetNumThreads", None, [P, I]),
+                ("TfLiteInterpreterCreate", P, [P, P]),
+                ("TfLiteInterpreterAllocateTensors", ctypes.c_int, [P]),
+                ("TfLiteInterpreterInvoke", ctypes.c_int, [P]),
+                ("TfLiteInterpreterGetInputTensor", P, [P, I]),
+                ("TfLiteInterpreterGetOutputTensor", P, [P, I]),
+                ("TfLiteInterpreterGetOutputTensorCount", I, [P]),
+                ("TfLiteTensorByteSize", S, [P]),
+                ("TfLiteTensorCopyFromBuffer", ctypes.c_int, [P, P, S]),
+                ("TfLiteTensorCopyToBuffer", ctypes.c_int, [P, P, S])):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = res, args
+        self.model = lib.TfLiteModelCreateFromFile(model_path.encode())
+        if not self.model:
+            raise RuntimeError("модель не читается: " + model_path)
+        self.interp = None
+        options = lib.TfLiteInterpreterOptionsCreate()
+        lib.TfLiteInterpreterOptionsSetNumThreads(options, threads)
+        self.interp = lib.TfLiteInterpreterCreate(self.model, options)
+        lib.TfLiteInterpreterOptionsDelete(options)
+        if not self.interp or lib.TfLiteInterpreterAllocateTensors(self.interp) != 0:
+            self.close()
+            raise RuntimeError("интерпретатор не создан: " + model_path)
+        # размеры тензоров не меняются: указатели и буферы выходов заводим один раз
+        self.input = lib.TfLiteInterpreterGetInputTensor(self.interp, 0)
+        self.input_size = lib.TfLiteTensorByteSize(self.input)
+        self.outputs = []
+        for i in range(lib.TfLiteInterpreterGetOutputTensorCount(self.interp)):
+            out = lib.TfLiteInterpreterGetOutputTensor(self.interp, i)
+            size = lib.TfLiteTensorByteSize(out)
+            self.outputs.append((out, array("f", bytes(size)), size))
+
+    def close(self):
+        if self.interp:
+            self.lib.TfLiteInterpreterDelete(self.interp)
+        if self.model:
+            self.lib.TfLiteModelDelete(self.model)
+        self.interp = self.model = None
+        self.outputs = []
+
+    def run(self, floats):
+        """floats: array('f'). Выходы тоже array('f'), они переписываются следующим вызовом."""
+        lib = self.lib
+        address, length = floats.buffer_info()
+        size = length * floats.itemsize
+        if size != self.input_size:
+            raise RuntimeError("размер входа %d != %d" % (size, self.input_size))
+        lib.TfLiteTensorCopyFromBuffer(self.input, address, size)
+        if lib.TfLiteInterpreterInvoke(self.interp) != 0:
+            raise RuntimeError("ошибка Invoke")
+        for out, data, length in self.outputs:
+            lib.TfLiteTensorCopyToBuffer(out, data.buffer_info()[0], length)
+        return [data for _, data, _ in self.outputs]
+
+
+def make_anchors():
+    anchors = []
+    for stride, per_cell in ((8, 2), (16, 6)):
+        cells = PALM_SIZE // stride
+        for y in range(cells):
+            for x in range(cells):
+                anchors.extend([((x + 0.5) / cells, (y + 0.5) / cells)] * per_cell)
+    return anchors
+
+
+def crop_point(roi, u, v):
+    """Точка вырезанного квадрата (0..1) -> точка кадра (0..1, ось y вниз)."""
+    cx, cy, size, rot = roi
+    dx, dy = (u - 0.5) * size, (v - 0.5) * size
+    c, s = math.cos(rot), math.sin(rot)
+    return cx + dx * c - dy * s, cy + dx * s + dy * c
+
+
+def rotation(base, tip):
+    angle = math.pi / 2 - math.atan2(base[1] - tip[1], tip[0] - base[0])
+    return (angle + math.pi) % (2 * math.pi) - math.pi
+
+
+def dist(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def classify(p):
+    """p: 21 точка руки. Возвращает название жеста или None."""
+    wrist = p[0]
+    palm = max(dist(wrist, p[9]), 1e-6)
+    curl = [dist(p[tip], wrist) / max(dist(p[tip - 2], wrist), 1e-6) for tip in (8, 12, 16, 20)]
+    curled = sum(c < 1.15 for c in curl)
+    thumb_out = dist(p[4], p[5]) / palm
+    dx, dy = p[4][0] - p[2][0], p[4][1] - p[2][1]
+    up = -dy / max(math.hypot(dx, dy), 1e-6)  # 1 = строго вверх, -1 = строго вниз
+    knuckles = [p[i][1] for i in (5, 9, 13, 17)]
+    straight = dist(p[2], p[4]) / max(dist(p[2], p[3]) + dist(p[3], p[4]), 1e-6)
+    above = (min(knuckles) - p[4][1]) / palm  # насколько кончик пальца выше костяшек
+    below = (p[4][1] - max(knuckles)) / palm
+    ext = [c > 1.25 for c in curl]
+    bent = [c < 1.15 for c in curl]
+    if ext[0] and ext[1] and bent[2] and bent[3] and dist(p[8], p[12]) / palm > 0.35:
+        return "victory"
+    if ext[0] and bent[1] and bent[2] and ext[3]:
+        return "horns"
+    if curled >= 4 and thumb_out > 0.35 and straight > 0.85:
+        if up > 0.6 and above > 0.25:
+            return "like"
+        if up < -0.6 and below > 0.25:
+            return "dislike"
+    return None
+
+
+def is_heart(a, b):
+    palm = max((dist(a[0], a[9]) + dist(b[0], b[9])) / 2, 1e-6)
+    return (dist(a[4], b[4]) < 0.6 * palm and dist(a[8], b[8]) < 0.8 * palm
+            and a[4][1] - a[8][1] > 0.3 * palm and b[4][1] - b[8][1] > 0.3 * palm
+            and dist(a[0], b[0]) > 0.9 * palm)
+
+
+SINGLE = {"like": "like", "dislike": "dislike", "victory": "balloons"}
+DOUBLE = {"like": "fireworks", "dislike": "rain", "victory": "confetti", "horns": "lasers"}
+
+
+def combine(hands):
+    """hands: список (жест, точки). Возвращает название эффекта или None."""
+    if len(hands) == 2:
+        (g1, p1), (g2, p2) = hands
+        if is_heart(p1, p2):
+            return "hearts"
+        if g1 and g1 == g2:
+            return DOUBLE.get(g1)
+    found = [g for g, _ in hands if g in SINGLE]
+    return SINGLE[found[0]] if found else None
+
+
+class Tracker:
+    def __init__(self, palm, hand):
+        self.palm, self.hand = palm, hand
+        self.anchors = make_anchors()
+        self.reset()
+
+    def reset(self):
+        self.hands, self.since_detect, self.turn, self.pending = [], 0, 0, None
+
+    def request(self):
+        """Какой кусок кадра нужен следующим: (режим, roi, размер)."""
+        self.since_detect += 1
+        if not self.hands or (len(self.hands) < 2 and self.since_detect > 2):
+            self.since_detect = 0
+            return "detect", (0.5, 0.5, 1.0, 0.0), PALM_SIZE
+        self.turn += 1
+        self.pending = self.hands[self.turn % len(self.hands)]
+        return "track", self.pending["roi"], HAND_SIZE
+
+    def process(self, mode, roi, floats):
+        if mode == "detect":
+            self.detect(roi, floats)
+        else:
+            self.track(roi, floats)
+        seen, anchor_points = [], None
+        for h in self.hands:
+            if not h["points"]:
+                continue
+            seen.append((h["gesture"], h["points"]))
+            if h["gesture"] and anchor_points is None:
+                anchor_points = h["points"]
+        result = {"effect": combine(seen), "anchor": (0.45, 0.35)}
+        if anchor_points:
+            result["anchor"] = (2 * anchor_points[9][0] - 1, 1 - 2 * anchor_points[9][1])
+        return result
+
+    def detect(self, area, floats):
+        outputs = self.palm.run(floats)
+        boxes, scores = sorted(outputs, key=len, reverse=True)[:2]
+        # logit >= 0 это вероятность >= 0.5: сортируем только прошедшие порог, а не все 2016 якорей
+        order = sorted((i for i, v in enumerate(scores) if v >= 0.0), key=scores.__getitem__, reverse=True)[:40]
+        for index in order:
+            if len(self.hands) >= 2:
+                break
+            ax, ay = self.anchors[index]
+            raw = boxes[index * 18:index * 18 + 18]
+            w, h = raw[2] / PALM_SIZE, raw[3] / PALM_SIZE
+            cx, cy = ax + raw[0] / PALM_SIZE, ay + raw[1] / PALM_SIZE
+            key = lambda i: (ax + raw[4 + i * 2] / PALM_SIZE, ay + raw[5 + i * 2] / PALM_SIZE)
+            rot = rotation(key(0), key(2))
+            shift = 0.5 * h
+            # из координат вырезанного куска в координаты кадра (кусок не повёрнут)
+            cx, cy = crop_point(area, cx + shift * math.sin(rot), cy - shift * math.cos(rot))
+            roi = (cx, cy, 2.6 * max(w, h) * area[2], rot)
+            if all(dist(roi, other["roi"]) > 0.35 * max(roi[2], other["roi"][2]) for other in self.hands):
+                self.hands.append({"roi": roi, "gesture": None, "points": None})
+
+    def track(self, roi, floats):
+        outputs = self.hand.run(floats)
+        # выходы: 63 точки кадра, уверенность, левая/правая, 63 точки в метрах
+        raw, presence = outputs[0], outputs[1][0]
+        hand = self.pending
+        if presence < 0.5:
+            if hand in self.hands:
+                self.hands.remove(hand)
+            return
+        points = [crop_point(roi, raw[i * 3] / HAND_SIZE, raw[i * 3 + 1] / HAND_SIZE) for i in range(21)]
+        gesture = classify(points)
+
+        rot = rotation(points[0], points[9])
+        c, sn = math.cos(rot), math.sin(rot)
+        stable = [points[i] for i in (0, 1, 2, 3, 5, 6, 9, 10, 13, 14, 17, 18)]
+        local = [(x * c + y * sn, -x * sn + y * c) for x, y in stable]
+        xs, ys = [q[0] for q in local], [q[1] for q in local]
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        mx, my = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2 - 0.1 * h
+        hand["roi"] = (mx * c - my * sn, mx * sn + my * c, 2.0 * max(w, h), rot)
+        hand["gesture"], hand["points"] = gesture, points
+        # две области не должны следить за одной и той же рукой
+        for other in list(self.hands):
+            if other is not hand and dist(other["roi"], hand["roi"]) < 0.25 * hand["roi"][2]:
+                self.hands.remove(other)
+
+
+class Trigger:
+    """Эффект засчитывается после нескольких одинаковых замеров и не повторяется, пока жест не уберут."""
+    SAME, OTHER = 3.0, 1.2
+
+    def __init__(self):
+        self.last, self.count, self.fired, self.gone = None, 0, None, 0
+        self.times = {}
+
+    def feed(self, effect, now):
+        self.count = self.count + 1 if effect and effect == self.last else int(bool(effect))
+        self.last = effect
+        self.gone = 0 if effect == self.fired else self.gone + 1
+        if self.gone >= 3:
+            self.fired = None
+        # одной рукой ждём чуть дольше: вдруг сейчас появится вторая
+        need = 7 if effect in SINGLE.values() else 3
+        if not effect or self.count < need or effect == self.fired:
+            return None
+        if any(now - at < (self.SAME if name == effect else self.OTHER) for name, at in self.times.items()):
+            return None
+        self.fired, self.gone, self.times[effect] = effect, 0, now
+        return effect
+
+
+# байт 0..255 -> четыре байта float32 (b / 255): перевод кадра идёт целиком в C и почти не держит GIL
+TABLES = [bytes(struct.pack("<f", i / 255.0)[k] for i in range(256)) for k in range(4)]
+
+
+
+
+def rgba_to_floats(rgba, tables=TABLES):
+    rgb = bytearray(rgba)
+    del rgb[3::4]
+    out = bytearray(len(rgb) * 4)
+    for k in range(4):
+        out[k::4] = rgb.translate(tables[k])
+    floats = array("f")
+    floats.frombytes(out)
+    return floats
+
+
+# ======================= отрисовка и плагин =======================
+
+VERTEX = """
+attribute vec2 aPos;
+attribute vec2 aUv;
+uniform vec4 uPlace;
+uniform float uAngle;
+varying vec2 vUv;
+varying vec2 vScreen;
+varying vec2 vHalf;
+void main() {
+    float c = cos(uAngle), s = sin(uAngle);
+    vec2 p = aPos * uPlace.zw;
+    vUv = aUv;
+    gl_Position = vec4(uPlace.xy + vec2(p.x * c - p.y * s, p.x * s + p.y * c), 0.0, 1.0);
+    vScreen = gl_Position.xy * 0.5 + 0.5;
+    vHalf = uPlace.zw * 0.5;
+}
+"""
+
+# режимы: 0 морфящаяся форма, 1 значок из текстуры, 2 капсула, 3 кольцо, 4 заливка, 5 копия кадра
+FRAGMENT = """
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uTex;
+uniform sampler2D uNoise;
+uniform vec4 uColor;
+uniform float uMode;
+uniform vec4 uShape;
+uniform float uMorph;
+uniform float uSoft;
+uniform float uRatio;
+varying vec2 vUv;
+varying vec2 vScreen;
+varying vec2 vHalf;
+float fbm(vec2 p) {
+    float v = 0.5 * texture2D(uNoise, p).r;
+    v += 0.25 * texture2D(uNoise, p * 2.03 + vec2(0.19, 0.71)).g;
+    v += 0.125 * texture2D(uNoise, p * 4.11 + vec2(0.53, 0.29)).b;
+    v += 0.0625 * texture2D(uNoise, p * 8.17 + vec2(0.83, 0.47)).r;
+    return v * 1.0667;
+}
+void main() {
+    if (uMode > 5.5) {
+        vec2 g = vUv * 2.0 - 1.0;
+        float d = length(g);
+        vec3 L = normalize(vec3(-0.45, -0.65, 0.62));  // свет сверху слева (ось y вниз)
+        if (uMode < 6.5 || uMode > 12.5) {
+            // 6: свечение (складывается с кадром), 13: мягкая тень
+            float k = exp(-d * d * 4.0) * (1.0 - smoothstep(0.75, 1.0, d)) * uColor.a;
+            gl_FragColor = vec4(uColor.rgb * k, uMode > 12.5 ? k : 0.0);
+            return;
+        }
+        if (uMode < 7.5) {
+            // 7: объёмный значок: нормаль считаем по размытому контуру, дальше свет и блики
+            float a0 = texture2D(uTex, vUv).a;
+            if (a0 < 0.01) discard;
+            vec2 grad = vec2(0.0);
+            float inside = a0;
+            for (int i = 0; i < 8; i++) {
+                float an = float(i) * 0.785398;
+                vec2 dir = vec2(cos(an), sin(an));
+                float near = texture2D(uTex, vUv + dir * 0.045).a;
+                float far = texture2D(uTex, vUv + dir * 0.11).a;
+                grad -= dir * (near * 0.6 + far * 0.4);
+                inside += near * 0.6 + far * 0.4;
+            }
+            inside /= 9.0;
+            vec3 n = normalize(vec3(grad * 0.55 + g * 0.35, 0.35 + inside * inside));
+            float diff = max(dot(n, L), 0.0);
+            vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
+            float spec = pow(max(dot(n, H), 0.0), 40.0);
+            float rim = pow(1.0 - n.z, 2.0);
+            vec3 col = uColor.rgb * (0.42 + 0.72 * diff);
+            col += uColor.rgb * 0.45 * max(dot(n, -L * vec3(1.0, 1.0, -1.0)), 0.0);  // свет насквозь
+            col = mix(col, vec3(1.0), clamp(spec * 0.95 + rim * 0.25, 0.0, 1.0));
+            float m = a0 * uColor.a;
+            gl_FragColor = vec4(col * m, m);
+            return;
+        }
+        if (uMode < 8.5) {
+            // 8: жидкое стекло: две сливающиеся капли, края преломляют настоящее видео
+            float R = uMorph;
+            vec2 q = g - uShape.xy;
+            float d1 = d - R;
+            float d2 = length(q) - uShape.z;
+            float k = max(uShape.w, 0.001);
+            float h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
+            float sd = mix(d2, d1, h) - k * h * (1.0 - h);
+            float m = 1.0 - smoothstep(-uSoft, 0.0, sd);
+            if (m <= 0.0) discard;
+            vec2 nrm = normalize(mix(q / max(length(q), 0.001), g / max(d, 0.001), h) + vec2(0.00001));
+            float band = min(R, mix(uShape.z, R, h)) * 0.55;
+            float slope = 1.0 - clamp(-sd / max(band, 0.001), 0.0, 1.0);
+            vec2 bend = vec2(nrm.x, -nrm.y) * slope * slope * vHalf * R * 0.6;
+            vec3 back;
+            back.r = texture2D(uTex, vScreen - bend * 1.12).r;
+            back.g = texture2D(uTex, vScreen - bend).g;
+            back.b = texture2D(uTex, vScreen - bend * 0.88).b;
+            vec3 blur = vec3(0.0);
+            for (int i = 0; i < 6; i++) {
+                float an = float(i) * 1.0472;
+                blur += texture2D(uTex, vScreen - bend + vec2(cos(an), sin(an)) * vHalf * 0.09).rgb;
+            }
+            vec3 col = mix(back, blur / 6.0, 0.6 * (1.0 - slope));
+            col = col * 1.04 + 0.07;
+            col = mix(col, uColor.rgb, 0.08 + 0.22 * slope * slope);
+            float side = dot(nrm, normalize(vec2(-0.5, -0.85)));
+            float edge = pow(slope, 6.0);
+            col += vec3(1.0) * edge * (0.75 * pow(max(side, 0.0), 2.0) + 0.45 * pow(max(-side, 0.0), 3.0) + 0.12);
+            col += vec3(1.0) * 0.28 * pow(slope, 2.0) * pow(max(side, 0.0), 8.0);
+            m *= uColor.a;
+            gl_FragColor = vec4(min(col, vec3(1.0)) * m, m);
+            return;
+        }
+        if (uMode < 9.5) {
+            // 9: латексный шарик: чуть прозрачный, с бликом окна и узелком
+            float ty = clamp((g.y + 0.1) / 0.88, 0.0, 1.0);
+            vec2 e = vec2(g.x / (0.84 - 0.2 * ty * ty), (g.y + 0.1) / 0.88);
+            float r = length(e);
+            float body = 1.0 - smoothstep(1.0 - uSoft * 1.5, 1.0, r);
+            float knot = step(0.76, g.y) * step(g.y, 0.9) * (1.0 - smoothstep((g.y - 0.74) * 0.6, (g.y - 0.74) * 0.6 + uSoft, abs(g.x)));
+            vec3 n = vec3(e, sqrt(max(1.0 - r * r, 0.0)));
+            float diff = max(dot(n, L), 0.0);
+            float spec = pow(max(dot(n, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 55.0);
+            vec2 w = (e - vec2(-0.46, -0.38)) * vec2(3.4, 2.2);
+            float window = (1.0 - smoothstep(0.5, 1.0, length(w * w))) * 0.55;
+            float through = pow(max(dot(e, vec2(0.45, 0.65)), 0.0), 2.0) * smoothstep(1.0, 0.55, r);
+            vec3 col = uColor.rgb * (0.34 + 0.72 * diff + 0.16 * n.z) + uColor.rgb * through * 0.9;
+            col = mix(col, vec3(1.0), clamp(spec + window + pow(r, 8.0) * 0.18, 0.0, 1.0));
+            float alpha = mix(0.86, 0.98, r * r) * body;
+            if (body < 0.5 && knot > 0.0) { col = uColor.rgb * 0.62; alpha = knot; }
+            alpha *= uColor.a;
+            gl_FragColor = vec4(col * alpha, alpha);
+            return;
+        }
+        if (uMode < 10.5) {
+            // 10: облако или дым из многослойного шума; uShape = (время, зерно, плотность, круглое)
+            vec2 c = g * vec2(uRatio, 1.0) * 0.015 + vec2(uShape.y + uShape.x * 0.0012, uShape.y * 0.37);
+            float n = fbm(c);
+            float nl = fbm(c + vec2(-0.004, -0.006));
+            float fall = 1.0 - smoothstep(0.2, 1.0, mix(length(g * vec2(0.82, 1.0)), d, uShape.w));
+            float dens = smoothstep(0.1, 0.9, fall * uShape.z + (n - 0.55) * 1.5) * smoothstep(0.0, 0.3, fall);
+            float light = clamp(0.45 + (n - nl) * 2.2 - g.y * 0.45, 0.0, 1.0);
+            vec3 col = mix(uColor.rgb * 0.55, min(uColor.rgb * 1.3 + 0.08, vec3(1.0)), light);
+            col = mix(col, vec3(0.93, 0.95, 1.0), uMorph * (0.35 + n * 0.6));
+            float alpha = dens * uColor.a;
+            gl_FragColor = vec4(col * alpha, alpha);
+            return;
+        }
+        if (uMode < 11.5) {
+            // 11: луч прожектора в дымке: расширяется от линзы, виден сквозь клубы
+            float t = vUv.x;
+            float width = mix(0.07, 1.0, t);
+            float across = g.y / width;
+            float haze = fbm(vScreen * 0.035 + vec2(uShape.x * 0.0022, -uShape.x * 0.0035 + uShape.y));
+            float cone = exp(-across * across * 4.5) * (1.0 - smoothstep(0.75, 1.0, abs(across)));
+            float line = exp(-across * across * 70.0);
+            float k = (cone * (0.1 + 1.5 * smoothstep(0.3, 0.75, haze)) * 0.6 + line * 0.55)
+                      * (1.0 - 0.6 * t) * (1.0 - smoothstep(0.85, 1.0, t)) * uColor.a;
+            gl_FragColor = vec4(mix(uColor.rgb, vec3(1.0), line * 0.6) * k, k * 0.12);
+            return;
+        }
+        // 12: кусочек фольги, повёрнутый в пространстве; uShape.x = угол поворота
+        float c = cos(uShape.x);
+        float edge = max(abs(g.x), abs(g.y));
+        float alpha = (1.0 - smoothstep(0.82, 1.0, edge)) * uColor.a;
+        float glint = pow(max(cos(uShape.x - 0.7), 0.0), 24.0);
+        vec3 col = uColor.rgb * (0.4 + 0.65 * abs(c) + 0.2 * g.x * sin(uShape.x));
+        col = mix(col, vec3(1.0), glint * (0.85 - 0.3 * abs(g.y + g.x)));
+        gl_FragColor = vec4(col * alpha, alpha);
+        return;
+    }
+    if (uMode > 4.5) {
+        gl_FragColor = texture2D(uTex, vUv);
+        return;
+    }
+    vec2 p = vUv * 2.0 - 1.0;
+    float a = 1.0;
+    if (uMode < 0.5) {
+        float r = length(p);
+        float th = atan(p.y, p.x + 0.00001);
+        float e1 = 1.0 - uShape.y * (0.5 - 0.5 * cos(uShape.x * th));
+        float e2 = 1.0 - uShape.w * (0.5 - 0.5 * cos(uShape.z * th));
+        float edge = mix(e1, e2, uMorph);
+        a = 1.0 - smoothstep(edge - uSoft, edge, r);
+    } else if (uMode < 1.5) {
+        a = texture2D(uTex, vUv).a;
+    } else if (uMode < 2.5) {
+        vec2 q = vec2(p.x * uRatio, p.y);
+        float d = length(vec2(max(abs(q.x) - (uRatio - 1.0), 0.0), q.y));
+        a = 1.0 - smoothstep(1.0 - uSoft, 1.0, d);
+    } else if (uMode < 3.5) {
+        float r = length(p);
+        a = smoothstep(0.82 - uSoft, 0.82, r) * (1.0 - smoothstep(1.0 - uSoft, 1.0, r));
+    }
+    gl_FragColor = vec4(uColor.rgb, 1.0) * uColor.a * a;
+}
+"""
+
+SOUND_RATE = 48000
+
+ICON_THUMB = ("M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 "
+              "7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05"
+              "c.09-.23.14-.47.14-.73v-2z")
+ICON_HEART = ("M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09"
+              "C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z")
+ICON_BALLOON = ("M12 1C7.3 1 4 4.6 4 9c0 4.6 3.8 8.3 7 9l-1.2 1.8h4.4L13 18c3.2-.7 7-4.4 7-9 0-4.4-3.3-8-8-8z"
+                "M11.7 19.6c-.6 1.3 1.6 2 .3 4.4l.7 0c1.6-2.6-.6-3.2 0-4.4z")
+ICONS = {"thumb": ICON_THUMB, "heart": ICON_HEART, "balloon": ICON_BALLOON}
+
+
+def parse_path(data):
+    """Разбор SVG-пути (M L H V C Z) в список команд с абсолютными координатами."""
+    tokens = re.findall(r"[MmLlHhVvCcZz]|-?(?:\d*\.\d+|\d+)", data)
+    ops, i, cmd, x, y, sx, sy = [], 0, "", 0.0, 0.0, 0.0, 0.0
+    while i < len(tokens):
+        if tokens[i].isalpha():
+            cmd, i = tokens[i], i + 1
+            if cmd in "Zz":
+                ops.append(("Z",))
+                x, y = sx, sy
+                continue
+        low, rel = cmd.lower(), cmd.islower()
+        count = {"m": 2, "l": 2, "h": 1, "v": 1, "c": 6}[low]
+        v = [float(t) for t in tokens[i:i + count]]
+        i += count
+        bx, by = (x, y) if rel else (0.0, 0.0)
+        if low == "h":
+            x = v[0] + bx
+            ops.append(("L", x, y))
+        elif low == "v":
+            y = v[0] + by
+            ops.append(("L", x, y))
+        elif low == "c":
+            pts = (v[0] + bx, v[1] + by, v[2] + bx, v[3] + by, v[4] + bx, v[5] + by)
+            ops.append(("C",) + pts)
+            x, y = pts[4], pts[5]
+        else:
+            x, y = v[0] + bx, v[1] + by
+            if low == "m":
+                ops.append(("M", x, y))
+                sx, sy = x, y
+                cmd = "l" if rel else "L"
+            else:
+                ops.append(("L", x, y))
+    return ops
+
+
+def rgb(value):
+    return ((value >> 16 & 255) / 255.0, (value >> 8 & 255) / 255.0, (value & 255) / 255.0)
+
+
+# тональная палитра Material 3
+PRIMARY, ON_PRIMARY = rgb(0x6750A4), rgb(0xEADDFF)
+LILAC, PINK, CORAL = rgb(0xD0BCFF), rgb(0xFFB1C8), rgb(0xFF8A80)
+ROSE, SUN, MINT = rgb(0xB3265E), rgb(0xFFD866), rgb(0x7DDC9A)
+SKY, ERROR, ERROR_LIGHT = rgb(0x8AB4F8), rgb(0x8C1D18), rgb(0xF9DEDC)
+WHITE, NIGHT, STORM = (1.0, 1.0, 1.0), rgb(0x12081F), rgb(0x1B2733)
+PARTY = [LILAC, PINK, SUN, MINT, SKY, CORAL]
+
+# формы: (число волн, глубина)
+CIRCLE, COOKIE9, COOKIE4, BURST, FLOWER = (0, 0.0), (9, 0.12), (4, 0.22), (12, 0.3), (6, 0.24)
+SHAPE, ICON, PILL, RING, FILL = 0, 1, 2, 3, 4
+DURATION = {"like": 2.4, "dislike": 2.4, "hearts": 3.0, "balloons": 3.4, "confetti": 3.2,
+            "fireworks": 3.4, "rain": 3.4, "lasers": 3.0}
+
+
+def clamp01(v):
+    return max(0.0, min(1.0, v))
+
+
+def spring(t, damping=8.0, freq=15.0):
+    """Пружина с перелётом, как в expressive-движении."""
+    if t <= 0:
+        return 0.0
+    return 1.0 - math.exp(-damping * t) * math.cos(freq * t)
+
+
+def smooth(v):
+    v = clamp01(v)
+    return v * v * (3 - 2 * v)
+
+
+# ---------- звуки реакций ----------
+# Свои звуки, считаются на телефоне (48 кГц, моно, int16) и подмешиваются к микрофону в самом кружке.
+TAU = 2 * math.pi
+
+
+class Mixer:
+    def __init__(self, seconds, seed):
+        self.data = [0.0] * int(SOUND_RATE * seconds)
+        self.rnd = random.Random(seed)
+
+    def span(self, start, dur):
+        first = int(start * SOUND_RATE)
+        return first, max(0, min(int(dur * SOUND_RATE), len(self.data) - first))
+
+    def tone(self, start, dur, f0, f1=None, amp=1.0, decay=6.0, attack=0.005, second=0.0, ratio=2.0,
+             vibrato=0.0):
+        """Тон со скольжением частоты f0 -> f1, затуханием и одним обертоном."""
+        first, count = self.span(start, dur)
+        f1 = f0 if f1 is None else f1
+        data, sin, exp, phase = self.data, math.sin, math.exp, 0.0
+        for i in range(count):
+            t = i / SOUND_RATE
+            freq = f0 + (f1 - f0) * i / count
+            if vibrato:
+                freq *= 1.0 + vibrato * sin(TAU * 11.0 * t)
+            phase += TAU * freq / SOUND_RATE
+            env = exp(-decay * t) * min(1.0, t / attack, (count - i) / 240.0)
+            value = sin(phase)
+            if second:
+                value += second * sin(phase * ratio)
+            data[first + i] += amp * env * value
+
+    def noise(self, start, dur, amp=1.0, decay=6.0, attack=0.005, low=1.0, high=0.0, low_end=None):
+        """Шум через простые фильтры: low режет верх (1 = не режет), high убирает низ."""
+        first, count = self.span(start, dur)
+        data, rand, exp = self.data, self.rnd.random, math.exp
+        smooth_a = smooth_b = 0.0
+        low_end = low if low_end is None else low_end
+        for i in range(count):
+            t = i / SOUND_RATE
+            cut = low + (low_end - low) * i / count
+            smooth_a += cut * (rand() * 2.0 - 1.0 - smooth_a)
+            value = smooth_a
+            if high:
+                smooth_b += high * (value - smooth_b)
+                value -= smooth_b
+            data[first + i] += amp * value * exp(-decay * t) * min(1.0, t / attack, (count - i) / 240.0)
+
+    def pcm(self, level):
+        peak = max(max(self.data), -min(self.data), 1e-9)
+        scale = 32767 * level / peak
+        return array("h", [int(v * scale) for v in self.data]).tobytes()
+
+
+def sound_material(effect):
+    """Мягкие «колокольчики» и чистые тоны."""
+    m = Mixer(DURATION[effect], effect)
+    u = m.rnd.uniform
+
+    def note(at, freq, amp=1.0, dur=0.55, decay=7.0):
+        m.tone(at, dur, freq, amp=amp, decay=decay, second=0.25, ratio=3.0)
+
+    if effect == "like":
+        note(0.02, 659.3)
+        note(0.13, 987.8, dur=0.8)
+    elif effect == "dislike":
+        note(0.02, 329.6)
+        note(0.17, 233.1, dur=0.8)
+    elif effect == "hearts":
+        for i, f in enumerate((523.3, 659.3, 784.0, 1046.5, 1318.5)):
+            note(0.04 + 0.13 * i, f, 0.8, 0.9, 5.0)
+    elif effect == "balloons":
+        for i in range(8):
+            f = u(280, 460)
+            m.tone(0.05 + 0.2 * i + u(0, 0.06), 0.18, f, f * 1.9, u(0.5, 0.9), 12.0, 0.012)
+    elif effect == "confetti":
+        m.tone(0.02, 0.2, 520, 130, 1.0, 16.0)
+        for i in range(22):
+            note(0.08 + u(0, 1.4), u(1500, 3200), u(0.12, 0.3), 0.16, 22.0)
+    elif effect == "fireworks":
+        for k in range(5):
+            at = k * 0.45 + 0.05
+            m.tone(max(0.0, at - 0.22), 0.22, 500, 1500, 0.18, 2.0, 0.1)
+            m.tone(at, 0.35, 190, 70, 0.8, 9.0)
+            for i, f in enumerate((1046.5, 1318.5, 1568.0)):
+                note(at + 0.03 * i, f * (1.0 + 0.12 * (k % 3)), 0.3, 0.7, 6.0)
+    elif effect == "rain":
+        m.noise(0.0, 3.4, 0.5, 0.25, 0.5, 0.35, 0.06)
+        for i in range(34):
+            f = u(900, 2100)
+            m.tone(u(0.1, 3.0), 0.07, f, f * 0.6, u(0.2, 0.5), 45.0, 0.002)
+    elif effect == "lasers":
+        for i in range(10):
+            f = (1760, 1320, 2093, 1568)[i % 4]
+            m.tone(0.05 + 0.25 * i, 0.22, f, f * 0.35, 0.8 if i % 2 == 0 else 0.55, 9.0, second=0.2)
+    return m.pcm(0.32)
+
+
+def sound_real(effect):
+    """«Настоящие» звуки: стекло, резина, хлопки, гром, прожекторы."""
+    m = Mixer(DURATION[effect], effect + " real")
+    u = m.rnd.uniform
+
+    def glass(at, freq, amp=1.0, decay=7.0, dur=0.9):
+        for mult, level in ((1.0, 1.0), (2.76, 0.4), (5.4, 0.18)):
+            m.tone(at, dur, freq * mult, amp=amp * level, decay=decay * mult ** 0.5, attack=0.002)
+
+    def water(at, f0, f1, amp=1.0):
+        m.tone(at, 0.16, f0, f1, amp, 18.0, 0.004)
+
+    if effect == "like":
+        water(0.04, 380, 1150)
+        water(0.3, 520, 1500, 0.5)
+        glass(0.36, 1175, 0.45)
+    elif effect == "dislike":
+        water(0.04, 620, 190)
+        m.tone(0.34, 0.6, 150, 90, 0.9, 7.0, second=0.35, ratio=2.3)
+        glass(0.34, 311, 0.35, 10.0)
+    elif effect == "hearts":
+        for i in range(4):
+            at = 0.16 + 0.74 * i
+            m.tone(at, 0.22, 95, 55, 1.0, 16.0, second=0.4)
+            m.tone(at + 0.24, 0.2, 80, 48, 0.7, 18.0, second=0.4)
+        for i in range(12):
+            glass(u(0.2, 2.2), u(1700, 3400), u(0.05, 0.14), 9.0, 0.6)
+    elif effect == "balloons":
+        m.noise(0.05, 2.6, 0.55, 0.7, 0.6, 0.05, 0.008, 0.16)
+        for i in range(7):
+            f = u(520, 900)
+            m.tone(u(0.1, 2.2), u(0.08, 0.17), f, f * u(1.2, 1.7), u(0.2, 0.4), 7.0, 0.02, 0.5, 3.0, 0.06)
+    elif effect == "confetti":
+        m.noise(0.02, 0.25, 1.6, 22.0, 0.001, 0.8, 0.02)
+        m.tone(0.02, 0.18, 160, 60, 1.0, 20.0)
+        for i in range(150):
+            at = 0.1 + u(0, 1.0) ** 1.6 * 2.6
+            m.noise(at, 0.012, u(0.1, 0.55) * (1.0 - at / 3.4), 200.0, 0.001, 0.9, 0.25)
+    elif effect == "fireworks":
+        for k in range(6):
+            at = k * 0.4 + 0.06
+            start = max(0.0, at - 0.38)
+            m.tone(start, at - start, 700, 2100, 0.1, 0.5, 0.12, vibrato=0.02)
+            m.noise(at, 0.7, 2.0, 7.0, 0.002, 0.12, 0.004, 0.02)
+            m.tone(at, 0.4, 85, 40, 0.9, 8.0)
+            for i in range(26):
+                m.noise(at + u(0.12, 0.9), 0.008, u(0.15, 0.5), 250.0, 0.001, 0.95, 0.3)
+    elif effect == "rain":
+        m.noise(0.0, 3.4, 0.7, 0.12, 0.45, 0.45, 0.04)
+        for i in range(120):
+            m.noise(u(0.05, 3.3), 0.01, u(0.15, 0.55), 220.0, 0.001, 0.6, 0.12)
+        m.noise(1.55, 1.8, 6.0, 1.6, 0.03, 0.018, 0.001, 0.005)
+        m.noise(1.74, 0.5, 2.5, 6.0, 0.004, 0.08, 0.003)
+    elif effect == "lasers":
+        for f, amp in ((55, 0.3), (110, 0.22), (221, 0.12)):
+            m.tone(0.0, 3.0, f, amp=amp, decay=0.2, attack=0.25)
+        for i in range(8):
+            at = 0.07 * (i % 4) + (0.0 if i < 4 else 1.4)
+            m.noise(at, 0.05, 0.7, 60.0, 0.001, 0.5, 0.1)
+            m.tone(at, 0.5, 2600 - 180 * (i % 4), 320, 0.3, 8.0, second=0.3, ratio=1.5)
+        m.noise(0.1, 2.8, 0.14, 0.3, 0.5, 0.7, 0.3)
+    return m.pcm(0.32)
+
+
+SOUNDS = (sound_material, sound_real)  # по номеру стиля
+
+
+def add_sound(mic, parts):
+    """Добавляет звуки к микрофону (int16, моно) с ограничением по краям."""
+    mixed = array("h")
+    mixed.frombytes(mic)
+    for part in parts:
+        extra = array("h")
+        extra.frombytes(part)
+        for i, value in enumerate(extra):
+            total = mixed[i] + value
+            mixed[i] = 32767 if total > 32767 else -32768 if total < -32768 else total
+    return mixed.tobytes()
+
+
+def sprite(mode, x, y, sx, sy, color, alpha=1.0, angle=0.0, icon=None, a=CIRCLE, b=CIRCLE, morph=0.0):
+    return (mode, icon, x, y, sx, sy, angle, color, clamp01(alpha), (a[0], a[1], b[0], b[1]), morph)
+
+
+def scene(effect, t, seed, anchor):
+    """Все элементы эффекта в момент t: чистая функция без Android."""
+    total = DURATION[effect]
+    if not 0 <= t < total:
+        return []
+    rnd = random.Random(seed)
+    u = rnd.uniform
+    fade = clamp01(t / 0.25) * clamp01((total - t) / 0.45)
+    out = []
+    add = out.append
+
+    if effect in ("like", "dislike"):
+        up = effect == "like"
+        main, on = (PRIMARY, ON_PRIMARY) if up else (ERROR, ERROR_LIGHT)
+        # пузырь рядом с рукой, но внутри круга и не за краем
+        x = anchor[0] + (-0.36 if anchor[0] > 0 else 0.36)
+        y = anchor[1] + 0.28
+        d = math.hypot(x, y)
+        if d > 0.6:
+            x, y = x * 0.6 / d, y * 0.6 / d
+        exit_k = 1.0 - clamp01((t - total + 0.3) / 0.3) ** 2
+        size = 0.27 * spring(t) * exit_k
+        y += (0.05 if up else -0.05) * clamp01(t / total) + 0.012 * math.sin(t * 5)
+        morph = 0.5 - 0.5 * math.cos(t * 3.6)
+        for k in range(2):
+            age = t - 0.1 - k * 0.22
+            if 0 < age < 0.7:
+                r = 0.2 + 0.4 * (1 - (1 - age / 0.7) ** 3)
+                add(sprite(RING, x, y, r, r, on, 1 - age / 0.7))
+        add(sprite(SHAPE, x, y, size * 1.12, size * 1.12, on, fade, t * 0.9, a=COOKIE9, b=COOKIE4, morph=morph))
+        add(sprite(SHAPE, x, y, size * 0.92, size * 0.92, main, fade, -t * 0.6, a=COOKIE9, b=CIRCLE, morph=morph))
+        icon = size * 0.52 * spring(t - 0.08, 6.0, 17.0)
+        wiggle = math.sin(t * 15) * math.exp(-t * 3) * 0.5
+        add(sprite(ICON, x, y, icon, icon, on, fade, wiggle + (0.0 if up else math.pi), "thumb"))
+        for i in range(9):
+            ang = i * 2 * math.pi / 9 + u(-0.2, 0.2)
+            age = t - 0.12
+            if 0 < age < 0.9:
+                r = 0.22 + 0.3 * (1 - math.exp(-5 * age))
+                s = 0.045 * (1 - age / 0.9)
+                add(sprite(SHAPE, x + r * math.cos(ang), y + r * math.sin(ang), s, s,
+                           LILAC if up else CORAL, 1.0, age * 7, a=BURST if i % 2 else COOKIE4))
+
+    elif effect == "hearts":
+        r = 0.3 + 0.9 * clamp01(t / 0.9)
+        add(sprite(RING, 0.0, 0.0, r, r, PINK, 1 - clamp01(t / 0.9)))
+        for i in range(18):
+            delay, x, size = u(0, 0.9), u(-0.85, 0.85), u(0.08, 0.17)
+            speed, phase = u(0.8, 1.3), u(0, 6.28)
+            age = t - delay
+            if age <= 0:
+                continue
+            s = size * spring(age, 7.0, 13.0)
+            px = x + 0.07 * math.sin(age * 3 + phase)
+            py = -0.95 + speed * age
+            color = (PINK, CORAL, ROSE, LILAC)[i % 4]
+            tilt = 0.3 * math.sin(age * 4 + phase)
+            add(sprite(ICON, px, py, s * 1.18, s * 1.18, WHITE, fade, tilt, "heart"))
+            add(sprite(ICON, px, py, s, s, color, fade, tilt, "heart"))
+
+    elif effect == "balloons":
+        for i in range(11):
+            x = -0.85 + 1.7 * i / 10 + u(-0.08, 0.08)
+            delay, size, speed, phase = u(0, 0.8), u(0.2, 0.32), u(0.85, 1.25), u(0, 6.28)
+            age = t - delay
+            if age <= 0:
+                continue
+            py = -1.35 + speed * age
+            px = x + 0.06 * math.sin(age * 2.4 + phase)
+            s = size * (0.6 + 0.4 * spring(age, 5.0, 10.0))
+            tilt = 0.14 * math.cos(age * 2.4 + phase)
+            add(sprite(ICON, px, py, s, s * 1.08, PARTY[i % len(PARTY)], fade * 0.95, tilt, "balloon"))
+            add(sprite(SHAPE, px - 0.3 * s, py + 0.45 * s, s * 0.12, s * 0.2, WHITE, fade * 0.55, tilt - 0.5))
+
+    elif effect == "confetti":
+        for i in range(56):
+            side = -1 if i % 2 else 1
+            delay = u(0, 0.25)
+            vx, vy = -side * u(0.3, 1.5), u(1.2, 2.9)
+            size, spin, flip = u(0.035, 0.065), u(-7, 7), u(4, 11)
+            age = t - delay
+            if age <= 0:
+                continue
+            drag = (1 - math.exp(-1.6 * age)) / 1.6
+            px = side * 0.8 + vx * drag + 0.04 * math.sin(age * 5 + i)
+            py = -0.85 + vy * drag - 0.42 * max(0.0, age - 0.4) ** 1.6
+            sx = size * (0.25 + 0.75 * abs(math.cos(age * flip)))
+            color = PARTY[i % len(PARTY)]
+            if i % 3 == 0:
+                add(sprite(PILL, px, py, sx * 1.6, size * 0.6, color, fade, spin * age))
+            else:
+                add(sprite(SHAPE, px, py, sx, size, color, fade, spin * age,
+                           a=(CIRCLE, COOKIE4, BURST, FLOWER)[i % 4]))
+
+    elif effect == "fireworks":
+        add(sprite(FILL, 0.0, 0.0, 1.0, 1.0, NIGHT, 0.55 * fade))
+        for k in range(5):
+            start = k * 0.45 + u(0, 0.1)
+            cx, cy = u(-0.55, 0.55), u(0.05, 0.65)
+            color = PARTY[(k * 2 + 1) % len(PARTY)]
+            age = t - start
+            if not 0 < age < 1.3:
+                continue
+            flash = 0.34 * spring(age, 9.0, 14.0)
+            add(sprite(SHAPE, cx, cy, flash, flash, color, 1 - age / 0.45, age * 2,
+                       a=BURST, b=CIRCLE, morph=clamp01(age / 0.45)))
+            reach = 0.5 * (1 - math.exp(-4.5 * age))
+            for i in range(14):
+                ang = i * 2 * math.pi / 14 + k
+                length = reach * (1.0 if i % 2 == 0 else 0.66)
+                px = cx + length * math.cos(ang)
+                py = cy + length * math.sin(ang) - 0.18 * age * age
+                tail = 0.07 * math.exp(-2 * age) + 0.014
+                add(sprite(PILL, px, py, tail, 0.014, color if i % 3 else WHITE, 1 - (age / 1.3) ** 2, ang))
+
+    elif effect == "rain":
+        add(sprite(FILL, 0.0, 0.0, 1.0, 1.0, STORM, 0.45 * fade))
+        for i in range(44):
+            x, offset, speed = u(-0.95, 0.95), u(0, 2.2), u(1.9, 2.7)
+            py = 0.62 - (offset + speed * t) % 1.75
+            add(sprite(PILL, x - 0.12 * (0.62 - py), py, 0.055, 0.011, SKY, 0.85 * fade * clamp01(t * 2 - 0.3),
+                       math.pi / 2 - 0.12))
+        drop = 0.3 * (1 - spring(t, 6.0, 10.0))
+        for cx, scale in ((-0.42, 0.85), (0.4, 1.0), (0.0, 0.7)):
+            wobble = 0.015 * math.sin(t * 3 + cx * 5)
+            for dx, dy, r in ((-0.17, -0.02, 0.15), (0.0, 0.05, 0.21), (0.18, -0.02, 0.14)):
+                add(sprite(SHAPE, cx + dx * scale + wobble, 0.68 + dy * scale + drop, r * scale, r * scale,
+                           rgb(0x6B7C93), fade, t * 0.4, a=COOKIE9))
+
+    elif effect == "lasers":
+        add(sprite(FILL, 0.0, 0.0, 1.0, 1.0, NIGHT, 0.6 * fade))
+        beat = 0.5 - 0.5 * math.cos(t * 4 * math.pi)
+        colors = [rgb(0x7CFF6B), rgb(0xFF4FD8), rgb(0x4FE3FF), LILAC]
+        for i in range(8):
+            side = -1 if i < 4 else 1
+            ox, oy = side * 0.72, -0.55
+            ang = math.pi / 2 + side * (0.25 + (i % 4) * 0.32) + 0.35 * math.sin(t * 2.6 + i * 1.3)
+            grow = 1.1 * spring(t - (i % 4) * 0.07, 7.0, 12.0)
+            px, py = ox + grow * math.cos(ang), oy + grow * math.sin(ang)
+            color = colors[(i + int(t * 4)) % 4]
+            add(sprite(PILL, px, py, grow, 0.035 + 0.015 * beat, color, 0.3 * fade, ang))
+            add(sprite(PILL, px, py, grow, 0.009, color, fade, ang))
+            s = 0.07 + 0.03 * beat
+            add(sprite(SHAPE, ox, oy, s, s, color, fade, t * 3, a=BURST))
+    return out
+
+
+# ---------- реалистичный стиль (в духе iOS): собственные рисунки, свет и физика ----------
+GLOW, BEVEL, LIQUID, LATEX, CLOUD, BEAM, FOIL, SHADOW = 6, 7, 8, 9, 10, 11, 12, 13
+FROST, SLATE = rgb(0xE4ECFA), rgb(0x2A3248)
+BLUE, RED, GOLD = rgb(0x1A84FF), rgb(0xF5264A), rgb(0xFFC130)
+GREEN, VIOLET, ORANGE, AQUA = rgb(0x2FC862), rgb(0x9150F5), rgb(0xFF8420), rgb(0x35CCFA)
+CANDY = [RED, BLUE, GOLD, GREEN, VIOLET, ORANGE]
+
+
+def ease_out(v):
+    return 1.0 - (1.0 - clamp01(v)) ** 3
+
+
+def streak(x0, y0, x1, y1, width, color, alpha):
+    """Светящийся след от точки до точки (смаз движения)."""
+    dx, dy = x1 - x0, y1 - y0
+    return sprite(GLOW, (x0 + x1) / 2, (y0 + y1) / 2, math.hypot(dx, dy) * 0.75 + width, width,
+                  color, alpha, math.atan2(dy, dx))
+
+
+def scene_real(effect, t, seed, anchor):
+    """Жидкое стекло, латекс, облака и прожекторы. Такая же чистая функция, как scene."""
+    total = DURATION[effect]
+    if not 0 <= t < total:
+        return []
+    rnd = random.Random(seed)
+    u = rnd.uniform
+    fade = clamp01(t / 0.2) * clamp01((total - t) / 0.5)
+    out = []
+    add = out.append
+
+    if effect in ("like", "dislike"):
+        up = effect == "like"
+        color = BLUE if up else RED
+        side = -1 if anchor[0] > 0 else 1
+        x, y = anchor[0] + side * 0.38, anchor[1] + 0.32
+        d = math.hypot(x, y)
+        if d > 0.56:
+            x, y = x * 0.56 / d, y * 0.56 / d
+        exit_k = 1.0 - clamp01((t - total + 0.3) / 0.3) ** 2
+        travel = spring(t, 6.0, 10.0)
+        # пузырь вытекает из руки, тянет за собой каплю и отрывается от неё
+        bx, by = anchor[0] + (x - anchor[0]) * travel, anchor[1] + (y - anchor[1]) * travel
+        by += 0.012 * math.sin(t * 3.0)
+        R = 0.25 * spring(t - 0.05, 6.0, 11.0) * exit_k
+        S = 0.55
+        ax, ay = (anchor[0] - x) / S, (anchor[1] - y) / S
+        length = max(math.hypot(ax, ay), 1e-6)
+        away = min(0.72, 0.25 + 1.1 * clamp01(t / 0.6))
+        ox, oy = ax / length * away, ay / length * away
+        drop = 0.1 * (1.0 - clamp01((t - 0.35) / 0.55)) * exit_k
+        add(sprite(SHADOW, bx + 0.03, by - 0.06, R * 1.5, R * 1.5, (0.0, 0.0, 0.0), 0.32 * fade))
+        add(sprite(GLOW, bx, by, R * 2.2, R * 2.2, color, 0.3 * fade))
+        # ось y текстурных координат направлена вниз
+        add(sprite(LIQUID, bx, by, S, S, color, fade, 0.0, "back", a=(ox, -oy), b=(drop / S, 0.22), morph=R / S))
+        icon = R * 0.62 * spring(t - 0.18, 6.0, 14.0)
+        swing = side * 0.5 * math.exp(-4.0 * max(0.0, t - 0.2)) * math.cos(12 * t)
+        angle = swing + (0.0 if up else math.pi)
+        add(sprite(SHADOW, bx + 0.02, by - 0.04, icon * 1.3, icon * 1.3, (0.0, 0.0, 0.0), 0.3 * fade))
+        add(sprite(BEVEL, bx, by, icon, icon, color, fade, angle, "thumb"))
+        age = t - 0.3
+        if 0 < age < 0.8:
+            for i in range(10):
+                ang = i * math.pi / 5 + u(-0.2, 0.2)
+                r = R * 1.1 + 0.2 * ease_out(age / 0.8)
+                s = u(0.02, 0.045) * (1 - age / 0.8)
+                add(sprite(GLOW, bx + r * math.cos(ang), by + r * math.sin(ang), s, s, WHITE, 0.9))
+
+    elif effect == "hearts":
+        beat = 1.0 + 0.09 * max(0.0, math.sin(t * 8.5)) ** 4
+        big = 0.34 * spring(t, 6.0, 12.0) * beat * (1.0 - clamp01((t - 1.5) / 0.4))
+        add(sprite(GLOW, 0.0, -0.05, 0.85, 0.85, RED, 0.32 * fade * clamp01(2 - t)))
+        for i in range(20):
+            delay, x, depth = u(0.1, 1.2), u(-0.9, 0.9), 0.3 + 0.7 * i / 19
+            phase = u(0, 6.28)
+            age = t - delay
+            if age <= 0:
+                continue
+            s = (0.04 + 0.12 * depth) * spring(age, 7.0, 12.0)
+            px = x + 0.08 * math.sin(age * 2.2 + phase) * depth
+            py = -1.1 + (0.55 + 0.85 * depth) * age
+            tilt = 0.25 * math.sin(age * 2.6 + phase)
+            add(sprite(BEVEL, px, py, s, s, rgb(0xF5204A) if i % 3 else rgb(0xFF5C93),
+                       fade * (0.6 + 0.4 * depth), tilt, "heart"))
+        add(sprite(SHADOW, 0.02, -0.11, big * 1.3, big * 1.2, (0.0, 0.0, 0.0), 0.3 * fade))
+        add(sprite(BEVEL, 0.0, -0.05, big, big, rgb(0xF5163F), fade, 0.0, "heart"))
+
+    elif effect == "balloons":
+        for i in range(12):
+            depth = 0.45 + 0.55 * i / 11
+            x, delay, phase = u(-0.82, 0.82), u(0, 0.7), u(0, 6.28)
+            age = t - delay
+            if age <= 0:
+                continue
+            s = 0.34 * depth
+            py = -1.45 + (0.75 + 0.75 * depth) * age * (0.75 + 0.25 * clamp01(age))
+            px = x + 0.05 * math.sin(age * 1.9 + phase)
+            tilt = 0.1 * math.cos(age * 1.9 + phase)
+            color = CANDY[i % len(CANDY)]
+            # нитка: ломаная по волне, отстающей от шарика
+            last = (px + s * 1.0 * math.sin(tilt), py - s * 1.0)
+            for k in range(1, 6):
+                point = (px + 0.04 * depth * k / 3 * math.sin(age * 3.1 + phase - k * 0.9), py - s * (1.0 + 0.24 * k))
+                dx, dy = point[0] - last[0], point[1] - last[1]
+                add(sprite(PILL, (point[0] + last[0]) / 2, (point[1] + last[1]) / 2, math.hypot(dx, dy) * 0.56,
+                           0.0035, FROST, 0.6 * fade, math.atan2(dy, dx)))
+                last = point
+            add(sprite(LATEX, px, py, s * 0.95, s * 1.15, color, fade, tilt))
+
+    elif effect == "confetti":
+        for i in range(70):
+            x, delay, depth = u(-1.0, 1.0), u(0, 1.1), u(0.3, 1.0)
+            spin, flip, phase = u(-4, 4), u(5, 12), u(0, 6.28)
+            age = t - delay
+            if age <= 0:
+                continue
+            turn = age * flip + phase
+            # бумажка планирует: чем площе она повёрнута, тем сильнее её сносит
+            px = x + 0.12 * math.sin(age * 2.3 + phase) + 0.02 * math.sin(turn)
+            py = 1.1 - (0.45 + 0.85 * depth) * age - 0.1 * age * age
+            size = 0.018 + 0.034 * depth
+            add(sprite(FOIL, px, py, size * (0.75 + 0.25 * (i % 3)), max(0.004, size * 0.62 * abs(math.cos(turn))),
+                       CANDY[i % len(CANDY)], fade * (0.7 + 0.3 * depth), spin * age + phase, a=(turn, 0.0)))
+
+    elif effect == "fireworks":
+        add(sprite(FILL, 0.0, 0.0, 1.0, 1.0, rgb(0x03040B), 0.7 * fade))
+        for k in range(6):
+            start = k * 0.4 + u(0, 0.12)
+            cx, cy = u(-0.5, 0.5), u(0.05, 0.6)
+            color = (GOLD, AQUA, RED, VIOLET, GREEN, ORANGE)[k]
+            age = t - start
+            if -0.4 < age <= 0:  # ракета с искрящим хвостом
+                q = (age + 0.4) / 0.4
+                head = -1.0 + (cy + 1.0) * ease_out(q)
+                tail = -1.0 + (cy + 1.0) * ease_out(q - 0.25)
+                add(streak(cx, tail, cx, head, 0.016, GOLD, 0.9))
+            if not 0 < age < 1.5:
+                continue
+            life = 1.0 - (age / 1.5) ** 2
+            # дым после взрыва, подсвеченный вспышкой и медленно гаснущий
+            smoke = tuple(c * 0.45 + 0.2 for c in color)
+            add(sprite(CLOUD, cx, cy - 0.05 * age, 0.2 + 0.2 * age, 0.2 + 0.18 * age, smoke,
+                       0.45 * life * fade, a=(t, 0.13 * k), b=(0.62, 1.0)))
+            add(sprite(GLOW, cx, cy, 0.7, 0.7, color, 0.75 * (1 - clamp01(age / 0.45))))
+            hot = tuple(c + (1 - c) * (1 - clamp01(age / 0.25)) for c in color)
+            ember = clamp01((age - 0.8) / 0.5)
+            shade = tuple(h * (1 - ember) + e * ember for h, e in zip(hot, (1.0, 0.45, 0.12)))
+            for i in range(30):
+                ang = i * 2 * math.pi / 30 + u(-0.12, 0.12)
+                reach = u(0.32, 0.5) if i % 3 else u(0.12, 0.26)
+
+                def at(a):
+                    r = reach * (1 - math.exp(-3.8 * a))
+                    return cx + r * math.cos(ang), cy + r * math.sin(ang) - 0.2 * a * a
+
+                x0, y0 = at(max(0.0, age - 0.11))
+                x1, y1 = at(age)
+                twinkle = 1.0 if age < 0.8 else 0.55 + 0.45 * math.sin(age * 34 + i)
+                add(streak(x0, y0, x1, y1, 0.014 + 0.006 * life, shade, life * twinkle))
+
+    elif effect == "rain":
+        flash = max(0.0, 1 - abs(t - 1.5) / 0.09) + 0.7 * max(0.0, 1 - abs(t - 1.72) / 0.07)
+        drop_in = 0.35 * (1 - ease_out(t / 0.6))
+        add(sprite(FILL, 0.0, 0.0, 1.0, 1.0, SLATE, 0.5 * fade))
+        for i in range(48):
+            x, offset, depth = u(-1.0, 1.0), u(0, 2.4), u(0.3, 1.0)
+            py = 1.05 - (offset + (1.8 + 2.0 * depth) * t) % 2.1
+            px = x - 0.1 * (1 - py)
+            length = 0.06 + 0.13 * depth
+            add(streak(px - length * 0.1, py + length, px, py, 0.003 + 0.004 * depth, FROST,
+                       (0.25 + 0.45 * depth) * fade))
+        for i in range(10):
+            x, y, phase = u(-0.65, 0.65), u(-0.8, -0.55), u(0, 1)
+            age = (t * 1.7 + phase) % 1.0
+            add(sprite(RING, x, y, 0.02 + 0.09 * age, 0.006 + 0.028 * age, FROST, 0.55 * (1 - age) * fade))
+        for x, y, sx, sy, zerno, tone in ((-0.45, 0.72, 0.75, 0.42, 0.11, 0x56617A), (0.5, 0.75, 0.72, 0.4, 0.53, 0x4C566E),
+                                          (0.0, 0.6, 0.85, 0.42, 0.81, 0x6A758E)):
+            add(sprite(CLOUD, x + 0.03 * math.sin(t * 0.7 + zerno * 9), y + drop_in, sx, sy, rgb(tone), fade,
+                       a=(t, zerno), b=(0.95, 0.0), morph=clamp01(flash * 0.75)))
+        if flash > 0:
+            add(sprite(GLOW, 0.2, 0.55, 1.5, 1.2, FROST, 0.55 * flash * fade))
+        # капли на объективе: преломляют видео и медленно сползают
+        for i in range(7):
+            x, y, r, delay = u(-0.7, 0.7), u(-0.45, 0.35), u(0.03, 0.065), u(0.15, 1.6)
+            age = t - delay
+            if age <= 0:
+                continue
+            r *= ease_out(age / 0.15)
+            slide = 0.05 * max(0.0, age - 0.4) ** 1.6
+            add(sprite(LIQUID, x, y - slide, r * 1.6, r * 1.9, FROST, fade, 0.0, "back",
+                       a=(0.0, -min(0.55, slide * 6)), b=(0.28, 0.35), morph=0.62))
+
+    elif effect == "lasers":
+        add(sprite(FILL, 0.0, 0.0, 1.0, 1.0, rgb(0x02030A), 0.72 * fade))
+        beat = 0.5 + 0.5 * math.cos(t * 4 * math.pi)
+        hues = [rgb(0x12FF7A), rgb(0x10B8FF), rgb(0xFF22C8), rgb(0x8448FF)]
+        for side in (-1, 1):
+            ox, oy = 0.52 * side, 0.7
+            for i in range(4):
+                ang = -math.pi / 2 - side * (0.08 + i * 0.25) + 0.3 * math.sin(t * 1.9 + i * 0.7 + side)
+                length = 0.95 * ease_out(t * 2.2 - i * 0.1)
+                px, py = ox + length * math.cos(ang), oy + length * math.sin(ang)
+                tint = hues[(i + int(t * 2) + (side > 0)) % 4]
+                add(sprite(BEAM, px, py, length, 0.15 + 0.03 * (i % 2), tint, (0.75 + 0.25 * beat) * fade, ang,
+                           a=(t, i * 0.23 + side * 0.1)))
+                # пятно там, где луч упирается в пол
+                hit = oy + 1.9 * length * math.sin(ang)
+                if hit > -0.95:
+                    add(sprite(GLOW, ox + 1.9 * length * math.cos(ang), hit, 0.16, 0.05, tint, 0.55 * fade))
+        for side in (-1, 1):  # сами прожекторы: корпус, линза и блик объектива
+            ox, oy = 0.52 * side, 0.7
+            tint = hues[(int(t * 2) + (side > 0)) % 4]
+            add(sprite(SHADOW, ox, oy + 0.04, 0.17, 0.17, (0.0, 0.0, 0.0), fade))
+            add(sprite(SHAPE, ox, oy + 0.035, 0.065, 0.065, rgb(0x161821), fade))
+            add(sprite(GLOW, ox, oy, 0.17, 0.17, tint, fade))
+            add(sprite(GLOW, ox, oy, 0.05, 0.05, WHITE, fade))
+            add(sprite(GLOW, ox, oy, 0.55, 0.008, tint, (0.4 + 0.4 * beat) * fade))
+        add(sprite(GLOW, 0.0, -0.9, 1.1, 0.35, hues[int(t * 2) % 4], (0.15 + 0.2 * beat) * fade))
+    return out
+
+
+SCENES = (scene, scene_real)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 16), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class SurfaceHook(MethodHook):
+    """Старая камера: начало и конец записи."""
+    def __init__(self, plugin, created):
+        self.plugin, self.created = plugin, created
+
+    def before_hooked_method(self, param):
+        if self.created:
+            self.plugin.start_recording()
+            if self.plugin.get_setting("enabled", True):
+                self.plugin.hook_reads("old")
+        else:
+            self.plugin.unhook_reads()
+            self.plugin.finish_recording()
+
+
+class OldFrameHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        self.plugin.on_old_frame(param)
+
+
+class FrameHook(MethodHook):
+    """submitFrame(long): кадр уже нарисован на поверхности кодировщика, но ещё не отправлен."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        self.plugin.on_frame(param)
+
+
+class ReleaseHook(MethodHook):
+    """releaseGl(): запись закончена, контекст GL ещё жив."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        self.plugin.on_release(param)
+
+
+class PreviewHook(MethodHook):
+    """RoundVideoOverlayRenderer.renderPreview: предпросмотр нарисован, но ещё не показан."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        self.plugin.on_preview(param)
+
+
+class AudioLoopHook(MethodHook):
+    """captureAndEncodeAudio(): весь цикл записи звука кружка. Только на это время перехватывается AudioRecord."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        self.plugin.audio_thread = threading.get_ident()
+        if self.plugin.get_setting("enabled", True):
+            self.plugin.hook_reads("new")
+
+    def after_hooked_method(self, param):
+        # если уже начался следующий кружок, его перехват не трогаем
+        if self.plugin.audio_thread == threading.get_ident():
+            self.plugin.unhook_reads()
+            self.plugin.audio_thread = None
+
+
+class AudioReadHook(MethodHook):
+    """AudioRecord.read(...): звук прочитан, но ещё не закодирован."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        if threading.get_ident() == self.plugin.audio_thread:
+            self.plugin.on_audio(param)
+
+
+class CircleReactionsPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.audio_thread = None
+        self.tracker = None
+        self.sounds, self.playing = {}, []
+        self.failed, self.errors = set(), 0
+        self.gles = jclass("android.opengl.GLES20")
+        self.clip_gl = self.gl_ready = False
+        self.read_methods, self.read_hooks, self.hook_lock = {}, [], threading.Lock()
+        self.loaded = False
+        self.job, self.busy, self.alive = None, False, True
+        self.wake = threading.Event()
+        self.stopped, self.timer = threading.Event(), None
+        self.renderer = None
+        self.start_recording()
+        self.recording = False
+        self.install_hooks(0)
+        threading.Thread(target=self.worker, name="circle-reactions", daemon=True).start()
+
+    def install_hooks(self, attempt):
+        if not self.alive:
+            return
+        loader = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getClassLoader()
+        find = jclass("java.lang.Class").forName
+
+        def lookup(name):
+            try:
+                return find(name, False, loader)
+            except Exception:
+                return None
+
+        # в приложении может быть старая камера, новая или обе: цепляемся ко всему, что есть
+        old, processor, overlay = lookup(OLD_RENDERER), lookup(RENDERER), lookup(OVERLAY)
+        targets = []
+        if old:
+            targets += [(old, "onDrawEncoderFrame", OldFrameHook(self)),
+                        (old, "onEncoderSurfaceCreated", SurfaceHook(self, True)),
+                        (old, "onEncoderSurfaceDestroyed", SurfaceHook(self, False))]
+        if processor and overlay:
+            targets += [(processor, "submitFrame", FrameHook(self)), (processor, "releaseGl", ReleaseHook(self)),
+                        (overlay, "renderPreview", PreviewHook(self))]
+        if not targets:
+            # сразу после запуска приложения классы могут быть ещё недоступны: пробуем позже
+            if attempt < 2:
+                self.timer = threading.Timer((3, 10)[attempt], self.install_hooks, (attempt + 1,))
+                self.timer.daemon = True
+                self.timer.start()
+            else:
+                self.fail("эта версия Exteragram не поддерживается")
+            return
+        try:
+            count = 0
+            for cls, name, hook in targets:
+                for method in cls.getDeclaredMethods():
+                    if str(method.getName()) == name:
+                        method.setAccessible(True)
+                        count += bool(self.hook_method(method, hook))
+            if count != len(targets):
+                self.fail("эта версия Exteragram поддерживается не полностью")
+            if processor:
+                self.keep_calls(processor, "renderPreview")
+            self.install_audio_hooks(find, loader, old)
+        except Exception:
+            self.fail("установка хуков")
+
+    def keep_calls(self, cls, name):
+        """Короткие методы система может встроить в вызывающий код, и хук на них перестанет срабатывать."""
+        try:
+            bridge = jclass("de.robv.android.xposed.XposedBridge")
+            for method in cls.getDeclaredMethods():
+                if str(method.getName()) == name:
+                    bridge.deoptimizeMethod(method)
+        except Exception:
+            pass
+
+    def install_audio_hooks(self, find, loader, old):
+        """Звуки реакций. Без них остальное продолжает работать."""
+        try:
+            count = 0
+            try:
+                recorder = find(RECORDER, False, loader)
+            except Exception:
+                recorder = None
+            if recorder:
+                for method in recorder.getDeclaredMethods():
+                    if str(method.getName()) == "captureAndEncodeAudio":
+                        method.setAccessible(True)
+                        count += bool(self.hook_method(method, AudioLoopHook(self)))
+                self.keep_calls(recorder, "captureAndEncodeAudio")
+            # новая камера читает звук в ByteBuffer, старая: в byte[]
+            wanted = []
+            if recorder:
+                wanted.append(["java.nio.ByteBuffer", "int"])
+            if old:
+                wanted.append(["[B", "int", "int"])
+            # read() только запоминаем: голосовые и прочие записи плагин не должен даже видеть
+            kinds = {("java.nio.ByteBuffer", "int"): "new", ("[B", "int", "int"): "old"}
+            for method in find("android.media.AudioRecord", False, loader).getDeclaredMethods():
+                if str(method.getName()) == "read":
+                    types = [str(p.getName()) for p in method.getParameterTypes()]
+                    if types in wanted:
+                        self.read_methods[kinds[tuple(types)]] = method
+                        count += 1
+            expected = len(wanted) + (1 if recorder else 0)
+            if count != expected:
+                self.fail("звук в этой версии Exteragram недоступен")
+        except Exception:
+            pass
+
+    def hook_reads(self, kind):
+        with self.hook_lock:
+            method = self.read_methods.get(kind)
+            if self.alive and method is not None and not self.read_hooks:
+                hook = self.hook_method(method, AudioReadHook(self))
+                if hook:
+                    self.read_hooks.append(hook)
+
+    def unhook_reads(self):
+        with self.hook_lock:
+            while self.read_hooks:
+                try:
+                    self.unhook_method(self.read_hooks.pop())
+                except Exception:
+                    self.fail("снятие перехвата звука")
+
+    def on_plugin_unload(self):
+        self.alive = False
+        self.stopped.set()
+        if self.timer is not None:
+            self.timer.cancel()
+        self.playing, self.effects, self.sprites = [], [], []
+        self.renderer = self.job = None
+        self.wake.set()
+        self.unhook_reads()
+
+    def notify(self, text, error=False):
+        if not self.alive:
+            return  # выключенный плагин молчит
+        show = BulletinHelper.show_error if error else BulletinHelper.show_info
+        run_on_ui_thread(lambda: show(text))
+
+    def fail(self, stage):
+        """Короткое сообщение об ошибке, каждое только один раз: без спама на каждом кадре."""
+        if stage not in self.failed:
+            self.failed.add(stage)
+            self.notify("Circle Reactions: ошибка (%s)" % stage, True)
+
+    # ---------- загрузка библиотеки и моделей ----------
+    def folder(self):
+        base = str(jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getFilesDir().getAbsolutePath())
+        path = os.path.join(base, "circle_gestures")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def download(self, url, target):
+        if os.path.exists(target):
+            return
+        import requests
+        try:
+            with requests.get(url, stream=True, timeout=60) as response:
+                response.raise_for_status()
+                with open(target + ".part", "wb") as f:
+                    for chunk in response.iter_content(65536):
+                        if not self.alive:
+                            raise RuntimeError("плагин выключен")
+                        f.write(chunk)
+            if url in SHA256 and file_sha256(target + ".part") != SHA256[url]:
+                raise RuntimeError("контрольная сумма не совпала: " + url)
+            os.replace(target + ".part", target)
+        finally:
+            # недокачанное не оставляем на диске
+            if os.path.exists(target + ".part"):
+                os.remove(target + ".part")
+
+    def prepare(self):
+        folder = self.folder()
+        lib = os.path.join(folder, "libtensorflowlite_jni.so")
+        palm = os.path.join(folder, "palm.tflite")
+        hand = os.path.join(folder, "hand.tflite")
+        if not all(os.path.exists(p) for p in (lib, palm, hand)):
+            self.notify("Circle Reactions: скачиваю библиотеку и модели…")
+            aar, tgz = os.path.join(folder, "runtime.aar"), os.path.join(folder, "models.tgz")
+            self.download(RUNTIME_URL, aar)
+            self.download(MODELS_URL, tgz)
+            abi = str(jclass("android.os.Build").SUPPORTED_ABIS[0])
+            with zipfile.ZipFile(aar) as z:
+                self.save(lib, z.read("jni/%s/libtensorflowlite_jni.so" % abi))
+            with tarfile.open(tgz) as t:
+                assets = t.extractfile("package/hands_solution_packed_assets.data").read()
+                self.save(palm, assets[11:2341291])
+                self.save(hand, t.extractfile("package/hand_landmark_full.tflite").read())
+            os.remove(aar)
+            os.remove(tgz)
+        expected = LIB_SHA256.get(str(jclass("android.os.Build").SUPPORTED_ABIS[0]))
+        if expected and not file_sha256(lib).startswith(expected):
+            os.remove(lib)
+            raise RuntimeError("библиотека не прошла проверку")
+        nets = []
+        try:
+            nets.append(TFLite(lib, palm))
+            nets.append(TFLite(lib, hand))
+        except Exception:
+            # битую модель удаляем, чтобы скачать заново
+            for net in nets:
+                net.close()
+            for name in (palm, hand):
+                os.remove(name)
+            raise
+        self.tracker = Tracker(nets[0], nets[1])
+        if not self.get_setting("ready_shown", False):
+            self.set_setting("ready_shown", True)
+            self.notify("Circle Reactions готов")
+
+    def save(self, path, data):
+        with open(path + ".part", "wb") as f:
+            f.write(data)
+        os.replace(path + ".part", path)
+
+    def on_audio(self, param):
+        """Буфер микрофона перед кодировщиком: сюда подмешиваются звуки реакций."""
+        try:
+            old = len(param.args) == 3  # старая камера читает в byte[]
+            if old:
+                if str(jclass("java.lang.Thread").currentThread().getName()) != "RoundVideoAudioCapture":
+                    return
+            elif threading.get_ident() != self.audio_thread:
+                return
+            if param.hasThrowable():
+                return
+            size = int(param.getResult()) & ~1
+            if size <= 0:
+                return
+        except Exception:
+            self.fail("звук")
+            return
+        self.mix_sounds(param, old, size)
+
+    def mix_sounds(self, param, old, size):
+        if not self.playing or not self.recording:
+            return
+        try:
+            parts = []
+            for voice in list(self.playing):
+                sound, position = voice
+                parts.append(sound[position:position + size])
+                voice[1] = position + size
+                if voice[1] >= len(sound):
+                    self.playing.remove(voice)
+            if old:
+                at = int(param.args[1])
+                mic = bytes(param.args[0][at:at + size])
+            else:
+                view = param.args[0].duplicate()
+                data = jarray(jbyte)(size)
+                view.position(0)
+                view.get(data)
+                mic = bytes(data)
+            mixed = jarray(jbyte)(add_sound(mic, parts))
+            if old:
+                param.args[0][at:at + size] = mixed
+            else:
+                view.position(0)
+                view.put(mixed)
+        except Exception:
+            self.playing = []
+            self.fail("звуки реакций")
+
+    # ---------- фоновый поток распознавания ----------
+    def worker(self):
+        """Пока кружков нет, поток спит и ничего не занимает. Сразу работает только один раз: после установки."""
+        if not self.installed():
+            self.load()
+        while self.alive:
+            self.wake.wait()
+            self.wake.clear()
+            if not self.alive:
+                break
+            if not self.loaded:
+                self.load()
+            else:
+                self.prepare_sounds()  # на случай смены стиля
+            job, self.job = self.job, None
+            if job is None:
+                continue
+            try:
+                self.recognize(*job)
+                self.errors = 0
+            except Exception:
+                self.fail("распознавание")
+                self.errors += 1
+                if self.errors >= 3:  # модели перезагрузим на следующем кружке
+                    self.release_memory()
+                    self.loaded, self.errors = False, 0
+            finally:
+                job = None  # кадр не должен висеть в памяти, пока поток спит
+                self.busy = False
+        self.release_memory()
+
+    def release_memory(self):
+        """Модели и звуки не должны оставаться в памяти после выключения плагина."""
+        tracker, self.tracker = self.tracker, None
+        if tracker is not None:
+            for net in (tracker.palm, tracker.hand, getattr(tracker, "face_net", None)):
+                if net is not None:
+                    net.close()
+        self.sounds = {}
+
+    def installed(self):
+        try:
+            folder = self.folder()
+            return bool(self.get_setting("ready_shown", False)) and all(
+                os.path.exists(os.path.join(folder, name))
+                for name in ("libtensorflowlite_jni.so", "palm.tflite", "hand.tflite"))
+        except Exception:
+            return False
+
+    def load(self):
+        """Модели и звуки. При неудаче повторит на следующем кружке."""
+        for attempt in range(3):
+            try:
+                self.prepare()
+                break
+            except Exception:
+                if not self.alive:
+                    return
+                # повреждённые архивы скачиваем заново
+                for name in ("runtime.aar", "models.tgz"):
+                    try:
+                        os.remove(os.path.join(self.folder(), name))
+                    except OSError:
+                        pass
+                if attempt == 2:
+                    self.fail("скачивание моделей: проверьте интернет и перезапустите Exteragram")
+                    return
+                self.notify("Circle Reactions: не удалось скачать, повторяю…", True)
+                if self.stopped.wait(10):
+                    return
+        self.loaded = True
+        self.prepare_sounds()
+
+    def prepare_sounds(self):
+        """Звуки только выбранного стиля, считаются один раз."""
+        try:
+            if not self.get_setting("sounds", True):
+                self.sounds = {}
+                return
+            style = self.get_setting("style", 0)
+            self.sounds = {key: value for key, value in self.sounds.items() if key[0] == style}
+            for effect in DURATION:
+                if not self.alive:
+                    return
+                if (style, effect) not in self.sounds:
+                    self.sounds[style, effect] = SOUNDS[style](effect)
+        except Exception:
+            self.fail("звуки реакций")
+
+    def play(self, effect):
+        sound = self.sounds.get((self.get_setting("style", 0), effect))
+        if sound and self.get_setting("sounds", True):
+            self.playing.append([sound, 0])
+
+    def recognize(self, session, mode, roi, rgba, at):
+        floats = rgba_to_floats(rgba, TABLES)
+        result = self.tracker.process(mode, roi, floats)
+        if session != self.session or not self.recording:
+            return
+        fired = self.trigger.feed(result["effect"], at)
+        if fired:
+            self.effects = [e for e in self.effects if at - e["start"] < DURATION[e["name"]]][-1:]
+            self.effects.append(self.spawn(fired, result["anchor"]))
+            self.play(fired)
+
+    # ---------- запись ----------
+    def start_recording(self):
+        self.session = time.monotonic()
+        self.recording = True
+        self.gl_ready = False
+        self.last_stamp = None
+        self.gl_thread, self.last_frame_at, self.preview_failed = None, 0.0, False
+        self.seconds, self.frames, self.next_sample = 0.0, 0, 0
+        self.effects, self.sprites, self.playing = [], [], []
+        self.enabled = self.get_setting("enabled", True)
+        self.every = (3, 5, 8)[self.get_setting("rate", 0)]
+        self.style = self.get_setting("style", 0)
+        self.trigger = Trigger()
+        if self.tracker is not None:
+            self.tracker.reset()
+
+    def finish_recording(self):
+        self.recording = False
+        self.renderer = None
+        gl = self.gles
+        try:
+            if self.gl_ready:
+                self.gl_ready = False
+                gl.glDeleteProgram(self.program)
+                ids = [self.frame_tex, self.crop_tex] + list(self.textures.values())
+                gl.glDeleteTextures(len(ids), jarray(jint)(ids), 0)
+                gl.glDeleteFramebuffers(1, jarray(jint)([self.fbo]), 0)
+        except Exception:
+            pass
+        # между кружками ничего лишнего не держим
+        self.effects, self.sprites, self.playing, self.laser = [], [], [], None
+        self.textures, self.samples = {}, {}
+        self.pixels = self.quad = self.uv = self.sprite_uv = self.clip_uv = None
+
+    def on_release(self, param):
+        if self.renderer is not None and self.renderer == param.thisObject:
+            self.finish_recording()
+            self.renderer = None
+
+    def on_frame(self, param):
+        try:
+            started = time.perf_counter()
+            # на каждую запись приложение создаёт новый процессор: по нему и видно начало кружка
+            if self.renderer is None or self.renderer != param.thisObject:
+                self.start_recording()
+                self.renderer = param.thisObject
+            if not self.recording or not self.enabled:
+                return
+            stamp = int(param.args[0])  # время кадра от начала записи, нс
+            if self.last_stamp is not None and stamp > self.last_stamp:
+                self.seconds += (stamp - self.last_stamp) / 1e9
+            self.last_stamp = stamp
+            self.last_frame_at = started
+        except Exception:
+            self.recording = False
+            self.fail("обработка кадра")
+            return
+        self.process_frame()
+
+    def on_old_frame(self, param):
+        """Старая камера: кадр уже в кодировщике, аргумент: длительность кадра в нс."""
+        if not self.recording or not self.enabled:
+            return
+        try:
+            if param.hasThrowable() or not param.getResult():
+                return
+            self.seconds += int(param.args[0]) / 1e9
+        except Exception:
+            self.recording = False
+            self.fail("обработка кадра")
+            return
+        self.process_frame()
+
+    def process_frame(self):
+        try:
+            self.frames += 1
+            if self.frames == 1:
+                self.wake.set()  # начался кружок
+            gl = self.gles
+            if self.gl_ready:
+                self.check_size(gl)
+            else:
+                self.init_gl(gl)
+            # снимок берём до эффектов, чтобы они не мешали распознаванию
+            if (self.tracker is not None and not self.busy
+                    and self.frames >= self.next_sample):
+                self.next_sample = self.frames + self.every
+                self.grab(gl)
+            self.sprites = self.build_sprites()
+            self.draw_effects(gl, self.width)
+        except Exception:
+            self.recording = False
+            self.fail("обработка кадра")
+
+    def on_preview(self, param):
+        """Те же эффекты в предпросмотре: контекст GL общий, меняется только поверхность."""
+        if not self.recording or not self.gl_ready or self.preview_failed or not self.sprites:
+            return
+        # чужой поток = другой контекст GL; без свежих кадров запись уже остановлена, и эффект бы застыл
+        if threading.get_ident() != self.gl_thread or time.perf_counter() - self.last_frame_at > 0.5:
+            return
+        try:
+            if param.hasThrowable() or not self.enabled:
+                return
+            gl = self.gles
+            self.draw_effects(gl, self.viewport_size(gl)[0])
+        except Exception:
+            # сбой предпросмотра не должен мешать эффектам в самом видео
+            self.preview_failed = True
+            self.fail("предпросмотр")
+
+    # ---------- GL ----------
+    def new_texture(self, gl, target=None):
+        target = target or gl.GL_TEXTURE_2D
+        ids = jarray(jint)([0])
+        gl.glGenTextures(1, ids, 0)
+        gl.glBindTexture(target, ids[0])
+        for name, value in ((gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR), (gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR),
+                            (gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE), (gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)):
+            gl.glTexParameteri(target, name, value)
+        return ids[0]
+
+    def float_buffer(self, values):
+        order = jclass("java.nio.ByteOrder").nativeOrder()
+        buf = jclass("java.nio.ByteBuffer").allocateDirect(len(values) * 4).order(order).asFloatBuffer()
+        buf.put(jarray(jfloat)(values))
+        buf.position(0)
+        return buf
+
+    def viewport_size(self, gl):
+        viewport = jarray(jint)([0, 0, 0, 0])
+        gl.glGetIntegerv(gl.GL_VIEWPORT, viewport, 0)
+        return viewport[2], viewport[3]
+
+    def check_size(self, gl):
+        """Размер кадра кодировщика может поменяться посреди записи."""
+        size = self.viewport_size(gl)
+        if size != (self.width, self.height):
+            self.width, self.height = size
+            gl.glActiveTexture(gl.GL_TEXTURE0)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.frame_tex)
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA, self.width, self.height, 0,
+                            gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+
+    def attrib_enabled(self, gl, index):
+        value = jarray(jint)([0])
+        gl.glGetVertexAttribiv(index, gl.GL_VERTEX_ATTRIB_ARRAY_ENABLED, value, 0)
+        return bool(value[0])
+
+    def build_program(self, gl, vertex, fragment, same_attribs=False):
+        program = gl.glCreateProgram()
+        for kind, source in ((gl.GL_VERTEX_SHADER, vertex), (gl.GL_FRAGMENT_SHADER, fragment)):
+            shader = gl.glCreateShader(kind)
+            gl.glShaderSource(shader, source)
+            gl.glCompileShader(shader)
+            gl.glAttachShader(program, shader)
+            gl.glDeleteShader(shader)
+        if same_attribs:
+            gl.glBindAttribLocation(program, self.a_pos, "aPos")
+            gl.glBindAttribLocation(program, self.a_uv, "aUv")
+        gl.glLinkProgram(program)
+        status = jarray(jint)([0])
+        gl.glGetProgramiv(program, gl.GL_LINK_STATUS, status, 0)
+        if not status[0]:
+            raise RuntimeError("шейдер: %s" % gl.glGetProgramInfoLog(program))
+        return program
+
+    def init_gl(self, gl):
+        self.width, self.height = self.viewport_size(gl)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+
+        self.program = self.build_program(gl, VERTEX, FRAGMENT)
+        self.a_pos = gl.glGetAttribLocation(self.program, "aPos")
+        self.a_uv = gl.glGetAttribLocation(self.program, "aUv")
+        # приложение включает свои атрибуты один раз при запуске: выключать за собой можно только чужие для него
+        self.own_attribs = [i for i in (self.a_pos, self.a_uv) if not self.attrib_enabled(gl, i)]
+        self.u_place = gl.glGetUniformLocation(self.program, "uPlace")
+        for name in ("uAngle", "uColor", "uMode", "uShape", "uMorph", "uSoft", "uRatio", "uTex", "uNoise"):
+            setattr(self, name, gl.glGetUniformLocation(self.program, name))
+        self.quad = self.float_buffer([-1, -1, 1, -1, -1, 1, 1, 1])
+        self.uv = self.float_buffer([0.0] * 8)
+        self.samples = {}
+        self.sprite_uv = self.float_buffer([0, 1, 1, 1, 0, 0, 1, 0])
+
+        # копия готового кадра и маленькая поверхность, из которой читает распознавание
+        self.frame_tex = self.new_texture(gl)
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA, self.width, self.height, 0,
+                        gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None)
+        self.crop_tex = self.new_texture(gl)
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA, HAND_SIZE, HAND_SIZE, 0,
+                        gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None)
+        ids = jarray(jint)([0])
+        gl.glGenFramebuffers(1, ids, 0)
+        self.fbo = ids[0]
+        self.pixels = jclass("java.nio.ByteBuffer").allocateDirect(HAND_SIZE * HAND_SIZE * 4)
+
+        Bitmap = jclass("android.graphics.Bitmap")
+        Path = jclass("android.graphics.Path")
+        self.textures = {}
+        for name, data in ICONS.items():
+            path = Path()
+            for op in parse_path(data):
+                if op[0] == "M":
+                    path.moveTo(*op[1:])
+                elif op[0] == "L":
+                    path.lineTo(*op[1:])
+                elif op[0] == "C":
+                    path.cubicTo(*op[1:])
+                else:
+                    path.close()
+            bitmap = Bitmap.createBitmap(192, 192, jclass("android.graphics.Bitmap$Config").ARGB_8888)
+            canvas = jclass("android.graphics.Canvas")(bitmap)
+            canvas.scale(8.0, 8.0)  # значки нарисованы в сетке 24x24
+            paint = jclass("android.graphics.Paint")(1)
+            canvas.drawPath(path, paint)
+            self.textures[name] = self.new_texture(gl)
+            jclass("android.opengl.GLUtils").texImage2D(gl.GL_TEXTURE_2D, 0, bitmap, 0)
+            bitmap.recycle()
+        # шум для облаков и дымки (степень двойки, чтобы повторялся)
+        noise = jclass("java.nio.ByteBuffer").allocateDirect(256 * 256 * 4)
+        noise.put(jarray(jbyte)(os.urandom(256 * 256 * 4)))
+        noise.position(0)
+        self.textures["noise"] = self.new_texture(gl)
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT)
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA, 256, 256, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, noise)
+        self.textures["back"], self.back_size = self.new_texture(gl), None
+        gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+        self.gl_thread = threading.get_ident()
+        self.gl_ready = True
+
+    def begin(self, gl, uv, program=None, tex=None):
+        gl.glUseProgram(program or self.program)
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+        if program is None:
+            gl.glActiveTexture(gl.GL_TEXTURE1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.textures["noise"])
+            gl.glUniform1i(self.uNoise, 1)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        gl.glUniform1i(self.uTex if tex is None else tex, 0)
+        gl.glEnableVertexAttribArray(self.a_pos)
+        gl.glEnableVertexAttribArray(self.a_uv)
+        gl.glVertexAttribPointer(self.a_pos, 2, gl.GL_FLOAT, False, 8, self.quad)
+        gl.glVertexAttribPointer(self.a_uv, 2, gl.GL_FLOAT, False, 8, uv)
+
+    def end(self, gl):
+        for index in self.own_attribs:
+            gl.glDisableVertexAttribArray(index)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+        gl.glUseProgram(0)
+
+    def grab(self, gl):
+        tracker = self.tracker
+        if tracker is None:
+            return
+        mode, roi, size = tracker.request()
+        blend = gl.glIsEnabled(gl.GL_BLEND)
+        gl.glDisable(gl.GL_BLEND)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.frame_tex)
+        gl.glCopyTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, 0, 0, self.width, self.height)
+        # первая строка glReadPixels должна быть верхом вырезанного квадрата
+        uv = []
+        for u, v in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            x, y = crop_point(roi, u, v)
+            uv += [x, 1.0 - y]
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.fbo)
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.crop_tex, 0)
+        gl.glViewport(0, 0, size, size)
+        self.uv.put(jarray(jfloat)(uv))
+        self.uv.position(0)
+        data = self.samples.get(size)
+        if data is None:
+            data = self.samples[size] = jarray(jbyte)(size * size * 4)
+        self.begin(gl, self.uv)
+        try:
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.frame_tex)
+            gl.glUniform4f(self.u_place, 0.0, 0.0, 1.0, 1.0)
+            gl.glUniform1f(self.uAngle, 0.0)
+            gl.glUniform1f(self.uMode, 5.0)
+            gl.glDrawArrays(gl.GL_TRIANGLE_STRIP, 0, 4)
+            self.pixels.position(0)
+            gl.glReadPixels(0, 0, size, size, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, self.pixels)
+            self.pixels.position(0)
+            self.pixels.get(data)
+        finally:
+            self.end(gl)
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0)
+            gl.glViewport(0, 0, self.width, self.height)
+            if blend:
+                gl.glEnable(gl.GL_BLEND)
+        self.busy = True
+        self.job = (self.session, mode, roi, bytes(data), self.seconds)
+        self.wake.set()
+
+    def spawn(self, effect, anchor):
+        return {"name": effect, "style": self.get_setting("style", 0), "start": self.seconds, "seed": random.randrange(1 << 30), "anchor": anchor}
+
+    def copy_backdrop(self, gl):
+        """Снимок того, что уже нарисовано на поверхности: его преломляет жидкое стекло."""
+        size = self.viewport_size(gl)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.textures["back"])
+        if size != self.back_size:
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA, size[0], size[1], 0,
+                            gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None)
+            self.back_size = size
+        gl.glCopyTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, 0, 0, size[0], size[1])
+
+    def build_sprites(self):
+        sprites = []
+        for e in list(self.effects):
+            age = self.seconds - e["start"]
+            if age < DURATION[e["name"]]:
+                sprites += SCENES[e["style"]](e["name"], age, e["seed"], e["anchor"])
+        return sprites
+
+    def draw_effects(self, gl, width):
+        sprites = self.sprites
+        if not sprites:
+            return
+        blend = gl.glIsEnabled(gl.GL_BLEND)
+        gl.glEnable(gl.GL_BLEND)
+        gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA)
+        self.begin(gl, self.sprite_uv)
+        try:
+            last_mode, last_icon, copied = None, None, False
+            for mode, icon, x, y, sx, sy, angle, color, alpha, shape, morph in sprites:
+                if alpha <= 0.004 or sx <= 0.002 or sy <= 0.001 or abs(x) - sx - sy > 1.0 or abs(y) - sx - sy > 1.0:
+                    continue
+                if mode == LIQUID and not copied:
+                    self.copy_backdrop(gl)
+                    copied, last_icon = True, None
+                if icon and icon != last_icon:
+                    gl.glBindTexture(gl.GL_TEXTURE_2D, self.textures[icon])
+                    last_icon = icon
+                if mode != last_mode:
+                    gl.glUniform1f(self.uMode, float(mode))
+                    last_mode = mode
+                gl.glUniform4f(self.u_place, x, y, sx, sy)
+                gl.glUniform1f(self.uAngle, angle)
+                gl.glUniform4f(self.uColor, color[0], color[1], color[2], alpha)
+                # остальные параметры нужны только некоторым режимам
+                if mode in (SHAPE, LIQUID, CLOUD, BEAM, FOIL):
+                    gl.glUniform4f(self.uShape, *shape)
+                    gl.glUniform1f(self.uMorph, morph)
+                if mode in (PILL, CLOUD):
+                    gl.glUniform1f(self.uRatio, max(1.0, sx / sy))
+                if mode in (SHAPE, PILL, RING, LIQUID, LATEX):
+                    gl.glUniform1f(self.uSoft, min(0.5, 2.5 / (min(sx, sy) * width / 2 + 1)))
+                gl.glDrawArrays(gl.GL_TRIANGLE_STRIP, 0, 4)
+        finally:
+            self.end(gl)
+            gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+            if not blend:
+                gl.glDisable(gl.GL_BLEND)
+
+    # ---------- настройки ----------
+    def create_settings(self):
+        return [
+            Header(text="Circle Reactions"),
+            Switch(key="enabled", text="Реакции в кружках", default=True),
+            Selector(key="style", text="Стиль реакций", default=0,
+                     items=["Material 3 Expressive", "iOS-стиль (реалистичный)"]),
+            Switch(key="sounds", text="Звуки реакций", default=True),
+            Header(text="Жесты"),
+            Text(text="👍 / 👎 — пузырь с реакцией"),
+            Text(text="✌️ — шарики, ✌️✌️ — конфетти"),
+            Text(text="👍👍 — фейерверк, 👎👎 — дождь"),
+            Text(text="🤘🤘 — лазеры, сердце двумя руками — сердечки"),
+            Selector(key="rate", text="Как часто смотреть", default=0,
+                     items=["Каждый 3-й кадр", "Каждый 5-й кадр", "Каждый 8-й кадр"]),
+        ]
