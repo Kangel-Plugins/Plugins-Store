@@ -1,0 +1,2261 @@
+import gzip
+import hashlib
+import hmac
+import os
+import random
+import shutil
+import struct
+import tarfile
+import tempfile
+import time
+import zipfile
+import zlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Deque, Dict, List, Optional
+
+from android.graphics import Bitmap, BitmapFactory, Canvas, Color, Matrix
+from android.graphics.pdf import PdfDocument
+from android.media import ExifInterface
+from android.graphics.drawable import GradientDrawable
+from android.os import Build
+from android.text import InputType, TextWatcher
+from android.view import Gravity, View
+from android.widget import CheckBox, EditText, LinearLayout, PopupWindow, ScrollView, TextView
+from java import dynamic_proxy
+from java.util import Locale
+from android_utils import R, run_on_ui_thread
+from hook_utils import find_class, get_private_field
+from base_plugin import BasePlugin, HookResult, HookStrategy, MenuItemData, MenuItemType, MethodHook
+from client_utils import (
+    get_last_fragment,
+    get_send_messages_helper,
+    send_document,
+)
+from java.io import FileOutputStream
+from org.telegram.messenger import AndroidUtilities, ApplicationLoader, FileLoader, LocaleController
+from org.telegram.messenger import R as TgR
+from org.telegram.ui.ActionBar import Theme
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Selector, Switch
+
+__id__ = "file_format_changer"
+__name__ = "File Format Changer"
+__description__ = (
+    "Конвертация (PNG/JPG/WEBP/PDF), переименование и смена расширения файла прямо перед отправкой. "
+    "Распаковка ZIP/TAR/GZ перед отправкой. Вызов зажатием кнопки отправки, из меню чата или при каждой отправке.\n\n"
+    "Convert (PNG/JPG/WEBP/PDF), rename or change a file extension right before sending. "
+    "Unpack ZIP/TAR/GZ before sending. Triggered by long-pressing Send, from the chat menu or on every send."
+)
+__author__ = "@wihikk | claude, gemini"
+__version__ = "1.11.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=13.1.1"
+__min_version__ = "13.1.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["tools", "media"]
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".3gp"}
+VOICE_EXTS = {".ogg", ".opus"}
+
+BYPASS_TTL = 15.0  # сек: окно, в котором повторная отправка не перехватывается
+TEMP_TTL = 24 * 3600  # сек: через сколько удалять старые временные файлы
+DIALOG_WATCHDOG = 90.0  # сек: страховка очереди диалогов от зависания
+INVALID_EXT_CHARS = set('/\\:*?"<>| \t\r\n')
+
+MODE_MENU = 0  # диалог только после нажатия кнопки в меню ⋮ (по умолчанию)
+MODE_ALWAYS = 1  # диалог при каждой отправке файла
+ARM_TTL = 120.0  # сек: сколько ждём файл после нажатия кнопки в меню
+ALBUM_TAIL = 5.0  # сек: одиночный «хвост» большой пачки файлов после альбома
+BATCH_DONE_MS = 300  # альбом завершён
+BATCH_NEXT_MS = 4000  # ждём следующий альбом после полного (10 файлов)
+BATCH_TIMEOUT_MS = 15000  # последний элемент альбома так и не пришёл
+
+ARCHIVE_EXTS = {".zip", ".cbz", ".tar", ".tgz", ".tbz2", ".txz", ".gz", ".bz2", ".xz"}
+NATIVE_ONLY_EXTS = {".rar", ".7z"}  # без нативных библиотек не распаковать
+MAX_UNPACK_FILES = 50  # больше — это уже флуд в чат
+MAX_UNPACK_BYTES = 500 * 1024 * 1024  # защита от «zip-бомб»
+FREE_SPACE_RESERVE = 50 * 1024 * 1024
+UNPACK_WATCHDOG = 600.0  # сек: сколько очередь диалогов ждёт распаковку
+NAME_BYTES = 150  # имя файла в Android ограничено 255 байтами, а не символами
+# Поля исходного сообщения, которые send_document сам не переносит
+CARRY_FIELDS = (
+    "replyToMsg",
+    "replyToTopMsg",
+    "replyToStoryItem",
+    "replyQuote",
+    "sendMessageChatArguments",
+    "monoForumPeer",
+    "suggestionParams",
+    "scheduleDate",
+    "scheduleRepeatPeriod",
+    "effect_id",
+    "payStars",
+    "invert_media",
+)
+MAX_PIXELS = 4096 * 4096  # больше этого картинку декодируем уменьшенной (inSampleSize)
+
+STRINGS = {
+    "ru": {
+        "header": "Основные настройки",
+        "long_press": "Меню отправки",
+        "long_press_sub": "Пункт «Выбрать формат» при зажатии кнопки отправки",
+        "long_press_item": "Выбрать формат",
+        "press_send": "Теперь нажмите обычную кнопку отправки",
+        "pass_title": "Пароль от архива",
+        "pass_prompt": "Введите пароль от архива «{name}»",
+        "pass_hint": "Пароль",
+        "pass_show": "Показать пароль",
+        "pass_wrong": "Неверный пароль, попробуйте ещё раз",
+        "pass_empty": "Введите пароль",
+        "back": "Назад",
+        "unpack_btn": "Распаковать",
+        "unpacking": "Распаковываю…",
+        "unpacked_info": "Файлов: {n}  ·  {size}",
+        "skipped_empty": "Пустые файлы пропущены: {n}",
+        "flat_note": "Файлы отправятся по отдельности, папки не сохраняются",
+        "toggle_all": "Выбрать всё / снять всё",
+        "send_archive": "Отправить архив целиком",
+        "send_n": "Отправить ({n})",
+        "nothing_selected": "Не выбрано ни одного файла",
+        "unpack_too_many": "В архиве больше {n} файлов — отправьте его целиком",
+        "unpack_too_big": "Содержимое слишком большое (лимит {mb} МБ) или мало места",
+        "unpack_method": "Этот способ сжатия ZIP не поддерживается",
+        "unpack_broken": "Не удалось распаковать: файл повреждён или это не архив",
+        "unpack_empty": "В архиве нет файлов для отправки",
+        "no_rar": "RAR и 7z распаковать нельзя: для них нужны нативные библиотеки",
+        "opt_original_album": "Как есть (альбом сохранится)",
+        "opt_as_doc_photo": "Отправить файлом",
+        "batch_info": "Файлов в альбоме: {n}  ·  {size}",
+        "name_label_batch": "Общее имя (необязательно)",
+        "name_hint_batch": "Пусто — имена не изменятся",
+        "preview_batch": "Будет отправлено файлов: {n}",
+        "preview_skip": "Из них без изменений (видео, спойлеры и пр.): {n}",
+        "keep_album": "Альбом отправится без изменений",
+        "warn_split": "Альбом сохранится, но уйдёт файлами (без сжатия)",
+        "split_photos": "Фото будут отправлены по отдельности",
+        "split_files": "Файлы будут отправлены по отдельности",
+        "photo_note": "Фото из галереи уже сжато Telegram. Для оригинального качества прикрепите его как файл",
+        "cancelled": "Отправка отменена — ничего не отправлено",
+        "video_skip": "Видео из галереи отправлено без изменений",
+        "protected": "Самоуничтожающееся или скрытое медиа отправлено без изменений",
+        "failed_n": "Не удалось отправить файлов: {n}",
+        "mode": "Вызов окна",
+        "mode_menu": "По кнопке",
+        "mode_always": "Всегда",
+        "only_docs": "Только документы",
+        "only_docs_sub": "Не спрашивать про фото и видео в режиме «Всегда»",
+        "remember": "Помнить выбор",
+        "remember_sub": "Заранее выбран прошлый формат",
+        "quality": "Качество JPG",
+        "q100": "100%",
+        "q92": "92%",
+        "q80": "80%",
+        "about": "Окно вызывается зажатием кнопки отправки или из меню чата. Качество действует для JPG и WEBP: 100% максимум, 92% оптимально, 80% меньше вес. Альбомы без вызова окна отправляются без изменений.",
+        "menu_item": "Выбрать формат",
+        "armed": "Теперь прикрепите файл или альбом в этот чат",
+        "disarmed": "Выбор формата отменён",
+        "opt_original": "Как есть ({ext})",
+        "no_ext": "без расширения",
+        "opt_convert": "Конвертировать в {fmt}",
+        "opt_as_doc": "Отправить файлом (без сжатия)",
+        "opt_rename": "Переименовать в .{ext}",
+        "opt_custom": "Своё расширение…",
+        "name_label": "Имя файла (без расширения)",
+        "name_hint": "Имя файла",
+        "format_label": "Формат",
+        "custom_label": "Своё расширение",
+        "custom_hint": "Например: png, pdf, zip, txt, bin",
+        "cancel": "Отмена",
+        "send": "Отправить",
+        "title": "Отправка файла",
+        "need_ext": "Введите расширение",
+        "bad_ext": "Недопустимое расширение",
+        "prefix_doc": "Файлом: ",
+        "prefix_send": "Будет отправлено: ",
+        "mb": "МБ",
+        "kb": "КБ",
+        "err_read": "Не удалось прочитать изображение — файл не отправлен",
+        "err_convert": "Ошибка конвертации — файл не отправлен",
+        "err_prepare": "Не удалось подготовить файл — он не отправлен",
+        "err_storage": "Нет доступа к общей памяти — файл не отправлен",
+        "unsupported": "Это нельзя переделать — отправлено без изменений",
+        "downscaled": "Изображение очень большое — уменьшено до {w}×{h}",
+    },
+    "en": {
+        "header": "General",
+        "long_press": "Send menu",
+        "long_press_sub": "“Choose format” when you long-press Send",
+        "long_press_item": "Choose format",
+        "press_send": "Now tap the regular Send button",
+        "pass_title": "Archive password",
+        "pass_prompt": "Enter the password for “{name}”",
+        "pass_hint": "Password",
+        "pass_show": "Show password",
+        "pass_wrong": "Wrong password, try again",
+        "pass_empty": "Enter the password",
+        "back": "Back",
+        "unpack_btn": "Unpack",
+        "unpacking": "Unpacking…",
+        "unpacked_info": "Files: {n}  ·  {size}",
+        "skipped_empty": "Empty files skipped: {n}",
+        "flat_note": "Files will be sent separately, folders are not kept",
+        "toggle_all": "Select all / none",
+        "send_archive": "Send the archive itself",
+        "send_n": "Send ({n})",
+        "nothing_selected": "No files selected",
+        "unpack_too_many": "More than {n} files in the archive — send it as is",
+        "unpack_too_big": "Contents are too large (limit {mb} MB) or not enough space",
+        "unpack_method": "This ZIP compression method is not supported",
+        "unpack_broken": "Could not unpack: the file is damaged or not an archive",
+        "unpack_empty": "There are no files to send in the archive",
+        "no_rar": "RAR and 7z cannot be unpacked: they require native libraries",
+        "opt_original_album": "Keep as is (album stays grouped)",
+        "opt_as_doc_photo": "Send as file",
+        "batch_info": "Files in album: {n}  ·  {size}",
+        "name_label_batch": "Common name (optional)",
+        "name_hint_batch": "Empty — names stay unchanged",
+        "preview_batch": "Files to be sent: {n}",
+        "preview_skip": "Sent unchanged (videos, spoilers etc.): {n}",
+        "keep_album": "The album will be sent unchanged",
+        "warn_split": "The album stays grouped, sent as files (uncompressed)",
+        "split_photos": "Photos will be sent separately",
+        "split_files": "Files will be sent separately",
+        "photo_note": "Gallery photos are already compressed by Telegram. Attach as a file to keep original quality",
+        "cancelled": "Sending cancelled — nothing was sent",
+        "video_skip": "Gallery video sent unchanged",
+        "protected": "Self-destructing or hidden media sent unchanged",
+        "failed_n": "Files that could not be sent: {n}",
+        "mode": "Show dialog",
+        "mode_menu": "On demand",
+        "mode_always": "Always",
+        "only_docs": "Documents only",
+        "only_docs_sub": "Skip photos and videos in “Always” mode",
+        "remember": "Remember choice",
+        "remember_sub": "Preselect the last used format",
+        "quality": "JPG quality",
+        "q100": "100%",
+        "q92": "92%",
+        "q80": "80%",
+        "about": "Open the dialog by long-pressing Send or from the chat menu. Quality applies to JPG and WEBP: 100% is maximum, 92% optimal, 80% smaller. Albums are sent unchanged unless you ask.",
+        "menu_item": "Choose format",
+        "armed": "Now attach a file or an album in this chat",
+        "disarmed": "Format choice cancelled",
+        "opt_original": "Keep as is ({ext})",
+        "no_ext": "no extension",
+        "opt_convert": "Convert to {fmt}",
+        "opt_as_doc": "Send as file (uncompressed)",
+        "opt_rename": "Rename to .{ext}",
+        "opt_custom": "Custom extension…",
+        "name_label": "File name (without extension)",
+        "name_hint": "File name",
+        "format_label": "Format",
+        "custom_label": "Custom extension",
+        "custom_hint": "E.g. png, pdf, zip, txt, bin",
+        "cancel": "Cancel",
+        "send": "Send",
+        "title": "Send file",
+        "need_ext": "Enter an extension",
+        "bad_ext": "Invalid extension",
+        "prefix_doc": "As file: ",
+        "prefix_send": "Will be sent: ",
+        "mb": "MB",
+        "kb": "KB",
+        "err_read": "Could not read the image — file not sent",
+        "err_convert": "Conversion failed — file not sent",
+        "err_prepare": "Could not prepare the file — it was not sent",
+        "err_storage": "Shared storage is unavailable — file not sent",
+        "unsupported": "This can't be converted — sent unchanged",
+        "downscaled": "Image is very large — downscaled to {w}×{h}",
+    },
+}
+
+
+def _lang() -> str:
+    """Язык интерфейса Telegram (а не только системы)."""
+    try:
+        return str(LocaleController.getInstance().getCurrentLocale().getLanguage())
+    except Exception:
+        try:
+            return str(Locale.getDefault().getLanguage())
+        except Exception:
+            return "en"
+
+
+def tr(key: str, **kwargs) -> str:
+    text = STRINGS["ru" if _lang().startswith("ru") else "en"][key]
+    return text.format(**kwargs) if kwargs else text
+
+# EXIF-ориентация -> последовательность операций ("r" поворот, "s" отражение)
+EXIF_OPS = {
+    2: [("s", (-1.0, 1.0))],
+    3: [("r", 180.0)],
+    4: [("r", 180.0), ("s", (-1.0, 1.0))],
+    5: [("r", 90.0), ("s", (-1.0, 1.0))],
+    6: [("r", 90.0)],
+    7: [("r", 270.0), ("s", (-1.0, 1.0))],
+    8: [("r", 270.0)],
+}
+
+
+TO_EXT = {"to_png": ".png", "to_jpg": ".jpg", "to_webp": ".webp", "to_pdf": ".pdf"}
+BAD_NAME_CHARS = set('/\\:*?"<>|\r\n\t')
+
+
+def _cut_utf8(text: str, limit: int) -> str:
+    return text.encode("utf-8", "ignore")[:limit].decode("utf-8", "ignore")
+
+
+def _clean_stem(raw: str) -> str:
+    s = "".join(ch for ch in (raw or "") if ch not in BAD_NAME_CHARS).strip().strip(".")
+    return _cut_utf8(s, NAME_BYTES).strip()
+
+
+def _is_internal(path: str) -> bool:
+    """Файлы из внутренней памяти приложения Telegram отказывается загружать."""
+    real = os.path.realpath(path)
+    return real.startswith(("/data/data/", "/data/user/"))
+
+
+def _notify_of(params: Any) -> bool:
+    """Поле notify пересекается с Java-методом Object.notify(), читаем через рефлексию."""
+    try:
+        return bool(params.getClass().getField("notify").getBoolean(params))
+    except Exception:
+        return True
+
+
+def _document_name(document: Any) -> str:
+    """Настоящее имя файла: у картинок путь ведёт на копию cleaned_<имя>."""
+    try:
+        attributes = document.attributes
+        for index in range(attributes.size()):
+            name = getattr(attributes.get(index), "file_name", None)
+            if name:
+                return str(name)
+    except Exception:
+        pass
+    return ""
+
+
+class UnpackError(Exception):
+    def __init__(self, key: str, **kwargs):
+        super().__init__(key)
+        self.key = key
+        self.kwargs = kwargs
+
+
+def _is_junk(name: str) -> bool:
+    parts = name.replace("\\", "/").split("/")
+    return "__MACOSX" in parts or parts[-1] in {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _safe_name(raw: str, used: set) -> str:
+    """Только имя файла без путей (защита от ../), без повторов."""
+    name = raw.replace("\\", "/").rstrip("/").split("/")[-1]
+    name = "".join(ch for ch in name if ch not in BAD_NAME_CHARS and ord(ch) >= 32).strip()
+    if name in ("", ".", ".."):
+        name = "file"
+    stem, ext = os.path.splitext(name)
+    stem, ext = _cut_utf8(stem, NAME_BYTES), _cut_utf8(ext, 20)
+    result, number = stem + ext, 2
+    while result.lower() in used:
+        result = f"{stem}_{number}{ext}"
+        number += 1
+    used.add(result.lower())
+    return result
+
+
+def _zip_name(info: Any, russian: bool) -> str:
+    """Старые архиваторы Windows пишут русские имена в cp866 без пометки о кодировке."""
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        raw = info.filename.encode("cp437")
+    except UnicodeError:
+        return info.filename
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:
+        return raw.decode("cp866", "replace") if russian else info.filename
+
+
+def _password_bytes(password: str) -> List[bytes]:
+    """UTF-8, а для русских паролей из старых архиваторов Windows ещё и cp866."""
+    result = [password.encode("utf-8")]
+    try:
+        legacy = password.encode("cp866")
+        if legacy != result[0]:
+            result.append(legacy)
+    except UnicodeError:
+        pass
+    return result
+
+
+def _aes_ecb(key: bytes) -> Any:
+    """AES берём из Android (javax.crypto): на чистом Python он слишком медленный."""
+    from javax.crypto import Cipher
+    from javax.crypto.spec import SecretKeySpec
+
+    cipher = Cipher.getInstance("AES/ECB/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
+    return cipher
+
+
+class _AesEntry:
+    """Файл из ZIP с AES-шифрованием (WinZip AE-1/AE-2), который не умеет zipfile."""
+
+    CHUNK = 64 * 1024
+
+    def __init__(self, path: str, info: Any, passwords: List[bytes]):
+        extra, strength, method = info.extra, 0, None
+        while len(extra) >= 4:
+            tag, length = struct.unpack("<HH", extra[:4])
+            if tag == 0x9901 and length >= 7:
+                _, _, strength, method = struct.unpack("<H2sBH", extra[4:11])
+            extra = extra[4 + length :]
+        if strength not in (1, 2, 3) or method not in (0, 8):
+            raise UnpackError("unpack_method")
+        key_len, salt_len = 8 * (strength + 1), 4 * (strength + 1)
+        self.file = open(path, "rb")
+        try:
+            self.file.seek(info.header_offset)
+            header = self.file.read(30)
+            if header[:4] != b"PK\x03\x04":
+                raise UnpackError("unpack_broken")
+            self.file.seek(sum(struct.unpack("<HH", header[26:30])), 1)
+            salt = self.file.read(salt_len)
+            verifier = self.file.read(2)
+            for password in passwords:
+                keys = hashlib.pbkdf2_hmac("sha1", password, salt, 1000, 2 * key_len + 2)
+                if keys[-2:] == verifier:
+                    break
+            else:
+                raise UnpackError("wrong_password")
+            self.cipher = _aes_ecb(keys[:key_len])
+        except Exception:
+            self.file.close()
+            raise
+        self.mac = hmac.new(keys[key_len : 2 * key_len], digestmod=hashlib.sha1)
+        self.left = info.compress_size - salt_len - 2 - 10
+        self.counter = 1
+        self.inflate = zlib.decompressobj(-15) if method == 8 else None
+
+    def _decrypt_chunk(self) -> bytes:
+        data = self.file.read(min(self.CHUNK, self.left))
+        if not data:
+            raise UnpackError("unpack_broken")
+        self.left -= len(data)
+        self.mac.update(data)
+        blocks = (len(data) + 15) // 16
+        counters = b"".join(
+            n.to_bytes(16, "little") for n in range(self.counter, self.counter + blocks)
+        )
+        self.counter += blocks
+        stream = bytes(self.cipher.doFinal(counters))[: len(data)]
+        plain = int.from_bytes(data, "little") ^ int.from_bytes(stream, "little")
+        return plain.to_bytes(len(data), "little")
+
+    def read(self, size: int) -> bytes:
+        while True:
+            if self.inflate is None:
+                if self.left > 0:
+                    return self._decrypt_chunk()
+            elif not self.inflate.eof:
+                tail = self.inflate.unconsumed_tail
+                if not tail and self.left > 0:
+                    tail = self._decrypt_chunk()
+                out = self.inflate.decompress(tail, size)
+                if out:
+                    return out
+                if self.inflate.unconsumed_tail or self.left > 0:
+                    continue
+                if not self.inflate.eof:
+                    raise UnpackError("unpack_broken")
+            while self.left > 0:
+                self._decrypt_chunk()
+            if self.file.read(10) != self.mac.digest()[:10]:
+                raise UnpackError("unpack_broken")
+            self.file.seek(-10, 1)  # повторный read() должен снова вернуть b""
+            return b""
+
+    def close(self):
+        self.file.close()
+
+
+class _Unpacker:
+    """Складывает файлы из архивов в одну папку, следя за общими лимитами."""
+
+    def __init__(self, out_dir: str):
+        self.out_dir = out_dir
+        free = shutil.disk_usage(out_dir).free - FREE_SPACE_RESERVE
+        self.budget = max(0, min(MAX_UNPACK_BYTES, free))
+        self.files: List[tuple] = []  # (путь, имя, размер)
+        self.used: set = set()
+        self.empty = 0
+        self.seen = 0
+
+    def _too_big(self) -> UnpackError:
+        return UnpackError("unpack_too_big", mb=MAX_UNPACK_BYTES // (1024 * 1024))
+
+    def add(self, name: str, source: Any, declared: int = 0):
+        self.seen += 1
+        if self.seen > MAX_UNPACK_FILES:
+            raise UnpackError("unpack_too_many", n=MAX_UNPACK_FILES)
+        if declared > self.budget:
+            raise self._too_big()
+        name = _safe_name(name, self.used)
+        out_path = os.path.join(self.out_dir, name)
+        size = 0
+        with open(out_path, "wb") as out:
+            while True:
+                chunk = source.read(256 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > self.budget:  # заголовку архива не доверяем
+                    raise self._too_big()
+                out.write(chunk)
+        if size == 0:  # Telegram не принимает пустые файлы
+            os.remove(out_path)
+            self.empty += 1
+            return
+        self.budget -= size
+        self.files.append((out_path, name, size))
+
+    def unpack(self, path: str, ext: str, russian: bool, password: Optional[str] = None):
+        if ext in (".zip", ".cbz"):
+            self._unzip(path, russian, password)
+            return
+        try:
+            archive = tarfile.open(path, "r:*")
+        except tarfile.ReadError:
+            if ext not in (".gz", ".bz2", ".xz"):
+                raise
+            self._decompress(path, ext)  # одиночный сжатый файл, не tar
+            return
+        with archive:
+            for member in archive:
+                # только обычные файлы: ссылки и устройства пропускаем
+                if member.isfile() and not _is_junk(member.name):
+                    self.add(member.name, archive.extractfile(member), member.size)
+
+    def _unzip(self, path: str, russian: bool, password: Optional[str]):
+        with zipfile.ZipFile(path) as archive:
+            entries = []
+            for info in archive.infolist():
+                name = _zip_name(info, russian)
+                if not info.is_dir() and not _is_junk(name):
+                    entries.append((info, name))
+            if len(entries) + self.seen > MAX_UNPACK_FILES:
+                raise UnpackError("unpack_too_many", n=MAX_UNPACK_FILES)
+            if not password and any(info.flag_bits & 0x1 for info, _ in entries):
+                raise UnpackError("need_password")
+            for info, name in entries:
+                if info.flag_bits & 0x40:  # «strong encryption» PKWARE
+                    raise UnpackError("unpack_method")
+                encrypted = bool(info.flag_bits & 0x1)
+                try:
+                    if not encrypted:
+                        source = archive.open(info)
+                    elif info.compress_type == 99:
+                        source = _AesEntry(path, info, _password_bytes(password))
+                    else:
+                        source = self._open_zipcrypto(archive, info, password)
+                    try:
+                        self.add(name, source, info.file_size)
+                    finally:
+                        source.close()
+                except NotImplementedError:
+                    raise UnpackError("unpack_method")
+                except (zipfile.BadZipFile, zlib.error):
+                    # у ZipCrypto неверный пароль иногда всплывает только при чтении
+                    if encrypted and info.compress_type != 99:
+                        raise UnpackError("wrong_password")
+                    raise
+
+    @staticmethod
+    def _open_zipcrypto(archive: Any, info: Any, password: str) -> Any:
+        for candidate in _password_bytes(password):
+            try:
+                return archive.open(info, pwd=candidate)
+            except RuntimeError:
+                pass
+        raise UnpackError("wrong_password")
+
+    def _decompress(self, path: str, ext: str):
+        if ext == ".gz":
+            opener = gzip.open
+        elif ext == ".bz2":
+            import bz2
+
+            opener = bz2.open
+        else:
+            import lzma
+
+            opener = lzma.open
+        with opener(path, "rb") as source:
+            self.add(os.path.basename(path)[: -len(ext)], source)
+
+
+def _fmt_size(num: int) -> str:
+    if num >= 1024 * 1024:
+        value = f"{num / (1024 * 1024):.1f}"
+        if _lang().startswith("ru"):
+            value = value.replace(".", ",")
+        return f"{value} {tr('mb')}"
+    return f"{max(1, num // 1024)} {tr('kb')}"
+
+
+def _is_dark() -> bool:
+    try:
+        return bool(Theme.isCurrentThemeDark())
+    except Exception:
+        return True
+
+
+def _tc(key_name: str, dark_fb: str, light_fb: str) -> int:
+    """Цвет из текущей темы Telegram; если ключа нет — запасной по тёмной/светлой теме."""
+    try:
+        return int(Theme.getColor(getattr(Theme, key_name)))
+    except Exception:
+        return Color.parseColor(dark_fb if _is_dark() else light_fb)
+
+
+def _rounded(fill: int, stroke: int, radius_dp: int = 12) -> Any:
+    d = GradientDrawable()
+    d.setColor(fill)
+    d.setCornerRadius(float(AndroidUtilities.dp(radius_dp)))
+    d.setStroke(max(1, AndroidUtilities.dp(1)), stroke)
+    return d
+
+
+class _Click(dynamic_proxy(View.OnClickListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def onClick(self, view):
+        try:
+            self._fn()
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+
+
+class _Watcher(dynamic_proxy(TextWatcher)):
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def beforeTextChanged(self, s, start, count, after):
+        pass
+
+    def onTextChanged(self, s, start, before, count):
+        pass
+
+    def afterTextChanged(self, s):
+        try:
+            self._fn()
+        except Exception:
+            pass
+
+
+def _get_helper(account: int):
+    """Старые SDK (<1.4.5.0) не принимают account — тогда берём без него."""
+    try:
+        return get_send_messages_helper(account)
+    except TypeError:
+        return get_send_messages_helper()
+
+
+class _Before(MethodHook):
+    """Выполняет функцию перед методом Telegram; наша ошибка не должна его сломать."""
+
+    def __init__(self, fn, logger):
+        super().__init__()
+        self._fn = fn
+        self._logger = logger
+
+    def before_hooked_method(self, param):
+        try:
+            self._fn(param)
+        except Exception:
+            self._logger.exception("send menu hook failed")
+
+
+class FileFormatChangerPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._bypass_paths: Dict[str, float] = {}
+        self._queue: Deque[Dict[str, Any]] = deque()
+        self._busy = False
+        self._busy_deadline = 0.0
+        self._root: Optional[str] = None
+        self._replaying = False  # идёт наша собственная повторная отправка
+        self._armed: Dict[Optional[int], float] = {}  # чат -> дедлайн после кнопки в меню
+        self._batches: Dict[tuple, Dict[str, Any]] = {}  # (account, чат) -> собираемый альбом
+        self._passthrough: Dict[tuple, bool] = {}  # альбомы, которые идут без изменений
+        self._album_seen: Dict[tuple, float] = {}  # когда в чат уходил альбом
+        self._unpacking: Optional[Dict[str, Any]] = None  # архив, который распаковывается
+        self._send_button: Optional[tuple] = None  # (окно, кнопка, обработчик нажатия)
+        self._current: Optional[tuple] = None  # (ctx, открытое окно)
+        self._worker: Optional[ThreadPoolExecutor] = None
+
+    # ───────────────────────── жизненный цикл ─────────────────────────
+
+    def on_plugin_load(self):
+        self.add_on_send_message_hook(priority=10)
+        # Пункт нужен в обоих режимах: альбомы обрабатываются только через него
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text=tr("menu_item"),
+                on_click=self._on_menu_click,
+                icon="msg_edit",
+            )
+        )
+        self._hook_send_menu()
+        self._run_bg(self._cleanup_old_temp)
+        self.logger.info("File Format Changer loaded")
+
+    def on_plugin_unload(self):
+        # Всё, что мы задержали и по чему не принято решение, отправляем как есть
+        pending = [batch["items"] for batch in self._batches.values()]
+        pending += [ctx["items"] for ctx in self._queue]
+        if self._unpacking is not None:
+            self._unpacking["dead"] = True
+            pending.append(self._unpacking["items"])
+            self._unpacking = None
+        current, self._current = self._current, None
+        if current is not None:
+            ctx, dialog = current
+            if ctx.get("awaiting"):
+                ctx.update(dead=True, closed=True, awaiting=False)
+                if all(ctx["items"] is not items for items in pending):
+                    pending.append(ctx["items"])
+                run_on_ui_thread(lambda: dialog.dismiss())
+        self._batches.clear()
+        self._queue.clear()
+        self._armed.clear()
+        for items in pending:
+            run_on_ui_thread(lambda x=items: self._send_originals(x))
+        self._bypass_paths.clear()
+        self._passthrough.clear()
+        self._album_seen.clear()
+        self._send_button = None
+        self._busy = False
+        if self._worker is not None:
+            self._worker.shutdown(wait=False)  # начатая отправка доработает
+            self._worker = None
+        self.logger.info("File Format Changer unloaded")
+
+    def _run_bg(self, fn: Any):
+        """Свой поток: на общей очереди плагинов тяжёлая работа вызывает предупреждение о зависании."""
+        if self._worker is None:
+            self._worker = ThreadPoolExecutor(max_workers=1)
+
+        def task():
+            try:
+                fn()
+            except Exception:
+                self.logger.exception("background task failed")
+
+        self._worker.submit(task)
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text=tr("header")),
+            Selector(
+                key="trigger_mode",
+                text=tr("mode"),
+                items=[tr("mode_menu"), tr("mode_always")],
+                default=MODE_MENU,
+                icon="msg_send",
+            ),
+            Switch(
+                key="long_press",
+                text=tr("long_press"),
+                subtext=tr("long_press_sub"),
+                default=True,
+                icon="msg_send",
+            ),
+            Switch(
+                key="only_documents",
+                text=tr("only_docs"),
+                subtext=tr("only_docs_sub"),
+                default=False,
+                icon="msg_file",
+            ),
+            Switch(
+                key="remember_choice",
+                text=tr("remember"),
+                subtext=tr("remember_sub"),
+                default=True,
+                icon="msg_settings",
+            ),
+            Selector(
+                key="jpeg_quality",
+                text=tr("quality"),
+                items=[tr("q100"), tr("q92"), tr("q80")],
+                default=1,
+                icon="msg_settings",
+            ),
+            Divider(text=tr("about")),
+        ]
+
+    # ───────────────────────── кнопка в меню ⋮ ─────────────────────────
+
+    def _mode(self) -> int:
+        try:
+            return int(self.get_setting("trigger_mode", MODE_MENU))
+        except (TypeError, ValueError):
+            return MODE_MENU
+
+    def _on_menu_click(self, context: Dict[str, Any]):
+        dialog_id = context.get("dialog_id")
+        key = None if dialog_id is None else int(dialog_id)
+        now = time.monotonic()
+        if self._armed.get(key, 0.0) > now:
+            self._armed.clear()
+            self._info(tr("disarmed"))
+        else:
+            self._armed = {key: now + ARM_TTL}  # ждём файл только в одном чате
+            self._info(tr("armed"))
+
+    def _armed_key(self, peer: int) -> tuple:
+        """(есть ли ожидание для этого чата, ключ ожидания)"""
+        now = time.monotonic()
+        for key in (peer, None):
+            if self._armed.get(key, 0.0) > now:
+                return True, key
+        return False, None
+
+    def _disarm(self, peer: int, message: Optional[str] = None):
+        armed, key = self._armed_key(peer)
+        if armed:
+            self._armed.pop(key, None)
+            if message:
+                self._info(message)
+
+    # ───────────────────── окно зажатия кнопки отправки ─────────────────────
+
+    def _hook_send_menu(self):
+        try:
+            preview = find_class("org.telegram.ui.MessageSendPreview")
+            if preview is None:
+                self.logger.warning("MessageSendPreview not found")
+                return
+            self.hook_all_methods(
+                preview, "setSendButton", _Before(self._remember_send_button, self.logger)
+            )
+            self.hook_all_methods(
+                preview, "setItemOptions", _Before(self._add_send_menu_item, self.logger)
+            )
+        except Exception:
+            self.logger.exception("send menu hook not installed")
+        try:
+            # полноэкранный просмотр фото и «Поделиться» строят обычное всплывающее меню
+            item_options = find_class("org.telegram.ui.Components.ItemOptions")
+            if item_options is not None:
+                self.hook_all_methods(
+                    item_options, "show", _Before(self._add_popup_item, self.logger)
+                )
+        except Exception:
+            self.logger.exception("popup menu hook not installed")
+
+    def _add_popup_item(self, param: Any):
+        if not self.get_setting("long_press", True):
+            return
+        options = param.thisObject
+        anchor = get_private_field(options, "scrimView")
+        if anchor is None:
+            return
+        found = self._viewer_send(anchor) or self._share_send(anchor)
+        if found is None:
+            return
+        key = found[0]
+        try:
+            icon = int(TgR.drawable.msg_edit)
+        except Exception:
+            icon = 0
+        options.add(icon, tr("long_press_item"), R(lambda: self._arm_and_click(key, anchor)))
+
+    def _viewer_send(self, anchor: Any) -> Optional[tuple]:
+        """Кнопка отправки в полноэкранном просмотре фото: (чат,) или None."""
+        viewer_class = find_class("org.telegram.ui.PhotoViewer")
+        if viewer_class is None or not viewer_class.hasInstance():
+            return None
+        viewer = viewer_class.getInstance()
+        if anchor != get_private_field(viewer, "pickerViewSendButton"):
+            return None
+        chat = get_private_field(viewer, "parentChatActivity")
+        if chat is not None and get_private_field(chat, "editingMessageObject") is not None:
+            return None
+        # видео из галереи плагин переделать не может — пункт был бы пустышкой
+        if get_private_field(viewer, "isCurrentVideo"):
+            return None
+        try:
+            return (None if chat is None else int(chat.getDialogId()),)
+        except Exception:
+            return (None,)
+
+    def _share_send(self, anchor: Any) -> Optional[tuple]:
+        """Окно выбора чата, когда файлы пришли из другого приложения."""
+        fragment = get_last_fragment()
+        if fragment is None or anchor != get_private_field(fragment, "writeButton"):
+            return None
+        delegate = get_private_field(fragment, "delegate")
+        # при пересылке сообщений файлы не создаются заново, менять там нечего
+        if delegate is None or not str(delegate.getClass().getName()).endswith("LaunchActivity"):
+            return None
+        chats = get_private_field(fragment, "selectedDialogs")
+        if chats is not None and chats.size() > 1:
+            return None
+        return (None,)
+
+    def _arm_and_click(self, key: Optional[int], button: Any):
+        self._armed = {key: time.monotonic() + ARM_TTL}
+        if not button.callOnClick():
+            self._info(tr("press_send"))
+
+    def _remember_send_button(self, param: Any):
+        args = list(param.args)
+        listener = next((a for a in args if hasattr(a, "onClick")), None)
+        view = next((a for a in args if hasattr(a, "callOnClick")), None)
+        self._send_button = (param.thisObject, view, listener)
+
+    def _add_send_menu_item(self, param: Any):
+        if not self.get_setting("long_press", True):
+            return
+        fragment = get_last_fragment()
+        if not self._is_file_send(fragment):
+            return
+        preview = param.thisObject
+        options = param.args[0]
+        try:
+            icon = int(TgR.drawable.msg_edit)
+        except Exception:
+            icon = 0
+        options.add(
+            icon, tr("long_press_item"), R(lambda: self._on_send_menu_click(preview, fragment))
+        )
+
+    def _is_file_send(self, fragment: Any) -> bool:
+        """Пункт нужен только в окне вложений: у текста и правки сообщения файлов нет."""
+        try:
+            alert = get_private_field(fragment, "chatAttachAlert")
+            if alert is None or not alert.isShowing():
+                return False
+            return get_private_field(alert, "editingMessageObject") is None
+        except Exception:
+            self.logger.exception("attach sheet check failed")
+            return False
+
+    def _on_send_menu_click(self, preview: Any, fragment: Any):
+        try:
+            key = int(fragment.getDialogId())
+        except Exception:
+            key = None
+        self._armed = {key: time.monotonic() + ARM_TTL}
+
+        button, self._send_button = self._send_button, None
+        if button is None or button[0] != preview:
+            self._info(tr("press_send"))
+            return
+        _, view, listener = button
+        try:
+            # отправляем как обычной кнопкой: дальше наш хук покажет окно выбора.
+            # Обработчик сам закрывает предпросмотр, поэтому до него окно не трогаем
+            if listener is not None:
+                listener.onClick(view)
+            elif view is None or not view.callOnClick():
+                self._info(tr("press_send"))
+        except Exception:
+            self.logger.exception("send click failed")
+            self._info(tr("press_send"))
+        try:
+            if preview.isShowing():
+                preview.dismiss(True)
+        except Exception:
+            self.logger.exception("preview not dismissed")
+
+    # ───────────────────────── перехват отправки ─────────────────────────
+
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        # Любая наша ошибка не должна блокировать отправку сообщения
+        try:
+            return self._process_send(account, params)
+        except Exception:
+            self.logger.exception("send hook failed")
+            return HookResult()
+
+    def _process_send(self, account: int, params: Any) -> HookResult:
+        # Наша повторная отправка и повтор неотправленного сообщения самим Telegram
+        if self._replaying or getattr(params, "retryMessageObject", None) is not None:
+            return HookResult()
+
+        path = getattr(params, "path", None)
+        now = time.monotonic()
+        self._purge_bypass(now)
+        if isinstance(path, str) and path:
+            if self._bypass_paths.pop(path, None) is not None:
+                return HookResult()
+            # Файлы из нашей временной папки уже подтверждены пользователем
+            if os.path.abspath(path).startswith(self._temp_root() + os.sep):
+                return HookResult()
+
+        peer = int(getattr(params, "peer", 0) or 0)
+        extra = getattr(params, "params", None)
+        if extra is not None and extra.containsKey("groupId"):
+            result = self._process_group(account, peer, params, extra, now)
+            if result is not None:
+                return result
+            # None: «группа» из одного файла, обрабатываем как одиночный
+
+        armed, _ = self._armed_key(peer)
+        if not armed and self._mode() != MODE_ALWAYS:
+            return HookResult()
+
+        # Обычный текст не трогаем и ожидание файла не сбрасываем
+        if not path and all(getattr(params, key, None) is None for key in ("document", "photo")):
+            return HookResult()
+        if self._is_protected(params):
+            self._disarm(peer, tr("protected"))
+            return HookResult()
+        # Видео из галереи и видеокружки не трогаем
+        if getattr(params, "videoEditedInfo", None) is not None:
+            self._disarm(peer, tr("video_skip"))
+            return HookResult()
+
+        item = self._make_item(account, params)
+        if item["path"] is None:  # голосовое, стикер, гифка и т. п.
+            self._disarm(peer, tr("unsupported"))
+            return HookResult()
+
+        # Режим «только для документов»: пропускаем обычные фото и видео
+        if not armed and self.get_setting("only_documents", False):
+            no_doc = getattr(params, "document", None) is None
+            is_media = getattr(params, "photo", None) is not None or (
+                item["ext"] in (IMAGE_EXTS | VIDEO_EXTS) and no_doc
+            )
+            if is_media:
+                return HookResult()
+
+        self._disarm(peer)  # кнопка действует на одну отправку
+        ctx = {"items": [item]}
+        run_on_ui_thread(lambda: self._enqueue(ctx))
+        return HookResult(strategy=HookStrategy.CANCEL)
+
+    def _process_group(
+        self, account: int, peer: int, params: Any, extra: Any, now: float
+    ) -> Optional[HookResult]:
+        """Альбом обрабатываем только после кнопки в меню ⋮, иначе не трогаем."""
+        chat = (account, peer)
+        group = str(extra.get("groupId"))
+        final = bool(extra.containsKey("final"))
+
+        batch = self._batches.get(chat)
+        if batch is None:
+            # "0" — так Telegram помечает одиночный файл, это не альбом
+            if group == "0":
+                seen = self._album_seen.get(chat)
+                if not self._armed_key(peer)[0] and seen is not None and now - seen < ALBUM_TAIL:
+                    return HookResult()  # «хвост» большой пачки
+                return None
+            if (account, group) in self._passthrough:
+                if final:
+                    self._passthrough.pop((account, group), None)
+                self._album_seen[chat] = now
+                return HookResult()
+            armed, key = self._armed_key(peer)
+            if not armed:
+                if not final:
+                    self._passthrough[(account, group)] = True
+                    self._album_seen[chat] = now
+                    return HookResult()
+                seen = self._album_seen.get(chat)
+                if seen is not None and now - seen < ALBUM_TAIL:
+                    return HookResult()  # «хвост» большой пачки
+                return None
+            self._armed.pop(key, None)
+            batch = {"items": [], "groups": {}, "gen": 0}
+            self._batches[chat] = batch
+
+        batch["items"].append(self._make_item(account, params))
+        stats = batch["groups"].setdefault(group, {"count": 0, "final": False})
+        stats["count"] += 1
+        stats["final"] = stats["final"] or final
+        self._schedule_flush(chat, batch, stats)
+        return HookResult(strategy=HookStrategy.CANCEL)
+
+    def _schedule_flush(self, chat: tuple, batch: Dict[str, Any], stats: Dict[str, Any]):
+        batch["gen"] += 1
+        gen = batch["gen"]
+        if not stats["final"]:
+            delay = BATCH_TIMEOUT_MS  # страховка: альбом так и не завершился
+        elif stats["count"] >= 10:
+            delay = BATCH_NEXT_MS  # за полным альбомом может идти следующий
+        else:
+            delay = BATCH_DONE_MS
+        run_on_ui_thread(lambda: self._flush(chat, gen), delay)
+
+    def _flush(self, chat: tuple, gen: int):
+        batch = self._batches.get(chat)
+        if batch is None or batch["gen"] != gen:
+            return
+        del self._batches[chat]
+        self._album_seen[chat] = time.monotonic()
+        for group, stats in batch["groups"].items():
+            if not stats["final"]:  # опоздавшие элементы пройдут без изменений
+                self._passthrough[(chat[0], group)] = True
+        items = batch["items"]
+        if not any(item["path"] for item in items):
+            self._info(tr("keep_album"))
+            self._send_originals(items)
+            return
+        self._enqueue({"items": items})
+
+    @staticmethod
+    def _is_protected(params: Any) -> bool:
+        """Самоуничтожающееся, скрытое и платное медиа нельзя превращать в обычный файл."""
+        return any(getattr(params, key, 0) for key in ("ttl", "hasMediaSpoilers", "stars"))
+
+    def _cached_photo(self, account: int, photo: Any) -> Optional[str]:
+        """У сжатых фото из галереи нет params.path — берём подготовленный Telegram файл."""
+        try:
+            sizes = photo.sizes
+            best = max(
+                (sizes.get(i) for i in range(sizes.size())), key=lambda s: s.w * s.h
+            )
+            file = FileLoader.getInstance(account).getPathToAttach(best, True)
+            path = str(file.getAbsolutePath())
+            return path if os.path.isfile(path) else None
+        except Exception:
+            self.logger.exception("cached photo not found")
+            return None
+
+    def _make_item(self, account: int, params: Any) -> Dict[str, Any]:
+        """Всё, что нужно для отправки. path=None — файл пойдёт только без изменений."""
+        path = getattr(params, "path", None)
+        from_cache = False
+        if not (isinstance(path, str) and path and os.path.isfile(path)):
+            path = None
+            photo = getattr(params, "photo", None)
+            if photo is not None:
+                path = self._cached_photo(account, photo)
+                from_cache = path is not None
+        stem, ext = "file", ""
+        if path is not None:
+            stem, ext = os.path.splitext(os.path.basename(path))
+            if from_cache:
+                stem = "photo"
+            else:
+                name = _document_name(getattr(params, "document", None))
+                if name:
+                    stem, name_ext = os.path.splitext(name)
+                    ext = name_ext or ext
+            ext = ext.lower()
+        if (
+            self._is_protected(params)
+            or getattr(params, "videoEditedInfo", None) is not None
+            or ext in VOICE_EXTS
+        ):
+            path = None
+        carry = {}
+        for key in CARRY_FIELDS:
+            value = getattr(params, key, None)
+            if value is None or value is False or (isinstance(value, int) and value == 0):
+                continue
+            carry[key] = value
+        return {
+            "account": account,
+            "params": params,
+            "path": path,
+            "stem": _clean_stem(stem) or "file",
+            "ext": ext,
+            "from_cache": from_cache,
+            "peer": getattr(params, "peer", 0),
+            "caption": getattr(params, "caption", None) or "",
+            "entities": getattr(params, "entities", None),
+            "notify": _notify_of(params),
+            "carry": carry,
+        }
+
+    def _purge_bypass(self, now: float):
+        if not self._bypass_paths:
+            return
+        for key in [k for k, ts in list(self._bypass_paths.items()) if now - ts >= BYPASS_TTL]:
+            self._bypass_paths.pop(key, None)
+
+    # ───────────────────────── очередь диалогов (UI-поток) ─────────────────────────
+
+    def _enqueue(self, ctx: Dict[str, Any]):
+        self._queue.append(ctx)
+        if not self._busy or time.monotonic() > self._busy_deadline:
+            self._next()
+
+    def _next(self):
+        if not self._queue:
+            self._busy = False
+            return
+        self._busy = True
+        self._busy_deadline = time.monotonic() + DIALOG_WATCHDOG
+        ctx = self._queue.popleft()
+        try:
+            shown = self._show_format_dialog(ctx)
+        except Exception:
+            self.logger.exception("dialog failed")
+            shown = False
+        if not shown:
+            # Не смогли показать меню — отправляем как есть, ничего не теряем
+            self._send_originals(ctx["items"])
+            self._next()
+
+    def _show_dialog(self, ctx: Dict[str, Any], bld: Any):
+        ctx["awaiting"] = True
+        self._current = (ctx, bld)
+        bld.show()
+
+    def _close(self, ctx: Dict[str, Any]):
+        if ctx.get("closed"):
+            return
+        ctx.update(closed=True, awaiting=False)
+        if ctx.get("hold"):  # идёт распаковка, очередь не двигаем
+            return
+        if not ctx.get("decided"):
+            self._info(tr("cancelled"))
+        self._next()
+
+    def _show_format_dialog(self, ctx: Dict[str, Any]) -> bool:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment is not None else None
+        if activity is None:
+            return False
+
+        items = ctx["items"]
+        usable = [item for item in items if item["path"]]
+        if not usable:
+            return False
+        try:
+            size = sum(os.path.getsize(item["path"]) for item in usable)
+        except OSError:
+            return False
+        album = len(items) > 1
+        first = usable[0]
+        cur_stem, cur_ext = first["stem"], first["ext"]
+        exts = {item["ext"] for item in usable}
+        has_image = bool(exts & IMAGE_EXTS)
+        has_media = bool(exts & (IMAGE_EXTS | VIDEO_EXTS))
+        from_gallery = any(item["from_cache"] for item in usable)
+        can_unpack = (
+            len(usable) == len(items)
+            and exts <= ARCHIVE_EXTS
+            and not any(item["carry"].get("payStars") for item in items)
+        )
+
+        # ── список вариантов ──
+        original = (
+            tr("opt_original_album")
+            if album
+            else tr("opt_original", ext=cur_ext or tr("no_ext"))
+        )
+        options: List[tuple] = [(original, "original")]
+        if has_image:
+            # для альбома показываем все форматы: часть файлов может быть уже в нужном
+            if album or cur_ext != ".png":
+                options.append((tr("opt_convert", fmt="PNG"), "to_png"))
+            if album or cur_ext not in {".jpg", ".jpeg"}:
+                options.append((tr("opt_convert", fmt="JPG"), "to_jpg"))
+            if album or cur_ext != ".webp":
+                options.append((tr("opt_convert", fmt="WEBP"), "to_webp"))
+            options.append((tr("opt_convert", fmt="PDF"), "to_pdf"))
+        if has_media:
+            label = tr("opt_as_doc_photo") if from_gallery else tr("opt_as_doc")
+            options.append((label, "as_doc"))
+        if not has_image:
+            for e in ("txt", "zip", "bin"):
+                if album or f".{e}" != cur_ext:
+                    options.append((tr("opt_rename", ext=e), f"ext_{e}"))
+        options.append((tr("opt_custom"), "custom_ext"))
+        labels = dict((aid, lab) for lab, aid in options)
+
+        # ── цвета темы (раньше текст был чёрным на чёрном) ──
+        c_text = _tc("key_dialogTextBlack", "#FFFFFFFF", "#FF000000")
+        c_hint = _tc("key_dialogTextHint", "#FF8A8A8A", "#FF8A8A8A")
+        c_sub = _tc("key_dialogTextGray2", "#FF9E9E9E", "#FF7A7A7A")
+        c_blue = _tc("key_dialogTextBlue", "#FF64B5F6", "#FF1E88E5")
+        c_bg = _tc("key_dialogBackground", "#FF212121", "#FFFFFFFF")
+        c_line = _tc("key_dialogInputField", "#FF4A4A4A", "#FFC8C8C8")
+        c_err = Color.parseColor("#FFE53935")
+
+        remember = bool(self.get_setting("remember_choice", True))
+        mem_key = "last_action_image" if has_image else "last_action_other"
+        # Для альбома по умолчанию всегда «Как есть»: разделять только осознанно
+        last = self.get_setting(mem_key, "") if remember and not album else ""
+        ids = [aid for _, aid in options]
+        state = {"action": last if last in ids else "original", "popup": None}
+
+        dp = AndroidUtilities.dp
+
+        def make_edit(hint: str, text: str) -> Any:
+            e = EditText(activity)
+            e.setSingleLine(True)
+            e.setInputType(InputType.TYPE_CLASS_TEXT)
+            e.setTextSize(16.0)
+            e.setHint(hint)
+            e.setText(text)
+            e.setTextColor(c_text)
+            e.setHintTextColor(c_hint)
+            e.setBackground(_rounded(0, c_line))
+            e.setPadding(dp(12), dp(10), dp(12), dp(10))
+            return e
+
+        def make_label(text: str) -> Any:
+            t = TextView(activity)
+            t.setText(text)
+            t.setTextSize(13.0)
+            t.setTextColor(c_sub)
+            t.setPadding(dp(2), dp(12), 0, dp(4))
+            return t
+
+        container = LinearLayout(activity)
+        container.setOrientation(LinearLayout.VERTICAL)
+        container.setPadding(dp(20), dp(4), dp(20), dp(8))
+
+        info = TextView(activity)
+        if album:
+            info.setText(tr("batch_info", n=len(items), size=_fmt_size(size)))
+        else:
+            info.setText(f"{cur_stem}{cur_ext}  ·  {_fmt_size(size)}")
+        info.setTextSize(14.0)
+        info.setTextColor(c_sub)
+        container.addView(info)
+
+        container.addView(make_label(tr("name_label_batch") if album else tr("name_label")))
+        name_edit = make_edit(
+            tr("name_hint_batch") if album else tr("name_hint"), "" if album else cur_stem
+        )
+        container.addView(name_edit)
+
+        container.addView(make_label(tr("format_label")))
+        dropdown = LinearLayout(activity)
+        dropdown.setOrientation(LinearLayout.HORIZONTAL)
+        dropdown.setGravity(Gravity.CENTER_VERTICAL)
+        dropdown.setBackground(_rounded(0, c_line))
+        dropdown.setPadding(dp(12), dp(12), dp(12), dp(12))
+        sel_tv = TextView(activity)
+        sel_tv.setTextSize(16.0)
+        sel_tv.setTextColor(c_text)
+        dropdown.addView(sel_tv, LinearLayout.LayoutParams(0, -2, 1.0))
+        arrow = TextView(activity)
+        arrow.setText("▾")
+        arrow.setTextSize(18.0)
+        arrow.setTextColor(c_sub)
+        dropdown.addView(arrow)
+        container.addView(dropdown)
+
+        btn_unpack = None
+        if can_unpack:
+            btn_unpack = TextView(activity)
+            btn_unpack.setText(tr("unpack_btn"))
+            btn_unpack.setTextSize(15.0)
+            btn_unpack.setGravity(Gravity.CENTER)
+            btn_unpack.setTextColor(c_blue)
+            btn_unpack.setBackground(_rounded(0, c_blue))
+            btn_unpack.setPadding(dp(12), dp(12), dp(12), dp(12))
+            params = LinearLayout.LayoutParams(-1, -2)
+            params.topMargin = dp(12)
+            container.addView(btn_unpack, params)
+
+        custom_label = make_label(tr("custom_label"))
+        custom_edit = make_edit(
+            tr("custom_hint"),
+            self.get_setting("last_custom_ext", "") or cur_ext.lstrip("."),
+        )
+        container.addView(custom_label)
+        container.addView(custom_edit)
+
+        preview = TextView(activity)
+        preview.setTextSize(14.0)
+        preview.setPadding(dp(2), dp(14), 0, dp(4))
+        container.addView(preview)
+
+        note = TextView(activity)
+        note.setTextSize(13.0)
+        note.setPadding(dp(2), dp(4), 0, 0)
+        container.addView(note)
+
+        buttons = LinearLayout(activity)
+        buttons.setOrientation(LinearLayout.HORIZONTAL)
+        buttons.setGravity(Gravity.END)
+        buttons.setPadding(0, dp(8), 0, 0)
+
+        def make_btn(text: str) -> Any:
+            b = TextView(activity)
+            b.setText(text)
+            b.setTextSize(15.0)
+            b.setAllCaps(True)
+            b.setTextColor(c_blue)
+            b.setPadding(dp(14), dp(10), dp(14), dp(10))
+            return b
+
+        btn_cancel = make_btn(tr("cancel"))
+        btn_send = make_btn(tr("send"))
+        buttons.addView(btn_cancel)
+        buttons.addView(btn_send)
+        container.addView(buttons)
+
+        # ── логика ──
+        def plan():
+            """Возвращает (stem, ext, error). Пустой stem у альбома — имена не меняются."""
+            action = state["action"]
+            stem = _clean_stem(str(name_edit.getText())) or ("" if album else cur_stem)
+            if action in ("original", "as_doc"):
+                ext = cur_ext
+            elif action in TO_EXT:
+                ext = TO_EXT[action]
+            elif action.startswith("ext_"):
+                ext = "." + action[4:]
+            else:
+                raw = str(custom_edit.getText()).strip().lstrip(".")
+                if not raw:
+                    return stem, "", tr("need_ext")
+                if len(raw) > 16 or any(ch in INVALID_EXT_CHARS for ch in raw):
+                    return stem, "", tr("bad_ext")
+                ext = "." + raw
+            return stem, ext, None
+
+        def keeps_original(stem: str) -> bool:
+            return state["action"] == "original" and stem == ("" if album else cur_stem)
+
+        def refresh():
+            action = state["action"]
+            sel_tv.setText(labels.get(action, ""))
+            is_custom = action == "custom_ext"
+            custom_label.setVisibility(View.VISIBLE if is_custom else View.GONE)
+            custom_edit.setVisibility(View.VISIBLE if is_custom else View.GONE)
+            stem, ext, err = plan()
+            if err:
+                preview.setText(err)
+                preview.setTextColor(c_err)
+            else:
+                if album:
+                    preview.setText(tr("preview_batch", n=len(items)))
+                else:
+                    prefix = tr("prefix_doc") if action == "as_doc" else tr("prefix_send")
+                    preview.setText(prefix + stem + ext)
+                preview.setTextColor(c_sub)
+
+            lines = []
+            if album:
+                if keeps_original(stem):
+                    lines.append(tr("keep_album"))
+                else:
+                    lines.append(tr("warn_split"))
+                    skipped = sum(1 for item in items if self._target_ext(item, action, ext) is None)
+                    if skipped:
+                        lines.append(tr("preview_skip", n=skipped))
+            if from_gallery and not keeps_original(stem):
+                lines.append(tr("photo_note"))
+            if exts & NATIVE_ONLY_EXTS:
+                lines.append(tr("no_rar"))
+            note.setText("\n".join(lines))
+            note.setTextColor(c_sub)
+            note.setVisibility(View.VISIBLE if lines else View.GONE)
+
+        def choose(action_id: str):
+            state["action"] = action_id
+            popup = state.get("popup")
+            if popup is not None:
+                try:
+                    popup.dismiss()
+                except Exception:
+                    pass
+                state["popup"] = None
+            refresh()
+
+        def open_popup():
+            try:
+                AndroidUtilities.hideKeyboard(dropdown)
+            except Exception:
+                pass
+            old = state.get("popup")
+            if old is not None:
+                try:
+                    old.dismiss()
+                except Exception:
+                    pass
+            content = LinearLayout(activity)
+            content.setOrientation(LinearLayout.VERTICAL)
+            content.setPadding(0, dp(4), 0, dp(4))
+
+            def add_item(label: str, aid: str):
+                tv = TextView(activity)
+                tv.setText(label)
+                tv.setTextSize(16.0)
+                tv.setTextColor(c_blue if aid == state["action"] else c_text)
+                tv.setPadding(dp(16), dp(12), dp(16), dp(12))
+                tv.setOnClickListener(_Click(lambda: choose(aid)))
+                content.addView(tv)
+
+            for lab, aid in options:
+                add_item(lab, aid)
+
+            scroll = ScrollView(activity)
+            scroll.addView(content)
+            height = dp(min(len(options) * 48 + 8, 320))
+            popup = PopupWindow(scroll, max(dropdown.getWidth(), dp(200)), height, True)
+            popup.setBackgroundDrawable(_rounded(c_bg, c_line))
+            popup.setOutsideTouchable(True)
+            try:
+                popup.setElevation(float(dp(8)))
+            except Exception:
+                pass
+            state["popup"] = popup
+            popup.showAsDropDown(dropdown, 0, dp(4))
+
+        def do_cancel():
+            bld.dismiss()
+
+        def do_send():
+            stem, ext, err = plan()
+            if err:
+                refresh()
+                return
+            action = state["action"]
+            if remember:
+                try:
+                    if not album:
+                        self.set_setting(mem_key, action)
+                    if action == "custom_ext":
+                        self.set_setting("last_custom_ext", ext.lstrip("."))
+                except Exception:
+                    pass
+            keep = keeps_original(stem)
+            ctx.update(decided=True, awaiting=False)
+            bld.dismiss()
+            self._handle_action(ctx, action, stem, ext, keep)
+
+        def do_unpack():
+            ctx.update(decided=True, hold=True, awaiting=False)
+            ctx["draft"] = (str(name_edit.getText()), state["action"])
+            bld.dismiss()
+            self._start_unpack(ctx)
+
+        if btn_unpack is not None:
+            btn_unpack.setOnClickListener(_Click(do_unpack))
+        draft = ctx.get("draft")
+        if draft:
+            name_edit.setText(draft[0])
+            if draft[1] in ids:
+                state["action"] = draft[1]
+        dropdown.setOnClickListener(_Click(open_popup))
+        btn_cancel.setOnClickListener(_Click(do_cancel))
+        btn_send.setOnClickListener(_Click(do_send))
+        name_edit.addTextChangedListener(_Watcher(refresh))
+        custom_edit.addTextChangedListener(_Watcher(refresh))
+        refresh()
+
+        bld = AlertDialogBuilder(activity)
+        bld.set_title(tr("title"))
+        bld.set_view(container)
+        bld.set_on_dismiss_listener(lambda d: self._close(ctx))
+        self._show_dialog(ctx, bld)
+        return True
+
+    # ───────────────────────── архивы ─────────────────────────
+
+    def _unpack(self, ctx: Dict[str, Any]):
+        """Фоновый поток: распаковываем сразу по нажатию, до отправки."""
+        job = None
+        try:
+            if _is_internal(self._temp_root()):
+                raise UnpackError("err_storage")
+            job = self._new_job_dir()
+            unpacker = _Unpacker(job)
+            passwords = ctx.get("passwords", {})  # только в памяти, не сохраняем
+            for index, item in enumerate(ctx["items"]):
+                try:
+                    unpacker.unpack(
+                        item["path"],
+                        item["ext"],
+                        _lang().startswith("ru"),
+                        passwords.get(index),
+                    )
+                except UnpackError as error:
+                    error.index = index
+                    raise
+            if not unpacker.files:
+                raise UnpackError("unpack_empty")
+        except Exception as error:
+            if isinstance(error, UnpackError) and error.key in ("need_password", "wrong_password"):
+                index, wrong = error.index, error.key == "wrong_password"
+                if job:
+                    shutil.rmtree(job, ignore_errors=True)
+                run_on_ui_thread(lambda: self._ask_password(ctx, index, wrong))
+                return
+            if isinstance(error, UnpackError):
+                message = tr(error.key, **error.kwargs)
+            else:
+                self.logger.exception("unpack failed")
+                message = tr("unpack_broken")
+            if job:
+                shutil.rmtree(job, ignore_errors=True)
+            run_on_ui_thread(lambda: self._unpack_failed(ctx, message))
+            return
+        run_on_ui_thread(
+            lambda: self._unpack_done(ctx, unpacker.files, unpacker.empty, job)
+        )
+
+    def _unpack_failed(self, ctx: Dict[str, Any], message: str):
+        if self._unpacking is not ctx:  # плагин уже выгружен
+            return
+        self._unpacking = None
+        self._error(message)
+        self._back_to_format(ctx)  # архив можно отправить как есть
+
+    def _back_to_format(self, ctx: Dict[str, Any]):
+        ctx.update(closed=False, decided=False, hold=False)
+        self._queue.appendleft(ctx)
+        self._next()
+
+    def _start_unpack(self, ctx: Dict[str, Any]):
+        self._unpacking = ctx
+        self._busy_deadline = time.monotonic() + UNPACK_WATCHDOG
+        self._info(tr("unpacking"))
+        self._run_bg(lambda: self._unpack(ctx))
+
+    # ───────────────────────── окно пароля ─────────────────────────
+
+    def _ask_password(self, ctx: Dict[str, Any], index: int, wrong: bool):
+        if self._unpacking is not ctx:
+            return
+        self._busy_deadline = time.monotonic() + UNPACK_WATCHDOG
+        try:
+            shown = self._show_password(ctx, index, wrong)
+        except Exception:
+            self.logger.exception("password dialog failed")
+            shown = False
+        if not shown:
+            self._unpacking = None
+            self._back_to_format(ctx)
+
+    def _show_password(self, ctx: Dict[str, Any], index: int, wrong: bool) -> bool:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment is not None else None
+        if activity is None:
+            return False
+
+        c_text = _tc("key_dialogTextBlack", "#FFFFFFFF", "#FF000000")
+        c_hint = _tc("key_dialogTextHint", "#FF8A8A8A", "#FF8A8A8A")
+        c_blue = _tc("key_dialogTextBlue", "#FF64B5F6", "#FF1E88E5")
+        c_line = _tc("key_dialogInputField", "#FF4A4A4A", "#FFC8C8C8")
+        dp = AndroidUtilities.dp
+        state = {"submitted": False, "closed": False}
+        hidden = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+        visible = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+
+        def make_text(text: str, color: int, size: float = 15.0) -> Any:
+            t = TextView(activity)
+            t.setText(text)
+            t.setTextSize(size)
+            t.setTextColor(color)
+            return t
+
+        def make_btn(text: str) -> Any:
+            b = make_text(text, c_blue)
+            b.setAllCaps(True)
+            b.setPadding(dp(14), dp(10), dp(14), dp(10))
+            return b
+
+        item = ctx["items"][index]
+        container = LinearLayout(activity)
+        container.setOrientation(LinearLayout.VERTICAL)
+        container.setPadding(dp(20), dp(4), dp(20), dp(8))
+        container.addView(
+            make_text(tr("pass_prompt", name=item["stem"] + item["ext"]), c_text)
+        )
+
+        edit = EditText(activity)
+        edit.setSingleLine(True)
+        edit.setInputType(hidden)
+        edit.setTextSize(16.0)
+        edit.setHint(tr("pass_hint"))
+        edit.setTextColor(c_text)
+        edit.setHintTextColor(c_hint)
+        edit.setBackground(_rounded(0, c_line))
+        edit.setPadding(dp(12), dp(10), dp(12), dp(10))
+        params = LinearLayout.LayoutParams(-1, -2)
+        params.topMargin = dp(12)
+        container.addView(edit, params)
+
+        show = CheckBox(activity)
+        show.setText(tr("pass_show"))
+        show.setTextColor(c_text)
+        container.addView(show)
+
+        if wrong:
+            container.addView(make_text(tr("pass_wrong"), Color.parseColor("#FFE53935"), 14.0))
+
+        buttons = LinearLayout(activity)
+        buttons.setOrientation(LinearLayout.HORIZONTAL)
+        buttons.setGravity(Gravity.END)
+        buttons.setPadding(0, dp(8), 0, 0)
+        btn_back = make_btn(tr("back"))
+        btn_ok = make_btn(tr("unpack_btn"))
+        buttons.addView(btn_back)
+        buttons.addView(btn_ok)
+        container.addView(buttons)
+
+        def toggle_visibility():
+            edit.setInputType(visible if show.isChecked() else hidden)
+            edit.setSelection(len(str(edit.getText())))
+
+        def submit():
+            password = str(edit.getText())
+            if not password:
+                self._info(tr("pass_empty"))
+                return
+            state["submitted"] = True
+            ctx["awaiting"] = False
+            ctx.setdefault("passwords", {})[index] = password
+            bld.dismiss()
+            self._start_unpack(ctx)
+
+        def on_dismiss(dialog):
+            # «Назад», тап мимо окна и системная кнопка «назад» ведут в прошлое окно
+            if state["closed"]:
+                return
+            state["closed"] = True
+            try:
+                AndroidUtilities.hideKeyboard(edit)
+            except Exception:
+                pass
+            ctx["awaiting"] = False
+            if not state["submitted"] and self._unpacking is ctx:
+                self._unpacking = None
+                self._back_to_format(ctx)
+
+        show.setOnClickListener(_Click(toggle_visibility))
+        btn_back.setOnClickListener(_Click(lambda: bld.dismiss()))
+        btn_ok.setOnClickListener(_Click(submit))
+
+        bld = AlertDialogBuilder(activity)
+        bld.set_title(tr("pass_title"))
+        bld.set_view(container)
+        bld.set_on_dismiss_listener(on_dismiss)
+        self._show_dialog(ctx, bld)
+        return True
+
+    def _unpack_done(self, ctx: Dict[str, Any], files: List[tuple], empty: int, job: str):
+        if self._unpacking is not ctx:
+            return
+        self._unpacking = None
+        self._busy_deadline = time.monotonic() + DIALOG_WATCHDOG
+        try:
+            shown = self._show_unpacked(ctx, files, empty, job)
+        except Exception:
+            self.logger.exception("unpacked dialog failed")
+            shown = False
+        if not shown:
+            shutil.rmtree(job, ignore_errors=True)
+            self._send_originals(ctx["items"])
+            self._next()
+
+    def _show_unpacked(
+        self, ctx: Dict[str, Any], files: List[tuple], empty: int, job: str
+    ) -> bool:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity() if fragment is not None else None
+        if activity is None:
+            return False
+
+        c_text = _tc("key_dialogTextBlack", "#FFFFFFFF", "#FF000000")
+        c_sub = _tc("key_dialogTextGray2", "#FF9E9E9E", "#FF7A7A7A")
+        c_blue = _tc("key_dialogTextBlue", "#FF64B5F6", "#FF1E88E5")
+        dp = AndroidUtilities.dp
+        state = {"sent": False, "closed": False}
+
+        def make_text(text: str, color: int, size: float = 14.0) -> Any:
+            t = TextView(activity)
+            t.setText(text)
+            t.setTextSize(size)
+            t.setTextColor(color)
+            return t
+
+        def make_btn(text: str) -> Any:
+            b = make_text(text, c_blue, 15.0)
+            b.setAllCaps(True)
+            b.setPadding(dp(12), dp(10), dp(12), dp(10))
+            return b
+
+        container = LinearLayout(activity)
+        container.setOrientation(LinearLayout.VERTICAL)
+        container.setPadding(dp(20), dp(4), dp(20), dp(8))
+        total = sum(size for _, _, size in files)
+        container.addView(
+            make_text(tr("unpacked_info", n=len(files), size=_fmt_size(total)), c_sub)
+        )
+        if empty:
+            container.addView(make_text(tr("skipped_empty", n=empty), c_sub))
+
+        rows = LinearLayout(activity)
+        rows.setOrientation(LinearLayout.VERTICAL)
+        boxes = []
+        for _, name, size in files:
+            box = CheckBox(activity)
+            box.setText(f"{name}  ·  {_fmt_size(size)}")
+            box.setTextColor(c_text)
+            box.setTextSize(15.0)
+            box.setChecked(True)
+            rows.addView(box)
+            boxes.append(box)
+        scroll = ScrollView(activity)
+        scroll.addView(rows)
+        container.addView(
+            scroll, LinearLayout.LayoutParams(-1, dp(min(len(files) * 48, 288)))
+        )
+        if len(files) > 1:
+            container.addView(make_text(tr("flat_note"), c_sub, 13.0))
+
+        buttons = LinearLayout(activity)
+        buttons.setOrientation(LinearLayout.VERTICAL)
+        buttons.setGravity(Gravity.END)
+        btn_toggle = make_btn(tr("toggle_all"))
+        btn_archive = make_btn(tr("send_archive"))
+        btn_back = make_btn(tr("back"))
+        btn_send = make_btn(tr("send_n", n=len(files)))
+        if len(files) > 1:
+            buttons.addView(btn_toggle)
+        for button in (btn_archive, btn_back, btn_send):
+            buttons.addView(button)
+        container.addView(buttons)
+
+        def recount():
+            btn_send.setText(tr("send_n", n=sum(1 for b in boxes if b.isChecked())))
+
+        def toggle():
+            value = not all(b.isChecked() for b in boxes)
+            for box in boxes:
+                box.setChecked(value)
+            recount()
+
+        def do_send():
+            selected = [f for f, b in zip(files, boxes) if b.isChecked()]
+            if not selected:
+                self._info(tr("nothing_selected"))
+                return
+            state["sent"] = True
+            ctx["awaiting"] = False
+            bld.dismiss()
+            self._run_bg(lambda: self._send_unpacked(ctx, selected))
+
+        def do_archive():
+            state["archive"] = True
+            ctx["awaiting"] = False
+            bld.dismiss()
+            self._send_originals(ctx["items"])
+
+        def on_dismiss(dialog):
+            if state["closed"]:
+                return
+            state["closed"] = True
+            if ctx.get("dead"):  # плагин выгружен, архив уже отправлен как есть
+                shutil.rmtree(job, ignore_errors=True)
+                return
+            ctx["awaiting"] = False
+            if not state["sent"]:  # отправляемые файлы должны остаться на диске
+                shutil.rmtree(job, ignore_errors=True)
+                if not state.get("archive"):
+                    self._back_to_format(ctx)  # «Назад» и тап мимо окна
+                    return
+            self._next()
+
+        for box in boxes:
+            box.setOnClickListener(_Click(recount))
+        btn_toggle.setOnClickListener(_Click(toggle))
+        btn_archive.setOnClickListener(_Click(do_archive))
+        btn_back.setOnClickListener(_Click(lambda: bld.dismiss()))
+        btn_send.setOnClickListener(_Click(do_send))
+
+        bld = AlertDialogBuilder(activity)
+        bld.set_title(tr("title"))
+        bld.set_view(container)
+        bld.set_on_dismiss_listener(on_dismiss)
+        self._show_dialog(ctx, bld)
+        return True
+
+    def _send_unpacked(self, ctx: Dict[str, Any], files: List[tuple]):
+        items = ctx["items"]
+        # подпись архива достаётся первому файлу
+        source = next((item for item in items if item["caption"]), items[0])
+        failed = 0
+        for index, (path, _, _) in enumerate(files):
+            item = dict(source)
+            if index:
+                carry = {k: v for k, v in item["carry"].items() if k != "effect_id"}
+                item.update(caption="", entities=None, carry=carry)
+            if not self._send_as_document(item, self._strip_geo(path)):
+                failed += 1
+        if failed:
+            self._error(tr("failed_n", n=failed))
+
+    def _strip_geo(self, path: str) -> str:
+        """Как сам Telegram при отправке файлом: убираем геометку из JPEG."""
+        if os.path.splitext(path)[1].lower() not in (".jpg", ".jpeg"):
+            return path
+        try:
+            from com.exteragram.messenger.utils.media import MediaUtils
+
+            clean = os.path.join(
+                tempfile.mkdtemp(dir=os.path.dirname(path)), os.path.basename(path)
+            )
+            if MediaUtils.removeGeolocation(path, clean) and os.path.isfile(clean):
+                return clean
+        except Exception:
+            self.logger.exception("geolocation not removed")
+        return path
+
+    @staticmethod
+    def _target_ext(item: Dict[str, Any], action_id: str, ext: str) -> Optional[str]:
+        """Расширение результата; None — файл уйдёт без изменений."""
+        if item["path"] is None:
+            return None
+        if action_id in ("original", "as_doc"):
+            return item["ext"]
+        if action_id in TO_EXT:
+            return TO_EXT[action_id] if item["ext"] in IMAGE_EXTS else None
+        return ext
+
+    def _handle_action(
+        self, ctx: Dict[str, Any], action_id: str, stem: str, ext: str, keep: bool
+    ):
+        items = ctx["items"]
+        if keep:
+            self._send_originals(items)  # альбом остаётся альбомом
+            return
+        if len(items) > 1 and self._is_secret(items[0]["peer"]):
+            self._info(tr("split_files"))  # в секретных чатах альбомов файлов нет
+        if _is_internal(self._temp_root()):
+            self._error(tr("err_storage"))
+            return
+        self._run_bg(lambda: self._process_items(items, action_id, stem, ext))
+
+    def _process_items(self, items: List[Dict[str, Any]], action_id: str, stem: str, ext: str):
+        album = len(items) > 1
+        failed = 0
+        ready: List[tuple] = []  # альбом: сначала готовим всё, потом отправляем вместе
+        skipped: List[Dict[str, Any]] = []
+        for index, item in enumerate(items, 1):
+            try:
+                target = self._target_ext(item, action_id, ext)
+                if target is None:
+                    skipped.append(item)
+                    continue
+                if album:
+                    item = dict(item, collect=ready)
+                    name = f"{stem}_{index}" if stem else item["stem"]
+                    if not stem and item["from_cache"]:
+                        name = f"photo_{index}"
+                else:
+                    name = stem
+                same = target == item["ext"] or {target, item["ext"]} == {".jpg", ".jpeg"}
+                if action_id in TO_EXT and not same:
+                    ok = self._convert_and_send(item, action_id, name)
+                elif action_id == "as_doc" and os.path.basename(item["path"]) == name + target:
+                    ok = self._send_as_document(item, item["path"])
+                else:
+                    ok = self._rename_and_send(item, name, target)
+            except Exception:
+                self.logger.exception("item failed")
+                ok = False
+            if not ok:
+                failed += 1
+        if skipped:  # без изменений: остаются своим альбомом
+            run_on_ui_thread(lambda: self._send_originals(skipped))
+        failed += self._send_album(ready)
+        if failed:
+            self._error(tr("failed_n", n=failed))
+
+    @staticmethod
+    def _is_secret(peer: Any) -> bool:
+        peer = int(peer or 0)
+        return peer > 0 and bool(peer & 0x4000000000000000)
+
+    def _send_album(self, ready: List[tuple]) -> int:
+        """Отправляет готовые файлы альбомами по 10, как это делает сам Telegram."""
+        ready = [(item, path) for item, path in ready if os.path.isfile(path)]
+        failed = 0
+        for start in range(0, len(ready), 10):
+            chunk = ready[start : start + 10]
+            group_id = None
+            if len(chunk) > 1 and not self._is_secret(chunk[0][0]["peer"]):
+                group_id = str(random.randrange(1, 2**62))
+            for number, (item, path) in enumerate(chunk, 1):
+                item = dict(item, collect=None)
+                if group_id:
+                    item["group"] = {"groupId": group_id}
+                    if number == len(chunk):  # без final альбом не уйдёт
+                        item["group"]["final"] = "1"
+                if not self._send_as_document(item, path):
+                    failed += 1
+        return failed
+
+    # ───────────────────────── отправка ─────────────────────────
+
+    def _send_originals(self, items: List[Dict[str, Any]], ungroup: bool = False):
+        """Повторяем исходные сообщения (UI-поток). ungroup — вынуть из альбома."""
+        last_in_group = {}
+        for item in items:
+            extra = getattr(item["params"], "params", None)
+            if extra is None or not extra.containsKey("groupId"):
+                continue
+            if str(extra.get("groupId")) == "0":  # одиночный файл
+                continue
+            if ungroup:
+                extra.remove("groupId")
+                extra.remove("final")
+            else:
+                last_in_group[str(extra.get("groupId"))] = extra
+        # без final Telegram будет вечно ждать остаток альбома
+        for extra in last_in_group.values():
+            extra.put("final", "1")
+        for item in items:
+            self._restore_caption(item)
+            self._replaying = True
+            try:
+                _get_helper(item["account"]).sendMessage(item["params"])
+            except Exception:
+                self.logger.exception("replay failed")
+                self._error(tr("err_prepare"))
+            finally:
+                self._replaying = False
+
+    def _restore_caption(self, item: Dict[str, Any]):
+        """Если к повторной отправке подпись исчезла из сообщения, возвращаем сохранённую."""
+        params = item["params"]
+        if item["caption"] and not getattr(params, "caption", None):
+            self.logger.warning("caption was lost before replay, restored")
+            params.caption = item["caption"]
+            params.entities = item["entities"]
+
+    def _send_as_document(self, item: Dict[str, Any], file_path: str) -> bool:
+        if not os.path.isfile(file_path):  # send_document в этом случае молчит
+            return False
+        if item.get("collect") is not None:
+            item["collect"].append((item, file_path))
+            return True
+        self._bypass_paths[file_path] = time.monotonic()
+        kwargs = dict(item["carry"])  # тред, ответ, расписание, эффект и т. п.
+        # без forceDocument Telegram может сделать из WEBP стикер, а из GIF/MP4 анимацию
+        kwargs["params"] = {"forceDocument": "1", **item.get("group", {})}
+        if not item["notify"]:
+            kwargs["notify"] = False
+        entities = item["entities"]
+        if entities is not None and not entities.isEmpty():
+            kwargs["entities"] = [entities.get(i) for i in range(entities.size())]
+        try:
+            send_document(
+                item["peer"],
+                file_path,
+                item["caption"] or None,
+                account=item["account"],
+                **kwargs,
+            )
+            return True
+        except Exception:
+            self.logger.exception("send_document failed")
+            return False
+
+    def _info(self, text: str):
+        run_on_ui_thread(lambda: BulletinHelper.show_info(text))
+
+    def _error(self, text: str):
+        run_on_ui_thread(lambda: BulletinHelper.show_error(text))
+
+    # ───────────────────────── временные файлы ─────────────────────────
+
+    def _temp_root(self) -> str:
+        if self._root is None:
+            cache_dir = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE)
+            self._root = os.path.join(str(cache_dir.getAbsolutePath()), "file_format_changer")
+        return self._root
+
+    def _new_job_dir(self) -> str:
+        # Отдельная папка на каждый файл: нет конфликтов имён, имя файла остаётся чистым
+        root = self._temp_root()
+        if _is_internal(root):
+            raise RuntimeError("internal cache: Telegram will not upload from it")
+        os.makedirs(root, exist_ok=True)  # кэш могли очистить
+        return tempfile.mkdtemp(dir=root)
+
+    def _cleanup_old_temp(self):
+        try:
+            # версии до 1.8 писали во внутренний кэш, откуда файлы не загружались
+            legacy = ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath()
+            shutil.rmtree(os.path.join(str(legacy), "file_format_changer"), ignore_errors=True)
+            root = self._temp_root()
+            if not os.path.isdir(root):
+                return
+            limit = time.time() - TEMP_TTL
+            for name in os.listdir(root):
+                full = os.path.join(root, name)
+                try:
+                    if os.path.getmtime(full) >= limit:
+                        continue
+                    if os.path.isdir(full):
+                        shutil.rmtree(full, ignore_errors=True)
+                    else:
+                        os.remove(full)
+                except OSError:
+                    pass
+        except Exception:
+            self.logger.exception("temp cleanup failed")
+
+    # ───────────────────────── конвертация ─────────────────────────
+
+    def _get_quality(self) -> int:
+        try:
+            idx = int(self.get_setting("jpeg_quality", 1))
+        except (TypeError, ValueError):
+            idx = 1
+        return [100, 92, 80][idx] if 0 <= idx <= 2 else 92
+
+    def _apply_exif(self, path: str, bitmap: Any, keep: List[Any]) -> Any:
+        """Учитываем поворот из EXIF, иначе фото с камеры после конвертации окажется «на боку»."""
+        try:
+            orientation = ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+            )
+            ops = EXIF_OPS.get(int(orientation))
+            if not ops:
+                return bitmap
+            matrix = Matrix()
+            for kind, value in ops:
+                if kind == "r":
+                    matrix.postRotate(value)
+                else:
+                    matrix.postScale(value[0], value[1])
+            rotated = Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, True
+            )
+            keep.append(rotated)
+            return rotated
+        except Exception:
+            self.logger.exception("EXIF orientation skipped")
+            return bitmap
+
+    def _flatten_on_white(self, bitmap: Any, keep: List[Any]) -> Any:
+        """JPG не поддерживает прозрачность — иначе она станет чёрной."""
+        flat = Bitmap.createBitmap(bitmap.getWidth(), bitmap.getHeight(), Bitmap.Config.ARGB_8888)
+        keep.append(flat)
+        canvas = Canvas(flat)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(bitmap, 0.0, 0.0, None)
+        return flat
+
+    def _write_pdf(self, bitmap: Any, out_path: str):
+        pdf = PdfDocument()
+        try:
+            info = PdfDocument.PageInfo.Builder(bitmap.getWidth(), bitmap.getHeight(), 1).create()
+            page = pdf.startPage(info)
+            page.getCanvas().drawBitmap(bitmap, 0.0, 0.0, None)
+            pdf.finishPage(page)
+            fos = FileOutputStream(out_path)
+            try:
+                pdf.writeTo(fos)
+            finally:
+                fos.close()
+        finally:
+            pdf.close()
+
+    def _write_image(self, bitmap: Any, out_path: str, fmt: Any, quality: int):
+        fos = FileOutputStream(out_path)
+        try:
+            ok = bitmap.compress(fmt, quality, fos)
+        finally:
+            fos.close()
+        if not ok:
+            raise RuntimeError("Bitmap.compress вернул false")
+
+    def _webp_format(self, quality: int) -> Any:
+        if Build.VERSION.SDK_INT >= 30:
+            return (
+                Bitmap.CompressFormat.WEBP_LOSSLESS
+                if quality >= 100
+                else Bitmap.CompressFormat.WEBP_LOSSY
+            )
+        return Bitmap.CompressFormat.WEBP
+
+    def _decode_bitmap(self, path: str) -> Any:
+        """Сначала читаем только размеры, затем декодируем с inSampleSize, чтобы не словить OOM."""
+        bounds = BitmapFactory.Options()
+        bounds.inJustDecodeBounds = True
+        BitmapFactory.decodeFile(path, bounds)
+        width, height = bounds.outWidth, bounds.outHeight
+        if width <= 0 or height <= 0:
+            return None
+        sample = 1
+        while (width // sample) * (height // sample) > MAX_PIXELS:
+            sample *= 2
+        options = BitmapFactory.Options()
+        options.inSampleSize = sample
+        bitmap = BitmapFactory.decodeFile(path, options)
+        if bitmap is not None and sample > 1:
+            self._info(tr("downscaled", w=bitmap.getWidth(), h=bitmap.getHeight()))
+        return bitmap
+
+    def _convert_and_send(self, ctx: Dict[str, Any], action_id: str, stem: str) -> bool:
+        src_path = ctx["path"]
+        quality = self._get_quality()
+        keep: List[Any] = []  # все созданные bitmap — освобождаем в finally
+
+        try:
+            bitmap = self._decode_bitmap(src_path)
+            if bitmap is None:
+                self._error(tr("err_read"))
+                return False
+            keep.append(bitmap)
+            bitmap = self._apply_exif(src_path, bitmap, keep)
+
+            out_dir = self._new_job_dir()
+            if action_id == "to_pdf":
+                out_path = os.path.join(out_dir, f"{stem}.pdf")
+                self._write_pdf(bitmap, out_path)
+            elif action_id == "to_png":
+                out_path = os.path.join(out_dir, f"{stem}.png")
+                self._write_image(bitmap, out_path, Bitmap.CompressFormat.PNG, 100)
+            elif action_id == "to_jpg":
+                if bitmap.hasAlpha():
+                    bitmap = self._flatten_on_white(bitmap, keep)
+                out_path = os.path.join(out_dir, f"{stem}.jpg")
+                self._write_image(bitmap, out_path, Bitmap.CompressFormat.JPEG, quality)
+            else:  # to_webp
+                out_path = os.path.join(out_dir, f"{stem}.webp")
+                self._write_image(bitmap, out_path, self._webp_format(quality), quality)
+
+            return self._send_as_document(ctx, out_path)
+        except Exception:
+            self.logger.exception("Image conversion failed")
+            self._error(tr("err_convert"))
+            return False
+        finally:
+            for bmp in keep:
+                try:
+                    if not bmp.isRecycled():
+                        bmp.recycle()
+                except Exception:
+                    pass
+
+    def _rename_and_send(self, ctx: Dict[str, Any], stem: str, new_ext: str) -> bool:
+        try:
+            out_path = os.path.join(self._new_job_dir(), f"{stem}{new_ext}")
+            shutil.copyfile(ctx["path"], out_path)
+            return self._send_as_document(ctx, out_path)
+        except Exception:
+            self.logger.exception("Extension rename failed")
+            return False
