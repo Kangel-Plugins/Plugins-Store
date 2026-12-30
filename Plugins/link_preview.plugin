@@ -1,0 +1,565 @@
+from urllib.parse import urlsplit
+
+from android.content.res import ColorStateList
+from android.graphics import Path
+from android.graphics.drawable import RippleDrawable, ShapeDrawable
+from android.graphics.drawable.shapes import PathShape
+from android.text import TextUtils
+from android.util import TypedValue
+from android.view import Gravity, View, ViewGroup
+from android.widget import FrameLayout, LinearLayout, TextView
+from android_utils import OnClickListener, run_on_ui_thread
+from androidx.core.graphics.drawable import RoundedBitmapDrawableFactory
+from base_plugin import BasePlugin
+from client_utils import get_connections_manager, send_request
+from hook_utils import get_field, get_method, get_private_field
+from java import dynamic_proxy, jint
+from org.telegram.messenger import (
+    AndroidUtilities, FileLoader, ImageLocation, ImageReceiver, LocaleController, MessageObject,
+    MessagePreviewParams, MessagesController, NotificationCenter, R, Utilities,
+)
+from org.telegram.tgnet import TLRPC
+from org.telegram.tgnet.tl import TL_account
+from org.telegram.ui.ActionBar import Theme
+from org.telegram.ui.Components import BackupImageView, CubicBezierInterpolator, ScaleStateListAnimator, ScrimOptions
+
+
+__id__ = "link_preview"
+__name__ = "Link Preview"
+__description__ = "Shows a Telegram preview above a link when it is held in a chat."
+__author__ = "@kotilnyaplugins"
+__icon__ = "kotekeblinb/5"
+__version__ = "1.0.0"
+__app_version__ = ">=13.1.1"
+__category__ = ["appearance", "chats", "media"]
+
+
+_WIDTH_DP = 312
+_MARGIN_DP = 12
+_RADIUS_DP = 19
+_PHOTO_INSET_DP = 3
+_MIN_PHOTO_RATIO = 1 / 2
+_MAX_PHOTO_RATIO = 1
+_DECODE_SCALE = 2
+_BLUR_SIZE_DP = 24
+_TIP_WIDTH_DP = 26
+_TIP_HEIGHT_DP = 10
+_TIP_OVERLAP_DP = 1.5
+_GAP_DP = 6
+_MENU_START_SCALE = 0.8
+_MENU_ANIMATION_MS = 350
+_PRESS_SCALE = 0.96
+_RELEASE_TENSION = 0.6
+_RIPPLE_ALPHA = 0.20
+_OPEN_ALPHA = 0.74
+_OPEN_FEEDBACK_MS = 90
+_SECRET_PREVIEWS_ENABLED = 1
+_FILL = ViewGroup.LayoutParams.MATCH_PARENT
+_WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+_ORIGIN = Gravity.LEFT | Gravity.TOP
+_dp = AndroidUtilities.dp
+
+
+def _web_url(value):
+    url = str(value or "").strip()
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if not parts.scheme:
+            url = "https:" + url if url.startswith("//") else "https://" + url
+            parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+            return None
+        if "." not in parts.hostname.strip(".") or parts.port == 0:
+            return None
+        return url
+    except ValueError:
+        return None
+
+
+def _text(value):
+    return " ".join(str(value or "").split())
+
+
+def _description(value):
+    return "\n".join(_text(line) for line in str(value or "").splitlines()).strip()
+
+
+def _matches_page(message, media, url):
+    page = media.webpage
+    if not isinstance(page, (TLRPC.TL_webPage, TLRPC.TL_webPagePending)):
+        return False
+    page_url = _web_url(page.url)
+    if not page_url:
+        return False
+    source, target = urlsplit(page_url), urlsplit(url)
+    if source.fragment != target.fragment:
+        return False
+    if MessagePreviewParams.areUrlsEqual(page_url, url):
+        return True
+    # telegram can strip query parameters from an automatic preview of a standalone url
+    return (
+        not media.manual
+        and source.hostname == target.hostname
+        and source.port == target.port
+        and source.path == target.path
+        and str(message.messageOwner.message or "").strip() == url
+    )
+
+
+def _clamp(value, low, high):
+    return max(low, min(value, high))
+
+
+def _placement(left, top, right, bottom, link_x, link_y, link_height, width, height, menu_height, gap):
+    # only a group taller than the entire viewport needs a smaller card
+    available = bottom - top - link_height - menu_height - gap
+    if available <= 0 or width <= 0 or height <= 0:
+        return None
+    scale = min(1.0, available / height, (right - left) / width)
+    if scale <= 0:
+        return None
+    x = _clamp(link_x - width * scale / 2, left, right - width * scale)
+    y = _clamp(link_y, top + height * scale + gap, bottom - link_height - menu_height)
+    return x, y - gap - height * scale, scale, y - link_y
+
+
+class _PhotoDelegate(dynamic_proxy(ImageReceiver.ImageReceiverDelegate)):
+    def __init__(self, logger):
+        super().__init__()
+        self.logger = logger
+
+    def didSetImage(self, receiver, ready, thumb, cached):
+        view = receiver.getParentView()
+        if not ready or thumb or view is None:
+            return
+        bitmap = receiver.getBitmap()
+        if bitmap is None or bitmap.isRecycled():
+            return
+        # the card animates the cover and text together
+        receiver.setCurrentAlpha(1.0)
+        view.setVisibility(View.VISIBLE)
+        if not receiver.isAspectFit() or view.getBackground() is not None:
+            return
+        try:
+            factor = max(bitmap.getWidth(), bitmap.getHeight()) / _dp(_BLUR_SIZE_DP)
+            blurred = Utilities.stackBlurBitmapWithScaleFactor(bitmap, factor)
+            background = RoundedBitmapDrawableFactory.create(view.getResources(), blurred)
+            background.setCornerRadius(_dp(_RADIUS_DP - _PHOTO_INSET_DP))
+            view.setBackground(background)
+            view.setClipToOutline(True)
+        except Exception as exc:
+            self.logger.warning(f"Preview backdrop unavailable: {type(exc).__name__}")
+
+    def didSetImageBitmap(self, image_type, key, drawable):
+        pass
+
+    def onAnimationReady(self, receiver):
+        pass
+
+
+def _photo_view(context, page, logger, account, allow_request):
+    photo = page.photo
+    width = _WIDTH_DP - 2 * _PHOTO_INSET_DP
+    min_height = round(width * _MIN_PHOTO_RATIO)
+
+    def select_size(sizes):
+        size = FileLoader.getClosestPhotoSizeWithSize(sizes, _dp(min_height), True, None, True)
+        return size if size is not None and size.w > 0 and size.h > 0 else None
+
+    size = select_size(photo.sizes) if photo is not None else None
+    document = page.document
+    is_video = document is not None and MessageObject.isVideoDocument(document)
+    use_video_thumb = size is None and is_video
+    if use_video_thumb:
+        # telegram video posts can carry the cover only in the document thumbnails
+        size = select_size(document.thumbs)
+    if size is None:
+        return None
+    if allow_request:
+        if use_video_thumb:
+            location = ImageLocation.getForDocument(size, document)
+        else:
+            location = ImageLocation.getForPhoto(size, photo)
+    else:
+        loader = FileLoader.getInstance(account)
+        path = loader.getPathToAttach(size, True)
+        if not path.isFile():
+            path = loader.getPathToAttach(size)
+        if not path.isFile():
+            return None
+        location = ImageLocation.getForPath(path.getAbsolutePath())
+    if location is None:
+        return None
+
+    ratio = size.h / size.w
+    # video thumbnail resolution does not determine the size of the video frame
+    small_photo = not is_video and size.w < _dp(width) and size.h < _dp(min_height)
+    height = min_height if small_photo else round(width * _clamp(ratio, _MIN_PHOTO_RATIO, _MAX_PHOTO_RATIO))
+    view = BackupImageView(context)
+    view.setVisibility(View.GONE)
+    if height == round(width * ratio):
+        view.setRoundRadius(_dp(_RADIUS_DP - _PHOTO_INSET_DP))
+    else:
+        view.setAspectFit(True)
+    receiver = view.getImageReceiver()
+    receiver.setCurrentAccount(account)
+    receiver.setDelegate(_PhotoDelegate(logger))
+    # telegram's decoder can halve a source only slightly larger than the filter
+    image_filter = f"{width * _DECODE_SCALE}_{height * _DECODE_SCALE}"
+    view.setImage(location, image_filter, None, 0, page)
+    params = LinearLayout.LayoutParams(_FILL, _dp(height))
+    inset = _dp(_PHOTO_INSET_DP)
+    params.setMargins(inset, inset, inset, 0)
+    view.setLayoutParams(params)
+    return view
+
+
+def _label(context, text, color, lines):
+    view = TextView(context)
+    view.setText(text)
+    view.setTextColor(color)
+    view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15 if lines == 1 else 14)
+    view.setIncludeFontPadding(False)
+    view.setMaxLines(lines)
+    view.setEllipsize(TextUtils.TruncateAt.END)
+    if lines == 1:
+        view.setTypeface(AndroidUtilities.bold())
+    return view
+
+
+def _tip_background(color):
+    # horizontal tangents blend both shoulders into the card and round the point
+    half = _TIP_WIDTH_DP / 2
+    shoulder = _TIP_OVERLAP_DP
+    handle = 5.5
+    path = Path()
+    path.moveTo(0, 0)
+    path.lineTo(0, shoulder)
+    path.cubicTo(handle, shoulder, half - handle, _TIP_HEIGHT_DP, half, _TIP_HEIGHT_DP)
+    path.cubicTo(half + handle, _TIP_HEIGHT_DP, _TIP_WIDTH_DP - handle, shoulder, _TIP_WIDTH_DP, shoulder)
+    path.lineTo(_TIP_WIDTH_DP, 0)
+    path.close()
+    drawable = ShapeDrawable(PathShape(path, _TIP_WIDTH_DP, _TIP_HEIGHT_DP))
+    drawable.getPaint().setColor(jint(color))
+    drawable.getPaint().setAntiAlias(True)
+    return drawable
+
+
+class _Card:
+    def __init__(self, dialog, title, description, photo):
+        context = dialog.getContext()
+        bg = Theme.getColor(Theme.key_actionBarDefaultSubmenuBackground, dialog.resourcesProvider)
+        fg = Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, dialog.resourcesProvider)
+        self.root = FrameLayout(context)
+        self.root.setAlpha(0.0)
+        self.root.setPivotX(0.0)
+        self.root.setPivotY(0.0)
+        # viewport fitting, menu expansion and press feedback each own their scale
+        self.reveal = FrameLayout(context)
+        self.reveal.setDuplicateParentStateEnabled(True)
+        self.root.addView(self.reveal, FrameLayout.LayoutParams(_FILL, _WRAP, _ORIGIN))
+        self.content = FrameLayout(context)
+        self.content.setDuplicateParentStateEnabled(True)
+        ScaleStateListAnimator.apply(self.content, 1.0 - _PRESS_SCALE, _RELEASE_TENSION)
+        self.reveal.addView(self.content, FrameLayout.LayoutParams(_FILL, _WRAP, _ORIGIN))
+        self.tip = View(context)
+        ink = Theme.multAlpha(fg, _RIPPLE_ALPHA)
+        self.tip.setBackground(_tip_background(bg))
+        self.tip.setDuplicateParentStateEnabled(True)
+        self.tip.setForeground(RippleDrawable(ColorStateList.valueOf(ink), None, _tip_background(fg)))
+        tail = _dp(_TIP_HEIGHT_DP)
+        params = FrameLayout.LayoutParams(_dp(_TIP_WIDTH_DP), tail, Gravity.LEFT | Gravity.BOTTOM)
+        params.bottomMargin = round(tail * _TIP_OVERLAP_DP / _TIP_HEIGHT_DP)
+        self.content.addView(self.tip, params)
+
+        body = LinearLayout(context)
+        body.setOrientation(LinearLayout.VERTICAL)
+        body.setBackground(Theme.createRoundRectDrawable(_dp(_RADIUS_DP), bg))
+        body.setDuplicateParentStateEnabled(True)
+        body.setForeground(Theme.createRadSelectorDrawable(ink, _RADIUS_DP, _RADIUS_DP))
+        if photo is not None:
+            body.addView(photo)
+        labels = LinearLayout(context)
+        labels.setOrientation(LinearLayout.VERTICAL)
+        labels.setPadding(_dp(14), _dp(11), _dp(14), _dp(13))
+        if title:
+            labels.addView(_label(context, title, fg, 1), LinearLayout.LayoutParams(_FILL, _WRAP))
+        if description:
+            params = LinearLayout.LayoutParams(_FILL, _WRAP)
+            if title:
+                params.topMargin = _dp(4)
+            labels.addView(_label(context, description, Theme.multAlpha(fg, 0.89), 2), params)
+        body.addView(labels, LinearLayout.LayoutParams(_FILL, _WRAP))
+        params = FrameLayout.LayoutParams(_FILL, _WRAP, _ORIGIN)
+        params.bottomMargin = tail
+        self.content.addView(body, params)
+
+    def show(self, dialog):
+        self.reveal.setScaleX(_MENU_START_SCALE)
+        self.reveal.setScaleY(_MENU_START_SCALE)
+        self.reveal.setAlpha(0.0)
+        self._animate_menu(dialog, 1.0, 1.0)
+
+    def dismiss(self, dialog):
+        self.reveal.animate().cancel()
+        self._animate_menu(dialog, _MENU_START_SCALE, 0.0)
+
+    def _animate_menu(self, dialog, scale, alpha):
+        # scrimoptions replaces the animator for each direction
+        menu_animation = get_private_field(dialog, "openAnimator")
+        animation = self.reveal.animate()
+        animation.setDuration(menu_animation.getDuration() if menu_animation is not None else _MENU_ANIMATION_MS)
+        animation.setInterpolator(
+            menu_animation.getInterpolator() if menu_animation is not None else CubicBezierInterpolator.EASE_OUT_QUINT
+        )
+        animation.scaleX(scale).scaleY(scale).alpha(alpha).start()
+
+    def confirm_open(self):
+        # keep the pressed appearance during native dismissal even for a very short tap
+        self.content.setStateListAnimator(None)
+        self.content.setScaleX(_PRESS_SCALE)
+        self.content.setScaleY(_PRESS_SCALE)
+        self.content.setAlpha(_OPEN_ALPHA)
+
+    def position(self, container, x, y, scale, link_x):
+        self.root.setX(x - container.getX())
+        self.root.setY(y - container.getY())
+        self.root.setScaleX(scale)
+        self.root.setScaleY(scale)
+        limit = _dp(_RADIUS_DP) + self.tip.getWidth() / 2
+        tip_x = _clamp((link_x - x) / scale, limit, self.root.getWidth() - limit)
+        self.tip.setX(tip_x - self.tip.getWidth() / 2)
+        self.reveal.setPivotX(tip_x)
+        self.reveal.setPivotY(self.root.getHeight() - _dp(_GAP_DP))
+        self.root.setAlpha(1.0)
+
+
+class _PageUpdate(dynamic_proxy(NotificationCenter.NotificationCenterDelegate)):
+    def __init__(self, preview, page_id):
+        super().__init__()
+        self.preview = preview
+        self.page_id = page_id
+
+    def didReceivedNotification(self, event, account, args):
+        if self.preview is None or account != self.preview.account:
+            return
+        page = args[0].get(self.page_id)
+        if page is not None:
+            self.preview.receive(page)
+
+
+class _Preview:
+    def __init__(self, plugin, chat, dialog):
+        self.plugin = plugin
+        self.dialog = dialog
+        self.menu = get_private_field(dialog, "optionsContainer")
+        self.drawable = get_private_field(dialog, "scrimDrawable")
+        self.account = chat.getCurrentAccount()
+        self.allow_request = (
+            not chat.isSecretChat()
+            or MessagesController.getInstance(self.account).secretWebpagePreview == _SECRET_PREVIEWS_ENABLED
+        )
+        self.request_id = 0
+        self.observer = None
+        self.card = None
+        self.pending_photo = None
+        self.opening = False
+
+    def start(self, message, url):
+        if self.menu is None or self.drawable is None:
+            self.plugin.logger.warning("Missing link or menu geometry")
+            return
+        media = MessageObject.getMedia(message) if message is not None else None
+        if media is not None and _matches_page(message, media, url):
+            self.plugin.logger.debug("Using message preview")
+            self.receive(media.webpage)
+        elif self.allow_request:
+            req = TL_account.getWebPagePreview()
+            req.message = url
+            self.request_id = send_request(req, self._response, account=self.account)
+            self.plugin.logger.debug("Requested Telegram preview")
+        else:
+            self.plugin.logger.debug("Secret chat preview request disabled")
+
+    def _response(self, response, error):
+        if error is not None:
+            self.plugin.logger.warning(f"Telegram preview request failed, code={error.code}")
+        media = response.media if error is None and response is not None else None
+        page = media.webpage if media is not None else None
+        run_on_ui_thread(lambda: self.receive(page))
+
+    def _unsubscribe(self):
+        if self.observer is not None:
+            self.observer.preview = None
+            NotificationCenter.getInstance(self.account).removeObserver(
+                self.observer, NotificationCenter.didReceivedWebpagesInUpdates
+            )
+            self.observer = None
+
+    def receive(self, page):
+        if self.plugin.active is not self or not self.dialog.isShowing() or self.card is not None:
+            return
+        self.request_id = 0
+        self._unsubscribe()
+        if isinstance(page, TLRPC.TL_webPagePending) and page.id:
+            self.observer = _PageUpdate(self, page.id)
+            NotificationCenter.getInstance(self.account).addObserver(
+                self.observer, NotificationCenter.didReceivedWebpagesInUpdates
+            )
+            return
+        title = _text(page.title) if page is not None else ""
+        description = _description(page.description) if page is not None else ""
+        if not title and not description:
+            self.plugin.logger.debug("No preview text")
+            return
+        try:
+            photo = _photo_view(self.dialog.getContext(), page, self.plugin.logger, self.account, self.allow_request)
+        except Exception as exc:
+            self.plugin.logger.warning(f"Preview photo unavailable: {type(exc).__name__}")
+            photo = None
+        card = _Card(self.dialog, title, description, photo)
+        # backupimageview starts loading only when attached to a window
+        if photo is not None:
+            card.root.setVisibility(View.INVISIBLE)
+        params = FrameLayout.LayoutParams(_dp(_WIDTH_DP), _WRAP, _ORIGIN)
+        self.menu.getParent().addView(card.root, params)
+        self.card = card
+        if photo is not None and photo.getVisibility() != View.VISIBLE:
+            self.pending_photo = photo
+            self.plugin.logger.debug("Waiting for preview photo")
+            return
+        self._show_card()
+
+    def _show_card(self):
+        self.pending_photo = None
+        self.card.root.setOnClickListener(OnClickListener(self._open))
+        self.card.root.setVisibility(View.VISIBLE)
+        self.card.show(self.dialog)
+        self.plugin.logger.debug("Preview shown")
+
+    def _open(self, view):
+        if self.opening or self.plugin.active is not self or not self.dialog.isShowing():
+            return
+        self.plugin.logger.info("Preview tapped")
+        # reuse the native action with the original span and browser preferences
+        options = get_private_field(self.dialog, "options")
+        if options is not None:
+            labels = (LocaleController.getString(R.string.Open), LocaleController.getString(R.string.OpenInTelegramBrowser2))
+            for index in range(options.getItemsCount()):
+                item = options.getItemAt(index)
+                if item is not None and hasattr(item, "getTextView") and str(item.getTextView().getText()) in labels:
+                    self.opening = True
+                    self.card.confirm_open()
+                    run_on_ui_thread(lambda: self._perform_open(item), _OPEN_FEEDBACK_MS)
+                    return
+        self.plugin.logger.warning("Native open action unavailable")
+
+    def _perform_open(self, item):
+        if self.plugin.active is self and self.dialog.isShowing():
+            item.performClick()
+
+    def layout(self):
+        # changing the photo from gone to visible triggers a layout at its full height
+        if self.pending_photo is not None:
+            if self.pending_photo.getVisibility() != View.VISIBLE:
+                return
+            self._show_card()
+        dialog = self.dialog
+        menu = self.menu
+        container = menu.getParent()
+        bounds = self.drawable.getBounds()
+        margin = _dp(_MARGIN_DP)
+        left = container.getPaddingLeft() + margin
+        right = container.getWidth() - container.getPaddingRight() - margin
+        link_x = bounds.exactCenterX() + self.plugin.tx1.getFloat(dialog) + self.plugin.tx2.getFloat(dialog)
+        link_y = bounds.top + self.plugin.ty2.getFloat(dialog)
+        placement = _placement(
+            left, container.getPaddingTop() + margin, right, container.getHeight() - container.getPaddingBottom() - margin,
+            link_x, link_y, bounds.height(), self.card.root.getWidth(), self.card.root.getHeight(),
+            menu.getHeight(), _dp(_GAP_DP),
+        )
+        if placement is None:
+            self.card.root.setAlpha(0.0)
+            return
+        x, y, scale, offset = placement
+        # scrimoptions draws the link after its children and interpolates ty1 during opening
+        self.plugin.ty1.setFloat(dialog, float(offset))
+        menu.setY(link_y + offset + bounds.height() - container.getY())
+        menu.getChildAt(0).setPivotY(_dp(6))
+        self.card.position(container, x, y, scale, link_x)
+
+    def close(self, dismissing):
+        self._unsubscribe()
+        if self.request_id:
+            get_connections_manager(self.account).cancelRequest(self.request_id, True)
+            self.request_id = 0
+        if self.card is not None:
+            root = self.card.root
+            if self.pending_photo is not None:
+                self.pending_photo = None
+                self.menu.getParent().removeView(root)
+                return
+            root.setOnClickListener(None)
+            if dismissing:
+                self.card.dismiss(self.dialog)
+            else:
+                self.card.reveal.animate().cancel()
+                self.plugin.ty1.setFloat(self.dialog, 0.0)
+                self.menu.getParent().removeView(root)
+
+
+class LinkPreviewPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.active = None
+        self.tx1 = get_field(ScrimOptions, "scrimDrawableTx1")
+        self.tx2 = get_field(ScrimOptions, "scrimDrawableTx2")
+        self.ty1 = get_field(ScrimOptions, "scrimDrawableTy1")
+        self.ty2 = get_field(ScrimOptions, "scrimDrawableTy2")
+        if any(field is None for field in (self.tx1, self.tx2, self.ty1, self.ty2)):
+            raise RuntimeError("Unsupported ScrimOptions geometry")
+        long_press = get_method(
+            "org.telegram.ui.ChatActivity", "didLongPressLink", "org.telegram.ui.Cells.ChatMessageCell",
+            MessageObject, "android.text.style.CharacterStyle", "java.lang.String",
+        )
+        hooks = (
+            (long_press, self._on_link),
+            (get_method(ScrimOptions, "layout"), self._on_layout),
+            (get_method(ScrimOptions, "dismiss"), self._on_dismiss),
+            (get_method(ScrimOptions, "dismissFast"), self._on_dismiss),
+        )
+        for method, callback in hooks:
+            if method is None or self.hook_method(method, after=callback) is None:
+                raise RuntimeError(f"Unable to register {callback.__name__}")
+        self.logger.info("Link preview loaded")
+
+    def _on_link(self, param):
+        chat = param.thisObject
+        dialog = chat.getVisibleDialog()
+        url = _web_url(param.args[3])
+        if not url or not isinstance(dialog, ScrimOptions) or not dialog.isShowing():
+            return
+        self._clear()
+        self.logger.info("Link held")
+        self.active = _Preview(self, chat, dialog)
+        self.active.start(param.args[1], url)
+
+    def _on_layout(self, param):
+        preview = self.active
+        if preview is not None and preview.card is not None and preview.dialog == param.thisObject:
+            preview.layout()
+
+    def _on_dismiss(self, param):
+        if self.active is not None and self.active.dialog == param.thisObject:
+            self.logger.info("Link menu closed")
+            self._clear(dismissing=True)
+
+    def _clear(self, dismissing=False):
+        preview, self.active = self.active, None
+        if preview is not None:
+            preview.close(dismissing)
+
+    def on_plugin_unload(self):
+        run_on_ui_thread(self._clear)
+        self.logger.info("Link preview unloaded")
