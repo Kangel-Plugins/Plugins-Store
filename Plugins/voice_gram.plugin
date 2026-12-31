@@ -2,11 +2,19 @@
 """VoiceGram — локальная обработка выбранного аудио и отправка через клиент."""
  
 import array
+import queue
+import tempfile
+try:
+    import audioop as _audioop
+except ImportError:
+    _audioop = None
 from contextlib import contextmanager
+from functools import lru_cache
 import colorsys
 import math
 import os
 import shutil
+import struct
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -46,7 +54,7 @@ __description__ = (
     "Долгое нажатие на сообщение или кнопку отправки видео."
 )
 __author__ = "morgme (@morgmeplugins)"
-__version__ = "2.5.1"
+__version__ = "2.7.0"
 __min_version__ = "13.1.1"
 __icon__ = "morgmeplugins/4"
 __category__ = ["tools", "media"]
@@ -61,6 +69,7 @@ SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 GAIN_OPTIONS = [1.0, 1.5, 2.0, 3.0, -1.0]  # -1.0 = Auto-Normalize
 SAMPLE_RATES = [16000, 24000, 48000]
 MAX_DURATION_SEC = 300.0
+MAX_PCM_SAMPLES = 30_000_000  # About 57 MiB of decoded mono PCM.
 MEDIA_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".3gp", ".avi", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".flac")
 
 LP_IN_SCREEN = 0x00000100
@@ -85,9 +94,10 @@ _T: Dict[str, Tuple[str, str, str]] = {
     "undo": ("Вернуть границы", "Restore selection", "Відновити межі"),
     "unchanged": ("Нет длинных тихих краёв", "No quiet edges detected", "Немає довгих тихих країв"),
     "scan": ("Поиск тишины…", "Detecting quiet edges…", "Пошук тиші…"),
-    "scale": ("Шкала времени • потяните края", "Timeline • drag the handles", "Шкала часу • потягніть краї"),
+    "scale": ("Тяните края выше шкалы для точной обрезки", "Drag handles above the timeline for fine control", "Тягніть краї вище шкали для точного обрізання"),
     "restricted": ("Для этого сообщения сохранение недоступно", "This message cannot be saved", "Для цього повідомлення збереження недоступне"),
     "send_error": ("Не удалось отправить голосовое", "Could not send voice message", "Не вдалося надіслати голосове"),
+    "opus_error": ("Не удалось создать голосовое Opus. Попробуйте сохранить файл.", "Could not create an Opus voice message. Try saving the file.", "Не вдалося створити голосове Opus. Спробуйте зберегти файл."),
     "codec_error": ("Нет доступного аудиокодировщика", "No audio encoder available", "Немає доступного аудіокодера"),
     "unavailable": ("Не удалось открыть студию", "Studio unavailable", "Не вдалося відкрити студію"),
     "read_error": ("Не удалось прочитать аудио", "Cannot read audio", "Не вдалося прочитати аудіо"),
@@ -119,7 +129,7 @@ _T: Dict[str, Tuple[str, str, str]] = {
     "storage": ("Проверьте свободное место и доступ к файлу", "Check storage space and file access", "Перевірте вільне місце й доступ до файлу"),
     "err_no_chat": ("Не удалось определить чат", "Could not detect current chat", "Не вдалося визначити чат"),
     "err_too_short": ("Выбранный фрагмент слишком короткий", "Selected segment is too short", "Вибраний фрагмент занадто короткий"),
-    "trim_hint": ("Потяните края волны для обрезки", "Drag waveform edges to trim", "Потягніть краї хвилі для обрізки"),
+    "trim_hint": ("Для точной обрезки ведите край выше волны", "Drag above the waveform for fine trimming", "Для точного обрізання ведіть край вище хвилі"),
     "lbl_speed": ("Скорость", "Speed", "Швидкість"),
     "lbl_volume": ("Громкость", "Volume", "Гучність"),
     "vol_100": ("100%", "100%", "100%"),
@@ -190,11 +200,11 @@ _T: Dict[str, Tuple[str, str, str]] = {
     "s_copy_log": ("Скопировать отчёт диагностики", "Copy diagnostic log", "Скопіювати звіт діагностики"),
     "s_log_copied": ("Диагностика скопирована", "Diagnostics copied", "Діагностику скопійовано"),
     "s_footer": (
-        "VoiceGram v2.5.1 · Автор: morgme (@morgmeplugins)\n"
+        "VoiceGram v2.7.0 · Автор: morgme (@morgmeplugins)\n"
         "Зажмите кнопку отправки при выборе видео или удерживайте сообщение в чате -> «Отправить как голосовое».",
-        "VoiceGram v2.5.1 · Author: morgme (@morgmeplugins)\n"
+        "VoiceGram v2.7.0 · Author: morgme (@morgmeplugins)\n"
         "Long-press Send when picking a video or long-press a chat message -> “Send as voice”.",
-        "VoiceGram v2.5.1 · Автор: morgme (@morgmeplugins)\n"
+        "VoiceGram v2.7.0 · Автор: morgme (@morgmeplugins)\n"
         "Затисніть кнопку надсилання при виборі відео або утримуйте повідомлення в чаті -> «Надіслати як голосове».",
     ),
 }
@@ -245,7 +255,7 @@ def tr(key: str, *args: Any) -> str:
 # Logging, Reflection & Android Utilities
 # ---------------------------------------------------------------------------
 def _lg(event: str) -> None:
-    # Only constant event labels are retained. Never copy exceptions or paths.
+    # Record event names and exception types only. Messages can contain file paths.
     _DEBUG.append("%s %s" % (time.strftime("%H:%M:%S"), event))
     del _DEBUG[:-120]
 
@@ -280,8 +290,8 @@ def _tone(h: float, s: float, l: float, alpha: int = 255) -> int:
 
 
 def _fmt_time(sec: float) -> str:
-    ticks = max(0, round(sec * 10))
-    return "%d:%02d.%d" % (ticks // 600, ticks // 10 % 60, ticks % 10)
+    ticks = max(0, round(sec * 100))
+    return "%d:%02d.%02d" % (ticks // 6000, ticks // 100 % 60, ticks % 100)
 
 
 def _to_int(v: Any, d: int = 0) -> int:
@@ -420,24 +430,66 @@ def _cache_dir() -> str:
     return d
 
 
-def _is_valid_ogg(path: str) -> bool:
+def _is_valid_ogg(path: str, expected_seconds: float, expected_packets: int) -> bool:
+    """Check the structure of a single mono Opus stream before staging it."""
+    header = struct.Struct("<4sBBqIIIB")
+    stream_id = None
+    page_number = packet_count = packet_size = 0
+    prefix = bytearray()
     try:
-        if not os.path.exists(path) or os.path.getsize(path) < 64:
-            return False
-        with open(path, "rb") as f:
-            head = f.read(512)
-            if not head.startswith(b"OggS") or b"OpusHead" not in head:
-                return False
-            f.seek(max(0, os.path.getsize(path) - 65536))
-            tail = f.read()
-            pos = tail.rfind(b"OggS")
-            if pos < 0 or pos + 27 > len(tail):
-                return False
-            segments = tail[pos + 26]
-            data = pos + 27 + segments
-            return (data <= len(tail) and data + sum(tail[pos+27:data]) == len(tail)
-                    and int.from_bytes(tail[pos+6:pos+14], "little", signed=True) > 0)
-    except Exception:
+        with open(path, "rb") as source:
+            while True:
+                raw = source.read(header.size)
+                if len(raw) != header.size:
+                    return False
+                magic, version, flags, granule, serial, sequence, _, count = header.unpack(raw)
+                if magic != b"OggS" or version != 0 or sequence != page_number:
+                    return False
+                if stream_id is None:
+                    stream_id = serial
+                if serial != stream_id or bool(flags & 2) != (page_number == 0):
+                    return False
+                if bool(flags & 1) != bool(packet_size):
+                    return False
+                page_number += 1
+
+                sizes = source.read(count)
+                if len(sizes) != count:
+                    return False
+                payload_size = sum(sizes)
+                payload = source.read(payload_size)
+                if len(payload) != payload_size:
+                    return False
+
+                offset = 0
+                for size in sizes:
+                    if packet_count < 2 and len(prefix) < 19:
+                        take = min(size, 19 - len(prefix))
+                        prefix.extend(payload[offset:offset + take])
+                    packet_size += size
+                    offset += size
+                    # A 255-byte segment continues into the next segment or page.
+                    if size == 255:
+                        continue
+                    if not packet_size:
+                        return False
+                    if packet_count == 0 and (packet_size < 19 or prefix[:10] != b"OpusHead\x01\x01"):
+                        return False
+                    if packet_count == 1 and (packet_size < 16 or prefix[:8] != b"OpusTags"):
+                        return False
+                    packet_count += 1
+                    packet_size = 0
+                    prefix.clear()
+
+                # Android can finish writing a complete page without setting EOS.
+                if not source.peek(1):
+                    # OpusHead and OpusTags precede the encoded audio packets.
+                    if packet_size or packet_count != expected_packets + 2 or granule <= 0:
+                        return False
+                    return abs(granule / 48000 - expected_seconds) <= 0.12
+                if flags & 4:
+                    return False
+    except OSError:
         return False
 
 
@@ -750,6 +802,11 @@ class WaveformTrimmerView:
         self.max_gap = 1.0
         self.active_handle: Optional[str] = None
         self.destroyed = False
+        self._redraw_pending = False
+        self._bar_geometry = None
+        self._last_x = self._down_y = 0.0
+        self._last_seek = 0.0
+        self._seek_fraction = None
 
         self.bmp = None
         self.canvas = None
@@ -781,6 +838,7 @@ class WaveformTrimmerView:
     def set_bars(self, bars: List[float]) -> None:
         if bars:
             self.bars = list(bars)
+            self._bar_geometry = None
         self.redraw()
 
     def set_trim(self, start: float, end: float) -> None:
@@ -803,6 +861,11 @@ class WaveformTrimmerView:
 
     def destroy(self):
         self.destroyed = True
+        self._bar_geometry = None
+        try:
+            self.view.setOnTouchListener(None)
+        except Exception:
+            _lg("detach waveform touch")
         self.image.setImageDrawable(cast(Drawable, None))
         self.bmp = self.canvas = None
 
@@ -815,12 +878,25 @@ class WaveformTrimmerView:
             w = dp(312)
             h = dp(78)
         if self.bmp is None or self.bmp_w != w or self.bmp_h != h:
+            self._bar_geometry = None
             self.bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             self.canvas = Canvas(self.bmp)
             self.bmp_w = w
             self.bmp_h = h
             self.image.setImageBitmap(self.bmp)
         return self.canvas is not None
+
+    def _request_frame(self):
+        if self.destroyed or self._redraw_pending:
+            return
+        self._redraw_pending = True
+        def draw():
+            self._redraw_pending = False
+            self.redraw()
+        try:
+            self.view.postOnAnimation(R(draw))
+        except Exception:
+            draw()
 
     def redraw(self) -> None:
         if self.destroyed:
@@ -848,15 +924,17 @@ class WaveformTrimmerView:
             min_bh = dpf(6.0)
             rad = bar_w * 0.5
 
-            for i, amp in enumerate(self.bars):
-                frac = (i + 0.5) / float(n)
-                bx = pad_x + i * step + (step - bar_w) * 0.5
-                bh = min_bh + max(0.0, min(1.0, float(amp))) * (max_bh - min_bh)
-                top = cy - bh * 0.5
-                bot = cy + bh * 0.5
-                paint = self.p_active if (self.trim_start <= frac <= self.trim_end) else self.p_inactive
-                rect = RectF(float(bx), float(top), float(bx + bar_w), float(bot))
-                self.canvas.drawRoundRect(rect, float(rad), float(rad), paint)
+            if self._bar_geometry is None:
+                geometry = []
+                for i, amp in enumerate(self.bars):
+                    fraction = (i + 0.5) / n
+                    x = pad_x + i * step + (step - bar_w) * 0.5
+                    height = min_bh + max(0.0, min(1.0, amp)) * (max_bh - min_bh)
+                    geometry.append((fraction, RectF(x, cy-height/2, x+bar_w, cy+height/2)))
+                self._bar_geometry = geometry
+            for fraction, rect in self._bar_geometry:
+                selected = self.trim_start <= fraction <= self.trim_end
+                self.canvas.drawRoundRect(rect, rad, rad, self.p_active if selected else self.p_inactive)
 
             hw = dpf(8.0)
             for hx in (x1, x2):
@@ -866,10 +944,10 @@ class WaveformTrimmerView:
 
             self.image.invalidate()
         except Exception:
-            pass
+            _lg("waveform redraw")
 
     def _on_touch(self, v: Any, e: Any) -> bool:
-        if not v.isEnabled():
+        if self.destroyed or not v.isEnabled():
             return False
         action = int(e.getActionMasked())
         w = float(v.getWidth() or self.bmp_w or dp(312))
@@ -883,6 +961,7 @@ class WaveformTrimmerView:
                 v.getParent().requestDisallowInterceptTouchEvent(True)
             except Exception:
                 pass
+            self._last_x, self._down_y = x, float(e.getY())
             d_left = abs(frac - self.trim_start)
             d_right = abs(frac - self.trim_end)
             thresh = min(0.12, dpf(22) / usable_w)
@@ -892,35 +971,53 @@ class WaveformTrimmerView:
                 self.active_handle = "right"
             else:
                 self.active_handle = "seek"
+                self._seek_fraction = frac
+                self._last_seek = time.monotonic()
                 if self.on_seek is not None and self.trim_start <= frac <= self.trim_end:
                     self.on_seek(frac)
             return True
 
-        if action == 2:
+        if action in (1, 2) and self.active_handle == "seek" and self.on_seek is not None:
+            now = time.monotonic()
+            if (self.trim_start <= frac <= self.trim_end and frac != self._seek_fraction
+                    and (action == 1 or now - self._last_seek >= 0.05)):
+                self._last_seek = now
+                self._seek_fraction = frac
+                self.on_seek(frac)
+        if action in (1, 2) and self.active_handle in ("left", "right"):
+            # Lift the finger above the handle to reduce horizontal sensitivity.
+            lift = max(0.0, self._down_y - float(e.getY()))
+            precision = 1.0 + min(19.0, lift / max(1, dpf(5)))
+            delta = (x - self._last_x) / (usable_w * precision)
+            self._last_x = x
+            edge = self.trim_start if self.active_handle == "left" else self.trim_end
+            frac = edge + delta
             if self.active_handle == "left":
                 nf = max(0.0, min(self.trim_end - self.min_gap, frac))
                 if abs(nf - self.trim_start) > 0.00001:
                     self.trim_start = nf
                     self.trim_end = min(self.trim_end, nf + self.max_gap)
-                    self.redraw()
+                    self._request_frame()
                     self.on_trim_change(self.trim_start, self.trim_end)
             elif self.active_handle == "right":
                 nf = min(1.0, max(self.trim_start + self.min_gap, frac))
                 if abs(nf - self.trim_end) > 0.00001:
                     self.trim_end = nf
                     self.trim_start = max(self.trim_start, nf - self.max_gap)
-                    self.redraw()
+                    self._request_frame()
                     self.on_trim_change(self.trim_start, self.trim_end)
-            return True
+            if action == 2:
+                return True
 
         if action in (1, 3):
+            v.getParent().requestDisallowInterceptTouchEvent(False)
             self.active_handle = None
             return True
         return False
 
 
 # ---------------------------------------------------------------------------
-# Audio Engine: High-Quality PCM Decode + Linear Resample + Opus/AAC Encode
+# Audio decoding, editing and encoding
 # ---------------------------------------------------------------------------
 def _probe_audio_info(file_path: str) -> Dict[str, Any]:
     extractor = MediaExtractor()
@@ -960,7 +1057,7 @@ def _selection(duration, start, end):
 
 
 def _audio_error(exc):
-    for key in ("codec_error", "read_error", "err_too_short", "limit", "no_audio_track", "err_no_chat"):
+    for key in ("opus_error", "codec_error", "read_error", "err_too_short", "limit", "no_audio_track", "err_no_chat"):
         if str(exc) == tr(key):
             return tr(key)
     return tr("storage" if isinstance(exc, OSError) else "failed")
@@ -992,10 +1089,15 @@ def _levels(samples, rate, cancel=None):
     step = max(1, rate // 8000)
     hop = max(1, rate // 50)
     levels = []
-    for pos in range(0, len(samples), hop):
+    for start in range(0, len(samples), hop * 64):
         _check_cancel(cancel)
-        block = samples[pos:pos + hop:step]
-        levels.append(math.sqrt(sum(x*x for x in block) / len(block)))
+        chunk = samples[start:start + hop * 64]
+        for pos in range(0, len(chunk), hop):
+            block = chunk[pos:pos + hop:step]
+            if _audioop is not None:
+                levels.append(_audioop.rms(block, 2))
+            else:
+                levels.append(math.sqrt(sum(x*x for x in block) / len(block)))
     return levels
 
 
@@ -1040,14 +1142,80 @@ def _envelope(levels, count=80):
     return [0.04 + 0.96 * min(1, x / ref) ** 0.8 for x in bars]
 
 
+class _DiskPCM:
+    """Seekable mono samples. TemporaryFile is unlinked on Android when opened."""
+
+    def __init__(self):
+        self.file = tempfile.TemporaryFile(dir=_cache_dir())
+        self.count = 0
+
+    def __len__(self):
+        return self.count
+
+    def frombytes(self, data):
+        if self.file.tell() != self.count * 2:
+            self.file.seek(0, 2)
+        self.file.write(data)
+        self.count += len(data) // 2
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, end, step = index.indices(self.count)
+            self.file.seek(start * 2)
+            data = self.file.read(2 * max(0, end - start))
+            samples = array.array("h", data)
+            return samples if step == 1 else samples[::step]
+        if index < 0:
+            index += self.count
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        self.file.seek(index * 2)
+        return struct.unpack("<h", self.file.read(2))[0]
+
+    def __setitem__(self, index, samples):
+        start, end, step = index.indices(self.count)
+        if step != 1 or len(samples) != end - start:
+            raise ValueError("invalid PCM block")
+        self.file.seek(start * 2)
+        self.file.write(samples)
+
+    def close(self):
+        self.file.close()
+
+    def __del__(self):
+        stream = getattr(self, "file", None)
+        if stream is not None:
+            stream.close()
+
+
+def _pcm_buffer(samples):
+    if samples <= 480000:
+        return array.array("h")
+    limit = 2400000
+    try:
+        runtime = jclass("java.lang.Runtime").getRuntime()
+        headroom = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()
+        limit = max(480000, min(limit, int(headroom) // 32))
+    except Exception:
+        # Some plugin hosts restrict access to Runtime. Keep the fixed upper bound.
+        limit = 2400000
+    if samples <= limit:
+        return array.array("h")
+    available = shutil.disk_usage(_cache_dir()).free
+    if available < samples * 2 + 4 * 1024 * 1024:
+        raise OSError("PCM storage")
+    return _DiskPCM()
+
+
 def _decode_to_pcm_mono(
     file_path: str,
     start_sec: float,
     end_sec: float,
     progress_cb: Optional[Callable[[float], None]] = None,
     cancel_flag: Optional[List[bool]] = None,
+    stream=None,
 ) -> Tuple[array.array, int]:
-    """Декодирует аудиодорожку любого видео/аудио в 16-bit PCM mono (LITTLE_ENDIAN)."""
+    """Decode the selected interval to signed 16-bit mono PCM."""
     extractor = MediaExtractor()
     codec = None
     try:
@@ -1088,19 +1256,25 @@ def _decode_to_pcm_mono(
         codec.start()
 
         info = MediaCodec.BufferInfo()
-        pcm_mono = array.array("h")
+        if not 0 < out_sr <= 384000:
+            raise RuntimeError(tr("read_error"))
+        pcm_mono = _pcm_buffer((end_us - start_us) * out_sr // 1000000)
+        reusable = None
         saw_input_eos = False
         saw_output_eos = False
         span_us = max(1, end_us - start_us)
         last_prog_t = 0.0
 
-        last_io = time.monotonic()
+        last_io = last_sample = time.monotonic()
         while not saw_output_eos:
+            if time.monotonic() - last_sample > 15:
+                raise RuntimeError(tr("read_error"))
             if cancel_flag and cancel_flag[0]:
                 raise RuntimeError("cancelled")
 
+            in_idx = -1
             if not saw_input_eos:
-                in_idx = int(codec.dequeueInputBuffer(10000))
+                in_idx = int(codec.dequeueInputBuffer(0))
                 if in_idx >= 0:
                     last_io = time.monotonic()
                     in_buf = codec.getInputBuffer(in_idx)
@@ -1118,7 +1292,9 @@ def _decode_to_pcm_mono(
                             codec.queueInputBuffer(in_idx, 0, sample_sz, pts, 0)
                             extractor.advance()
 
-            out_idx = int(codec.dequeueOutputBuffer(info, 10000))
+            # Continue feeding the codec while input slots are available.
+            wait_us = 0 if in_idx >= 0 else 1000
+            out_idx = int(codec.dequeueOutputBuffer(info, wait_us))
             if out_idx >= 0:
                 last_io = time.monotonic()
             elif time.monotonic() - last_io > 12:
@@ -1140,8 +1316,9 @@ def _decode_to_pcm_mono(
                 first = max(0, ((start_us - pts) * out_sr + 999999) // 1000000)
                 last = min(sz // frame_bytes, ((end_us - pts) * out_sr + 999999) // 1000000)
                 if first < last:
+                    last_sample = time.monotonic()
                     # Bound malformed streams with repeating or inconsistent timestamps.
-                    if len(pcm_mono) + last - first > (span_us * out_sr // 1000000) + out_sr:
+                    if len(pcm_mono) + last - first > min(MAX_PCM_SAMPLES, (span_us * out_sr // 1000000) + out_sr):
                         raise RuntimeError(tr("read_error"))
                     out_buf = codec.getOutputBuffer(out_idx)
                     out_buf.order(ByteOrder.LITTLE_ENDIAN)
@@ -1149,24 +1326,24 @@ def _decode_to_pcm_mono(
                     out_buf.position(int(info.offset) + first * frame_bytes)
                     even_sz = (last - first) * frame_bytes
                     if even_sz > 0:
-                        jbuf = jarray(jbyte)(even_sz)
-                        out_buf.get(jbuf)
-                        raw = _jbytes_to_py(jbuf)
-                        arr = array.array("h")
-                        arr.frombytes(raw)
-                        if out_ch > 1:
-                            total_frames = len(arr) // out_ch
-                            if out_ch == 2:
-                                for fi in range(total_frames):
-                                    s = (arr[fi * 2] + arr[fi * 2 + 1]) >> 1
-                                    pcm_mono.append(s)
-                            else:
-                                for fi in range(total_frames):
-                                    base_i = fi * out_ch
-                                    s = sum(arr[base_i : base_i + out_ch]) // out_ch
-                                    pcm_mono.append(s)
+                        if reusable is None or len(reusable) != even_sz:
+                            reusable = jarray(jbyte)(even_sz)
+                        out_buf.get(reusable)
+                        raw = _jbytes_to_py(reusable)
+                        if out_ch == 1:
+                            chunk = raw
+                        elif out_ch == 2 and _audioop is not None:
+                            chunk = _audioop.tomono(raw, 2, 0.5, 0.5)
                         else:
-                            pcm_mono.extend(arr)
+                            channels = array.array("h", raw)
+                            mono = array.array("h", (
+                                sum(channels[i:i + out_ch]) // out_ch
+                                for i in range(0, len(channels), out_ch)
+                            ))
+                            chunk = mono.tobytes()
+                        pcm_mono.frombytes(chunk)
+                        if stream is not None:
+                            stream.push(chunk, out_sr)
 
                 codec.releaseOutputBuffer(out_idx, False)
 
@@ -1183,79 +1360,209 @@ def _decode_to_pcm_mono(
         return pcm_mono, out_sr
     finally:
         if codec is not None:
-            try:
-                codec.stop()
-            except Exception:
-                pass
-            try:
-                codec.release()
-            except Exception:
-                pass
+            _release_codec(codec)
         try:
             extractor.release()
         except Exception:
             pass
 
 
-def _process_pcm(
-    pcm: array.array,
-    src_sr: int,
-    dst_sr: int,
-    speed: float = 1.0,
-    gain: float = 1.0,
-    cancel_flag=None,
-) -> array.array:
-    """Ресемплинг с линейной интерполяцией + мягкая нормализация / усиление громкости."""
-    _check_cancel(cancel_flag)
-    n = len(pcm)
-    if n == 0:
-        return pcm
+def _resample(samples, src, dst, cancel):
+    if src == dst:
+        return samples
+    length = max(1, round(len(samples) * dst / src))
+    output = _pcm_buffer(length)
+    if _audioop is None:
+        for start in range(0, length, 4096):
+            _check_cancel(cancel)
+            stop = min(start + 4096, length)
+            base = start * src // dst
+            block = samples[base:stop * src // dst + 2]
+            values = array.array("h")
+            for i in range(start, stop):
+                idx, remainder = divmod(i * src, dst)
+                idx -= base
+                a = block[idx]
+                b = block[min(idx + 1, len(block) - 1)]
+                values.append(round(a + (b - a) * remainder / dst))
+            output.frombytes(values.tobytes())
+        return output
 
-    ratio = (float(src_sr) / float(dst_sr)) * max(0.5, min(2.5, float(speed)))
-
-    if abs(ratio - 1.0) < 0.002:
-        out = pcm
-    else:
-        new_len = max(1, int(n / ratio))
-        out = array.array("h")
-        append = out.append
-        last_idx = n - 1
-        for i in range(new_len):
-            if i % 16384 == 0:
-                _check_cancel(cancel_flag)
-            pos = i * ratio
-            idx = int(pos)
-            if idx >= last_idx:
-                append(pcm[last_idx])
-            else:
-                frac = pos - idx
-                s0 = pcm[idx]
-                s1 = pcm[idx + 1]
-                append(int(s0 + (s1 - s0) * frac))
-
-    mult = float(gain)
-    if mult < 0.0:
-        step = max(1, len(out) // 3000)
-        peaks = sorted(abs(out[i]) for i in range(0, len(out), step))
-        ref_peak = peaks[int(len(peaks) * 0.985)] if peaks else 0
-        if ref_peak > 200:
-            mult = min(3.8, 22000.0 / float(ref_peak))
+    # A symmetric low-pass FIR attenuates high frequencies before decimation.
+    radius = min(32, math.ceil(5 * src / dst)) if src > dst else 0
+    if radius:
+        cutoff = 0.45 * dst / src
+        taps = []
+        for i in range(-radius, radius + 1):
+            sinc = math.sin(2 * math.pi * cutoff * i) / (math.pi * i) if i else 2 * cutoff
+            taps.append(sinc * (0.5 + 0.5 * math.cos(math.pi * i / radius)))
+        scale = sum(taps)
+        taps = [(i, x / scale) for i, x in enumerate(taps) if abs(x) > 1e-7]
+    state = None
+    for pos in range(0, len(samples), 32768):
+        _check_cancel(cancel)
+        end = min(len(samples), pos + 32768)
+        if radius:
+            block = samples[max(0, pos-radius):end+radius]
+            if pos < radius:
+                block = array.array("h", [block[0]]) * (radius-pos) + block
+            block.extend([block[-1]] * (end-pos+2*radius-len(block)))
+            # Accumulate in 32 bits so negative filter lobes never clip intermediate sums.
+            wide = _audioop.lin2lin(block, 2, 4)
+            filtered = bytes(4 * (end-pos))
+            for i, weight in taps:
+                part = wide[i*4:(i+end-pos)*4]
+                filtered = _audioop.add(filtered, _audioop.mul(part, 4, weight * 0.5), 4)
+            data = _audioop.lin2lin(_audioop.mul(filtered, 4, 2), 4, 2)
         else:
-            mult = 1.0
+            data = samples[pos:end]
+        converted, state = _audioop.ratecv(data, 2, 1, src, dst, state)
+        output.frombytes(converted[:max(0, length-len(output))*2])
+    if len(output) < length:
+        output.frombytes((array.array("h", [samples[-1]]) * (length-len(output))).tobytes())
+    return output
 
-    if abs(mult - 1.0) > 0.03:
-        # The caller transfers ownership of the decoded samples.
-        for idx, s in enumerate(out):
-            if idx % 16384 == 0:
-                _check_cancel(cancel_flag)
-            v = int(s * mult)
-            if v > 32767:
-                v = 32767
-            elif v < -32768:
-                v = -32768
-            out[idx] = v
 
+@lru_cache(maxsize=6)
+def _blend_weights(length):
+    # A raised cosine gives both sides of a splice a flat slope at the join.
+    return tuple(round(16384 * (1 - math.cos(math.pi * i / (length-1))))
+                 for i in range(length))
+
+
+def _biased_window(data):
+    return _audioop.bias(_audioop.mul(data, 2, 0.49), 2, 16384)
+
+
+def _stretch(samples, rate, speed, cancel):
+    """Overlap aligned speech frames without changing their sample rate."""
+    if speed == 1 or len(samples) < 2:
+        return samples
+    target = max(1, round(len(samples) / speed))
+    output = _pcm_buffer(target)
+    hop, overlap, search = rate * 40 // 1000, rate // 200, rate // 125
+    stride = max(1, rate // 8000)
+    weights = _blend_weights(overlap)
+    # Consecutive search windows overlap. Read ahead instead of seeking for each hop.
+    cached = array.array("h")
+    base = 0
+    tail = None
+    for pos in range(0, target, hop):
+        _check_cancel(cancel)
+        size = min(hop, target-pos)
+        center = round(pos * speed)
+        lo = max(0, center-search)
+        hi = min(len(samples)-1, center+search)
+        end = hi + hop + overlap
+        if isinstance(samples, _DiskPCM):
+            if min(end, len(samples)) > base + len(cached):
+                base = lo
+                cached = samples[base:end + rate]
+            block = cached[lo-base:end-base]
+        else:
+            block = samples[lo:end]
+        if len(block) < hi-lo+hop+overlap:
+            block.extend([block[-1]] * (hi-lo+hop+overlap-len(block)))
+        offset = center-lo
+        blend = tail is not None and block[offset:offset+overlap] != tail
+        if blend:
+            if _audioop is not None:
+                # A positive DC offset prevents findfit from choosing inverted phases.
+                window = _biased_window(block[:hi-lo+overlap:stride])
+                reference = _biased_window(tail[::stride])
+                best, _ = _audioop.findfit(window, reference)
+                offset = min(hi-lo, best*stride)
+            else:
+                points = range(0, overlap, stride*5)
+                offset = min(range(0, hi-lo+1, stride), key=lambda i:
+                             sum(abs(block[i+j]-tail[j]) for j in points))
+        frame = block[offset:offset+size]
+        if blend:
+            for i in range(min(overlap, size)):
+                frame[i] = tail[i] + (((frame[i] - tail[i]) * weights[i]) >> 15)
+        output.frombytes(frame.tobytes())
+        tail = block[offset+hop:offset+hop+overlap]
+    return output
+
+
+def _peak(block):
+    return _audioop.max(block, 2) if _audioop else max(map(abs, block), default=0)
+
+
+def _speech_gain(samples, rate, cancel):
+    # Ignore pauses and use a typical active level rather than the loudest transient.
+    levels = []
+    window = rate // 10
+    for pos in range(0, len(samples), window * 16):
+        _check_cancel(cancel)
+        chunk = samples[pos:pos + window * 16]
+        for i in range(0, len(chunk), window):
+            block = chunk[i:i + window]
+            rms = (_audioop.rms(block, 2) if _audioop else
+                   math.sqrt(sum(x*x for x in block) / len(block)))
+            if rms > 200:
+                levels.append(rms)
+    if not levels:
+        return 1.0
+    levels.sort()
+    typical = levels[int(0.75 * (len(levels)-1))]
+    return min(3.8, 4500.0 / typical)
+
+
+def _gain_table(gain, ceiling):
+    # Smooth saturation above the knee. Build the table only for hot blocks.
+    knee = ceiling * 0.82
+    room = ceiling - knee
+    table = array.array("h")
+    for sample in range(-32768, 32768):
+        level = abs(sample) * gain
+        if level > knee:
+            level = knee + room * math.tanh((level-knee) / room)
+        table.append(round(-level if sample < 0 else level))
+    return table
+
+
+def _process_pcm(pcm, src_sr, dst_sr, speed=1.0, gain=1.0, cancel_flag=None):
+    _check_cancel(cancel_flag)
+    if not len(pcm):
+        return pcm
+    out = _resample(pcm, src_sr, dst_sr, cancel_flag)
+    out = _stretch(out, dst_sr, speed, cancel_flag)
+    if gain == 1:
+        return out
+    auto = gain < 0
+    if auto:
+        gain = _speech_gain(out, dst_sr, cancel_flag)
+    if gain == 1:
+        return out
+    ceiling = 30000 if auto else 32760
+    table = None
+    for pos in range(0, len(out), 16384):
+        _check_cancel(cancel_flag)
+        block = out[pos:pos+16384]
+        if _peak(block) * gain > ceiling * 0.82:
+            if table is None:
+                table = _gain_table(gain, ceiling)
+            block = array.array("h", (table[v + 32768] for v in block))
+        elif _audioop:
+            block = array.array("h", _audioop.mul(block, 2, gain))
+        else:
+            block = array.array("h", (int(v * gain) for v in block))
+        out[pos:pos+16384] = block
     return out
+
+
+def _fade_cuts(pcm, rate, left, right):
+    length = min(rate * 3 // 1000, len(pcm) // 2)
+    if length < 2:
+        return
+    weights = _blend_weights(length)
+    for start, enabled in ((0, left), (len(pcm)-length, right)):
+        if enabled:
+            block = pcm[start:start+length]
+            for i in range(length):
+                block[i] = (block[i] * weights[i if not start else length-1-i]) >> 15
+            pcm[start:start+length] = block
 
 
 def _build_telegram_waveform(pcm: array.array) -> bytes:
@@ -1268,12 +1575,8 @@ def _build_telegram_waveform(pcm: array.array) -> bytes:
     for b in range(bars):
         start = b * n // bars
         end = (b + 1) * n // bars
-        step = max(1, (end - start) // 48)
-        mx = abs(pcm[end-1]) if end > start else 0
-        for i in range(start, end, step):
-            v = abs(pcm[i])
-            if v > mx:
-                mx = v
+        block = pcm[start:end]
+        mx = _peak(block) if _audioop else _peak(block[::max(1, len(block)//256)])
         peaks.append(mx)
 
     max_peak = max(peaks) or 1
@@ -1291,232 +1594,461 @@ def _build_telegram_waveform(pcm: array.array) -> bytes:
     return bytes(out)
 
 
-def _encode_via_android_opus(pcm: array.array, sample_rate: int, out_path: str, cancel_flag=None) -> bool:
-    """Нативный Android 10+ MediaCodec (audio/opus) + MediaMuxer (OGG) в 48 кГц / 64 кбит/с."""
-    if int(Build.VERSION.SDK_INT) < 29:
-        return False
-    codec = None
-    muxer = None
+class _LivePCM:
+    """Feed Opus while decoding. Keep decoded samples available for codec recovery."""
+
+    def __init__(self, rate, cancel):
+        self.rate = rate
+        self.cancel = cancel
+        self.path = os.path.join(_cache_dir(), "vg_tmp_" + os.urandom(12).hex() + ".ogg")
+        self.queue = queue.Queue(maxsize=8)
+        self.pending = bytearray()
+        self.stopped = threading.Event()
+        self.worker = None
+        self.count = 0
+        self.eof = False
+        self.success = False
+
+    def __len__(self):
+        return self.count
+
+    def _encode(self):
+        try:
+            self.success = _encode_audio(self, self.rate, self.path, self.cancel, opus=True)
+        except Exception:
+            if not self.stopped.is_set():
+                _lg("stream interrupted")
+        finally:
+            self.stopped.set()
+
+    def _put(self, chunk):
+        while not self.stopped.is_set():
+            _check_cancel(self.cancel)
+            try:
+                self.queue.put(chunk, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+
+    def push(self, chunk, rate):
+        if self.stopped.is_set():
+            return
+        if self.rate != rate:
+            self.stopped.set()
+            return
+        if self.worker is None:
+            worker = threading.Thread(target=self._encode, daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                self.stopped.set()
+                return
+            self.worker = worker
+        self.count += len(chunk) // 2
+        self._put(chunk)
+
+    def read(self, capacity):
+        while len(self.pending) < capacity and not self.eof:
+            _check_cancel(self.cancel)
+            if self.stopped.is_set():
+                raise RuntimeError("stream stopped")
+            try:
+                data = self.queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if data is None:
+                self.eof = True
+            else:
+                self.pending.extend(data)
+        part = bytes(self.pending[:capacity])
+        del self.pending[:capacity]
+        return part
+
+    def finish(self):
+        if self.worker is not None:
+            self._put(None)
+            self.worker.join()
+        _check_cancel(self.cancel)
+        return self.path if self.success and self.eof and not self.pending else None
+
+    def abort(self):
+        self.stopped.set()
+        if self.worker is not None:
+            self.worker.join()
+        _discard(self.path)
+
+
+def _write_audio_frames(codec, muxer, pcm, sample_rate, cancel_flag):
+    track_idx = -1
     muxer_started = False
+    info = MediaCodec.BufferInfo()
+
+    live = isinstance(pcm, _LivePCM)
+    raw_bytes = None if live or isinstance(pcm, _DiskPCM) else memoryview(pcm).cast("B")
+    total = len(pcm) * 2
+    offset = 0
+    bytes_per_sec = sample_rate * 2
+    sent_eos = False
+    packets_written = 0
+
+    last_io = time.monotonic()
+    while True:
+        _check_cancel(cancel_flag)
+        in_idx = -1
+        if not sent_eos:
+            in_idx = int(codec.dequeueInputBuffer(0))
+            if in_idx >= 0:
+                last_io = time.monotonic()
+                in_buf = codec.getInputBuffer(in_idx)
+                in_buf.clear()
+                in_buf.order(ByteOrder.LITTLE_ENDIAN)
+                capacity = min(int(in_buf.remaining()), 4096)
+                capacity -= capacity % 2
+                if not capacity:
+                    raise RuntimeError("Empty codec buffer")
+                if live:
+                    part = pcm.read(capacity)
+                elif offset >= total:
+                    part = b""
+                elif raw_bytes is None:
+                    part = pcm[offset // 2:(offset + capacity) // 2].tobytes()
+                else:
+                    part = bytes(raw_bytes[offset:offset + capacity])
+                pts = offset * 1_000_000 // bytes_per_sec
+                if not part:
+                    codec.queueInputBuffer(in_idx, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    sent_eos = True
+                else:
+                    try:
+                        in_buf.put(part)
+                    except TypeError:
+                        in_buf.put(_py_to_jbytes(part))
+                    codec.queueInputBuffer(in_idx, 0, len(part), pts, 0)
+                    offset += len(part)
+
+        # Continue feeding the codec while input slots are available.
+        wait_us = 0 if in_idx >= 0 else 1000
+        out_idx = int(codec.dequeueOutputBuffer(info, wait_us))
+        if out_idx >= 0:
+            last_io = time.monotonic()
+        elif time.monotonic() - last_io > 12:
+            raise RuntimeError("MediaCodec timeout")
+        if out_idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
+            if not muxer_started:
+                track_idx = int(muxer.addTrack(codec.getOutputFormat()))
+                muxer.start()
+                muxer_started = True
+        elif out_idx >= 0:
+            out_buf = codec.getOutputBuffer(out_idx)
+            flags = int(info.flags)
+            if (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0:
+                info.size = 0
+            if int(info.size) > 0 and muxer_started and track_idx >= 0:
+                out_buf.position(int(info.offset))
+                out_buf.limit(int(info.offset) + int(info.size))
+                muxer.writeSampleData(track_idx, out_buf, info)
+                packets_written += 1
+            codec.releaseOutputBuffer(out_idx, False)
+            if (flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0:
+                return packets_written
+
+
+def _release_codec(codec):
     try:
-        mime = "audio/opus"
-        target_sr = 48000 if sample_rate >= 48000 else int(sample_rate)
-        bitrate = 64000 if target_sr >= 48000 else 48000
-        fmt = MediaFormat.createAudioFormat(mime, target_sr, 1)
+        codec.stop()
+    except Exception:
+        _lg("codec stop failed")
+    try:
+        codec.release()
+    except Exception:
+        _lg("codec release failed")
+
+
+def _encode_audio(pcm, sample_rate, path, cancel_flag, *, opus):
+    if opus and int(Build.VERSION.SDK_INT) < 29:
+        return False
+
+    codec = muxer = None
+    try:
+        if opus:
+            mime = "audio/opus"
+            container = MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG
+            bitrate = 64000 if sample_rate == 48000 else 48000
+        else:
+            mime = "audio/mp4a-latm"
+            container = MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            bitrate = 96000
+
+        fmt = MediaFormat.createAudioFormat(mime, sample_rate, 1)
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
         fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        if not opus:
+            fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
 
         codec = MediaCodec.createEncoderByType(mime)
         codec.configure(fmt, None, None, MediaCodec.CONFIGURE_FLAG_ENCODE)
         codec.start()
-
-        muxer = MediaMuxer(out_path, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG)
-        track_idx = -1
-        info = MediaCodec.BufferInfo()
-
-        raw_bytes = memoryview(pcm).cast("B")
-        total = len(raw_bytes)
-        offset = 0
-        bytes_per_sec = float(target_sr * 2)
-        sent_eos = False
-        done = False
-
-        last_io = time.monotonic()
-        while not done:
-            _check_cancel(cancel_flag)
-            if not sent_eos:
-                in_idx = int(codec.dequeueInputBuffer(10000))
-                if in_idx >= 0:
-                    last_io = time.monotonic()
-                    in_buf = codec.getInputBuffer(in_idx)
-                    in_buf.clear()
-                    in_buf.order(ByteOrder.LITTLE_ENDIAN)
-                    if offset >= total:
-                        codec.queueInputBuffer(
-                            in_idx, 0, 0, int((offset / bytes_per_sec) * 1_000_000), MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                        )
-                        sent_eos = True
-                    else:
-                        cap = min(int(in_buf.remaining()), 4096, total - offset)
-                        cap -= (cap % 2)
-                        if not cap:
-                            raise RuntimeError("Empty codec buffer")
-                        part = bytes(raw_bytes[offset : offset + cap])
-                        pts = int((offset / bytes_per_sec) * 1_000_000)
-                        try:
-                            in_buf.put(part)
-                        except Exception:
-                            in_buf.put(_py_to_jbytes(part))
-                        codec.queueInputBuffer(in_idx, 0, cap, pts, 0)
-                        offset += cap
-
-            out_idx = int(codec.dequeueOutputBuffer(info, 10000))
-            if out_idx >= 0:
-                last_io = time.monotonic()
-            elif time.monotonic() - last_io > 12:
-                raise RuntimeError("MediaCodec timeout")
-            if out_idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
-                if not muxer_started:
-                    track_idx = int(muxer.addTrack(codec.getOutputFormat()))
-                    muxer.start()
-                    muxer_started = True
-            elif out_idx >= 0:
-                out_buf = codec.getOutputBuffer(out_idx)
-                flags = int(info.flags)
-                if (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0:
-                    info.size = 0
-                if int(info.size) > 0 and muxer_started and track_idx >= 0:
-                    out_buf.position(int(info.offset))
-                    out_buf.limit(int(info.offset) + int(info.size))
-                    muxer.writeSampleData(track_idx, out_buf, info)
-                codec.releaseOutputBuffer(out_idx, False)
-                if (flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0:
-                    done = True
-
-        if not muxer_started:
+        muxer = MediaMuxer(path, container)
+        packets = _write_audio_frames(codec, muxer, pcm, sample_rate, cancel_flag)
+        if not packets:
+            _lg("empty encoder output")
             return False
-        muxer_started = False
         muxer.stop()
-        return _is_valid_ogg(out_path)
-    except Exception as e:
-        _lg("android opus fallback")
+        if opus:
+            valid = _is_valid_ogg(path, len(pcm) / sample_rate, packets)
+            if not valid:
+                _lg("invalid opus output")
+            return valid
+        return os.path.getsize(path) > 100
+    except Exception as exc:
+        _check_cancel(cancel_flag)
+        _lg(("opus " if opus else "aac ") + type(exc).__name__)
         return False
     finally:
         if codec is not None:
-            try:
-                codec.stop()
-            except Exception:
-                pass
-            try:
-                codec.release()
-            except Exception:
-                pass
+            _release_codec(codec)
         if muxer is not None:
-            if muxer_started:
-                try:
-                    muxer.stop()
-                except Exception:
-                    pass
             try:
                 muxer.release()
             except Exception:
-                pass
+                _lg("muxer release failed")
 
 
-def _encode_via_aac_m4a(pcm: array.array, sample_rate: int, out_path: str, cancel_flag=None) -> bool:
-    """Резервный кодировщик AAC/M4A (96 кбит/с)."""
-    codec = None
-    muxer = None
-    muxer_started = False
+def _encode_selection(samples, rate, cancel, allow_aac):
+    stem = os.path.join(_cache_dir(), "vg_tmp_" + os.urandom(12).hex())
+    attempts = [(rate, True)]
+    if rate != 48000 and int(Build.VERSION.SDK_INT) >= 29:
+        attempts.append((48000, True))
+    if rate == 48000 and int(Build.VERSION.SDK_INT) >= 29:
+        attempts.append((24000, True))
+    if allow_aac:
+        attempts.append((rate, False))
+
+    for target_rate, opus in attempts:
+        _check_cancel(cancel)
+        path = stem + (".ogg" if opus else ".m4a")
+        keep = False
+        try:
+            pcm = samples
+            if target_rate != rate:
+                _lg("retry opus at alternate sample rate")
+                pcm = _process_pcm(samples, rate, target_rate, cancel_flag=cancel)
+            success = _encode_audio(pcm, target_rate, path, cancel, opus=opus)
+            del pcm
+            _check_cancel(cancel)
+            if success:
+                keep = True
+                return path, "audio/ogg" if opus else "audio/mp4"
+        finally:
+            if not keep:
+                _discard(path)
+
+    raise RuntimeError(tr("codec_error" if allow_aac else "opus_error"))
+
+
+def _ogg_crc_table():
+    table = []
+    for index in range(256):
+        value = index << 24
+        for _ in range(8):
+            value = ((value << 1) ^ (0x04C11DB7 if value & 0x80000000 else 0)) & 0xffffffff
+        table.append(value)
+    return table
+
+
+def _ogg_crc(data, table):
+    value = 0
+    for byte in data:
+        value = ((value << 8) & 0xffffffff) ^ table[(value >> 24) ^ byte]
+    return value
+
+
+def _reuse_opus(path, duration, stamp, cancel):
+    """Keep audio packets only for a full, unedited mono stream with distinct header pages."""
+    if not stamp or stamp[2] > 8 * 1024 * 1024:
+        return None
+    dest = None
+    keep = False
     try:
-        mime = "audio/mp4a-latm"
-        fmt = MediaFormat.createAudioFormat(mime, int(sample_rate), 1)
-        fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-        fmt.setInteger(MediaFormat.KEY_BIT_RATE, 96000)
-        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
-
-        codec = MediaCodec.createEncoderByType(mime)
-        codec.configure(fmt, None, None, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
-
-        muxer = MediaMuxer(out_path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        track_idx = -1
-        info = MediaCodec.BufferInfo()
-
-        raw_bytes = memoryview(pcm).cast("B")
-        total = len(raw_bytes)
-        offset = 0
-        bytes_per_sec = float(sample_rate * 2)
-        sent_eos = False
-        done = False
-
-        last_io = time.monotonic()
-        while not done:
-            _check_cancel(cancel_flag)
-            if not sent_eos:
-                in_idx = int(codec.dequeueInputBuffer(10000))
-                if in_idx >= 0:
-                    last_io = time.monotonic()
-                    in_buf = codec.getInputBuffer(in_idx)
-                    in_buf.clear()
-                    in_buf.order(ByteOrder.LITTLE_ENDIAN)
-                    if offset >= total:
-                        codec.queueInputBuffer(
-                            in_idx, 0, 0, int((offset / bytes_per_sec) * 1_000_000), MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                        )
-                        sent_eos = True
+        with open(path, "rb") as source:
+            if source.read(4) != b"OggS":
+                return None
+            source.seek(0)
+            info = _probe_audio_info(path)
+            if (info.get("mime") != "audio/opus" or info.get("channels") != 1
+                    or abs(info["duration_sec"] - duration) > 0.000001):
+                return None
+            dest = os.path.join(_cache_dir(), "vg_tmp_" + os.urandom(12).hex() + ".ogg")
+            table = _ogg_crc_table()
+            serial = None
+            packets = 0
+            previous = 0
+            with open(dest, "xb") as target:
+                for seq in range(50000):
+                    _check_cancel(cancel)
+                    header = bytearray(source.read(27))
+                    if len(header) != 27 or header[:5] != b"OggS\x00":
+                        return None
+                    flags = header[5]
+                    granule, stream, index, checksum, count = struct.unpack_from("<qIIIB", header, 6)
+                    if serial is None:
+                        serial = stream
+                    if index != seq or serial != stream or not count or granule < previous:
+                        return None
+                    previous = granule
+                    laces = source.read(count)
+                    data = source.read(sum(laces))
+                    if len(laces) != count or len(data) != sum(laces) or laces[-1] == 255:
+                        return None
+                    header[22:26] = bytes(4)
+                    if _ogg_crc(header + laces + data, table) != checksum:
+                        return None
+                    if seq == 0:
+                        if (flags != 2 or granule or laces != bytes([19])
+                                or data[:10] != b"OpusHead\x01\x01" or data[16:] != bytes(3)):
+                            return None
+                        preskip = int.from_bytes(data[10:12], "little")
+                    elif seq == 1:
+                        if flags or granule or not data.startswith(b"OpusTags") or any(n < 255 for n in laces[:-1]):
+                            return None
+                        # Never forward source comments, artwork or vendor metadata.
+                        data = b"OpusTags" + bytes(8)
+                        header[26] = 1
+                        laces = bytes([len(data)])
+                        checksum = _ogg_crc(header + laces + data, table)
                     else:
-                        cap = min(int(in_buf.remaining()), 4096, total - offset)
-                        cap -= (cap % 2)
-                        if not cap:
-                            raise RuntimeError("Empty codec buffer")
-                        part = bytes(raw_bytes[offset : offset + cap])
-                        pts = int((offset / bytes_per_sec) * 1_000_000)
-                        try:
-                            in_buf.put(part)
-                        except Exception:
-                            in_buf.put(_py_to_jbytes(part))
-                        codec.queueInputBuffer(in_idx, 0, cap, pts, 0)
-                        offset += cap
-
-            out_idx = int(codec.dequeueOutputBuffer(info, 10000))
-            if out_idx >= 0:
-                last_io = time.monotonic()
-            elif time.monotonic() - last_io > 12:
-                raise RuntimeError("MediaCodec timeout")
-            if out_idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
-                if not muxer_started:
-                    track_idx = int(muxer.addTrack(codec.getOutputFormat()))
-                    muxer.start()
-                    muxer_started = True
-            elif out_idx >= 0:
-                out_buf = codec.getOutputBuffer(out_idx)
-                flags = int(info.flags)
-                if (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0:
-                    info.size = 0
-                if int(info.size) > 0 and muxer_started and track_idx >= 0:
-                    out_buf.position(int(info.offset))
-                    out_buf.limit(int(info.offset) + int(info.size))
-                    muxer.writeSampleData(track_idx, out_buf, info)
-                codec.releaseOutputBuffer(out_idx, False)
-                if (flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0:
-                    done = True
-
-        if not muxer_started:
-            return False
-        muxer_started = False
-        muxer.stop()
-        return os.path.exists(out_path) and os.path.getsize(out_path) > 100
-    except Exception as e:
-        _lg("aac fallback error")
-        return False
+                        if flags not in (0, 4):
+                            return None
+                        packets += sum(n < 255 for n in laces)
+                    struct.pack_into("<I", header, 22, checksum)
+                    target.write(header + laces + data)
+                    if flags & 4:
+                        if source.read(1) or not packets or abs((granule-preskip)/48000-duration) > 0.025:
+                            return None
+                        break
+                else:
+                    return None
+        if stamp != _file_stamp(path):
+            return None
+        _check_cancel(cancel)
+        keep = True
+        return dest
+    except Exception:
+        _check_cancel(cancel)
+        return None
     finally:
-        if codec is not None:
+        if dest and not keep:
+            _discard(dest)
+
+
+def _file_stamp(path):
+    try:
+        stat = os.stat(path)
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    except OSError:
+        return None
+
+
+class _StudioAudio:
+    """One studio owns at most one decoded clip and one unsubmitted voice file."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = False
+        self.duration = 0.0
+        self._decoded = None
+        self._ready = None
+
+    def remember(self, stamp, samples, rate, duration):
+        if stamp is None or isinstance(samples, _DiskPCM) or len(samples) * samples.itemsize > 5 * 1024 * 1024:
+            return False
+        with self._lock:
+            if not self._closed:
+                self._decoded = stamp, samples, rate, duration
+                return True
+        return False
+
+    def samples(self, stamp, start, end):
+        with self._lock:
+            decoded = self._decoded
+        if not decoded or decoded[0] != stamp or start != 0 or end != decoded[3]:
+            return None
+        # Gain adjustment may overwrite the input buffer.
+        return decoded[1][:], decoded[2]
+
+    def publish(self, key, result):
+        stamp = _file_stamp(result["path"])
+        with self._lock:
+            accepted = bool(stamp and not self._closed)
+            if accepted:
+                old = self._ready
+                self._ready = key, result, stamp
+        if not accepted:
+            _discard(result["path"])
+        elif old and old[1]["path"] != result["path"]:
+            _discard(old[1]["path"])
+        return accepted
+
+    def take(self, key):
+        with self._lock:
+            if not self._ready or self._ready[0] != key:
+                return None
+            _, result, stamp = self._ready
+            self._ready = None
+        if stamp is not None and stamp == _file_stamp(result["path"]):
+            return result
+        _discard(result["path"])
+        return None
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            pending, self._ready = self._ready, None
+            self._decoded = None
+        if pending:
             try:
-                codec.stop()
-            except Exception:
-                pass
-            try:
-                codec.release()
-            except Exception:
-                pass
-        if muxer is not None:
-            if muxer_started:
-                try:
-                    muxer.stop()
-                except Exception:
-                    pass
-            try:
-                muxer.release()
-            except Exception:
-                pass
+                _discard_later(pending[1]["path"])
+            except RuntimeError:
+                _lg("deferred cache cleanup")
 
 
 def convert_media_to_voice(input_path, start_sec, end_sec, sample_rate=48000,
-                           speed=1.0, gain=1.0, progress_cb=None, cancel_flag=None):
+                           speed=1.0, gain=1.0, progress_cb=None, cancel_flag=None, allow_aac=False, studio=None):
     with _audio_job(cancel_flag):
         return _convert(input_path, start_sec, end_sec, sample_rate, speed, gain,
-                        progress_cb, cancel_flag)
+                        progress_cb, cancel_flag, allow_aac, studio)
+
+
+def _parallel_voice(path, duration, rate, progress, cancel, stamp):
+    if int(Build.VERSION.SDK_INT) < 29:
+        return None
+    try:
+        info = _probe_audio_info(path)
+        if (not info or info["sample_rate"] != rate or info["mime"] == "audio/opus"
+                or abs(info["duration_sec"] - duration) > 0.000001):
+            return None
+    except Exception:
+        return None
+    stream = _LivePCM(rate, cancel)
+    keep = False
+    try:
+        pcm, actual_rate = _decode_to_pcm_mono(path, 0, duration, progress, cancel, stream)
+        if actual_rate != rate or abs(len(pcm) / rate - duration) > 0.12:
+            return None
+        ready = stream.finish()
+        if stamp != _file_stamp(path):
+            raise RuntimeError(tr("read_error"))
+        if not ready:
+            _lg("serial encoder recovery")
+            return pcm, rate
+        result = dict(path=ready, mime="audio/ogg", duration=len(pcm) / rate,
+                      size=os.path.getsize(ready), waveform=_build_telegram_waveform(pcm))
+        _check_cancel(cancel)
+        keep = True
+        return result
+    finally:
+        if not keep:
+            stream.abort()
 
 
 def _convert(
@@ -1528,12 +2060,41 @@ def _convert(
     gain: float = 1.0,
     progress_cb: Optional[Callable[[str, float], None]] = None,
     cancel_flag: Optional[List[bool]] = None,
+    allow_aac: bool = False,
+    studio: Optional[_StudioAudio] = None,
 ) -> Dict[str, Any]:
+    if not (math.isfinite(start_sec) and math.isfinite(end_sec) and 0 <= start_sec < end_sec):
+        raise ValueError(tr("err_too_short"))
+    if end_sec - start_sec > MAX_DURATION_SEC + 0.00001:
+        raise ValueError(tr("limit"))
+    if sample_rate not in SAMPLE_RATES or speed not in SPEED_OPTIONS or gain not in GAIN_OPTIONS:
+        raise ValueError(tr("read_error"))
+
     def _on_dec(p: float):
         if progress_cb is not None:
             progress_cb(tr("decoding", int(p * 100)), p * 0.72)
 
-    pcm, src_sr = _decode_to_pcm_mono(input_path, start_sec, end_sec, _on_dec, cancel_flag)
+    decoded = None
+    stamp = _file_stamp(input_path)
+    if studio is not None:
+        key = (stamp, start_sec, end_sec, sample_rate, speed, gain)
+        if stamp is not None:
+            ready = studio.take(key)
+            if ready is not None:
+                _lg("using prepared voice")
+                return ready
+            decoded = studio.samples(stamp, start_sec, end_sec)
+    if decoded is None and start_sec == 0 and end_sec >= 5 and speed == gain == 1:
+        attempt = _parallel_voice(input_path, end_sec, sample_rate, _on_dec, cancel_flag, stamp)
+        if isinstance(attempt, dict):
+            return attempt
+        decoded = attempt
+    if decoded is None:
+        pcm, src_sr = _decode_to_pcm_mono(input_path, start_sec, end_sec, _on_dec, cancel_flag)
+    else:
+        pcm, src_sr = decoded
+        del decoded
+        _lg("using decoded audio")
     if src_sr <= 0:
         raise RuntimeError(tr("read_error"))
     if end_sec > start_sec and len(pcm) / src_sr + 0.25 < min(MAX_DURATION_SEC, end_sec - start_sec):
@@ -1548,43 +2109,36 @@ def _convert(
         progress_cb(tr("encoding"), 0.80)
 
     processed = _process_pcm(pcm, src_sr, sample_rate, speed=speed, gain=gain, cancel_flag=cancel_flag)
+    trimmed_end = studio is not None and end_sec < getattr(studio, "duration", 0) - 0.0001
+    if start_sec > 0 or speed != 1 or trimmed_end:
+        _fade_cuts(processed, sample_rate, start_sec > 0, trimmed_end or speed != 1)
     duration_sec = len(processed) / float(sample_rate)
     waveform = _build_telegram_waveform(processed)
 
     del pcm
     _check_cancel(cancel_flag)
-    out_dir = _cache_dir()
-    stamp = os.urandom(12).hex()
-    for encoder_used, encoder, ext, mime in (
-        ("android_opus", _encode_via_android_opus, ".ogg", "audio/ogg"),
-        ("aac_m4a", _encode_via_aac_m4a, ".m4a", "audio/mp4"),
-    ):
-        _check_cancel(cancel_flag)
-        out_ogg = os.path.join(out_dir, "vg_tmp_" + stamp + ext)
-        ok = False
-        try:
-            ok = encoder(processed, sample_rate, out_ogg, cancel_flag)
-            _check_cancel(cancel_flag)
-            if ok:
-                break
-        finally:
-            if not ok or (cancel_flag and cancel_flag[0]):
-                _discard(out_ogg)
+    output_path = None
+    if start_sec == 0 and speed == gain == 1 and sample_rate == src_sr == 48000:
+        output_path = _reuse_opus(input_path, end_sec, stamp, cancel_flag)
+    if output_path:
+        mime = "audio/ogg"
+        _lg("reused opus packets")
     else:
-        raise RuntimeError(tr("codec_error"))
-
+        output_path, mime = _encode_selection(processed, sample_rate, cancel_flag, allow_aac)
     try:
-        sz = os.path.getsize(out_ogg)
+        if stamp and stamp != _file_stamp(input_path):
+            raise RuntimeError(tr("read_error"))
+        sz = os.path.getsize(output_path)
         _check_cancel(cancel_flag)
         if progress_cb is not None:
             progress_cb(tr("sending"), 0.96)
     except Exception:
-        _discard(out_ogg)
+        _discard(output_path)
         raise
     _lg("encoded")
 
     return {
-        "path": out_ogg,
+        "path": output_path,
         "mime": mime,
         "duration": duration_sec,
         "waveform": waveform,
@@ -1744,13 +2298,22 @@ def _sanitize_send_params(params: Any) -> None:
 def _prepare_telegram_audio_file(src_path: str, mime: str, local_id: int, dc_id: int) -> str:
     ext = ".ogg" if mime == "audio/ogg" else ".m4a"
     fname = "%d_%d%s" % (dc_id, local_id, ext)
-    for dir_type in (FileLoader.MEDIA_DIR_AUDIO, FileLoader.MEDIA_DIR_CACHE):
+    for dir_type in (FileLoader.MEDIA_DIR_CACHE, FileLoader.MEDIA_DIR_AUDIO):
         try:
             d = FileLoader.getDirectory(dir_type)
             if d is not None:
                 d_path = str(d.getAbsolutePath())
                 os.makedirs(d_path, exist_ok=True)
                 dst = os.path.join(d_path, fname)
+                # Link only within private cache storage. Never replace an existing upload.
+                if dir_type == FileLoader.MEDIA_DIR_CACHE:
+                    try:
+                        os.link(src_path, dst)
+                        return dst
+                    except FileExistsError:
+                        continue
+                    except (AttributeError, OSError):
+                        pass
                 try:
                     out = open(dst, "xb")
                 except FileExistsError:
@@ -1772,6 +2335,9 @@ def _prepare_telegram_audio_file(src_path: str, mime: str, local_id: int, dc_id:
 def _stage_voice(voice_info, flag):
     # Only workers allocate/copy local media. Keep the prepared file until Telegram takes it.
     src = voice_info["path"]
+    if voice_info.get("mime") != "audio/ogg" or not src.endswith(".ogg"):
+        _discard(src)
+        raise RuntimeError(tr("opus_error"))
     if flag[0]:
         _discard(src)
         raise RuntimeError("cancelled")
@@ -1797,6 +2363,29 @@ def _stage_voice(voice_info, flag):
     if flag[0]:
         _discard(dst)
         raise RuntimeError("cancelled")
+
+
+@lru_cache(maxsize=1)
+def _send_factories():
+    # Cache signatures only. The account, chat and document are bound for each send.
+    cls = _java_class("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
+    if cls is None:
+        return ()
+    factories = []
+    for method in cls.getDeclaredMethods():
+        if str(method.getName()) != "of":
+            continue
+        types = [str(t.getName()) for t in method.getParameterTypes()]
+        if len(types) < 4 or not types[0].endswith(("TL_document", "$Document")):
+            continue
+        if types[2:4] == ["java.lang.String", "long"]:
+            parent = True
+        elif types[1:3] == ["java.lang.String", "long"]:
+            parent = False
+        else:
+            continue
+        factories.append((parent, method, types))
+    return tuple(sorted(factories, key=lambda entry: len(entry[2])))
 
 
 def _send_voice_message(
@@ -1856,35 +2445,25 @@ def _send_voice_message(
         _lg("sending voice")
 
         try:
-            params_jcls = _java_class("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
-            if params_jcls is not None:
-                candidates = []
-                for m in params_jcls.getDeclaredMethods():
-                    if str(m.getName()) == "of":
-                        pts = [str(t.getName()) for t in m.getParameterTypes()]
-                        if len(pts) >= 4 and (pts[0].endswith("TL_document") or pts[0].endswith("$Document")):
-                            if pts[2] == "java.lang.String" and pts[3] == "long":
-                                candidates.append((len(pts), True, m, pts))
-                            elif pts[1] == "java.lang.String" and pts[2] == "long":
-                                candidates.append((len(pts), False, m, pts))
-                candidates.sort(key=lambda x: x[0])
-                for _n, has_parent, m, pts in candidates:
-                    try:
-                        m.setAccessible(True)
-                        boxed = _build_boxed_args(pts, doc, out_path, dialog_id, reply_msg, has_parent_obj=has_parent)
-                        j_args = jarray(obj_cls)(boxed)
-                        params = m.invoke(None, j_args)
-                        if params is not None:
-                            _sanitize_send_params(params)
-                            try:
-                                voice_info["submitted"] = True
-                                helper.sendMessage(params)
-                            except Exception as exc:
-                                _lg("sendMessage")
-                                return False
-                            return True
-                    except Exception as e_inner:
-                        _lg("SendMessageParams.of")
+            for has_parent, method, types in _send_factories():
+                try:
+                    method.setAccessible(True)
+                    boxed = _build_boxed_args(types, doc, out_path, dialog_id, reply_msg, has_parent)
+                    params = method.invoke(None, jarray(obj_cls)(boxed))
+                    if params is None:
+                        continue
+                    _sanitize_send_params(params)
+                except Exception:
+                    _lg("SendMessageParams.of")
+                    continue
+                # An exception after handoff does not prove the queue rejected the file.
+                voice_info["submitted"] = True
+                try:
+                    helper.sendMessage(params)
+                    return True
+                except Exception:
+                    _lg("sendMessage")
+                    return False
         except Exception as e:
             _lg("SendMessageParams path failed")
 
@@ -1914,7 +2493,15 @@ def _send_voice_message(
 def _submit(account, peer, result, reply):
     # Once handed to Telegram the client may still be reading the file.
     try:
-        return bool(peer and _send_voice_message(account, peer, result, reply))
+        if result.get("submitted") or result.get("attempted") or not peer or result.get("mime") != "audio/ogg":
+            return False
+        if reply is not None and (int(reply.currentAccount) != account or int(reply.getDialogId()) != peer):
+            return False
+        result["attempted"] = True
+        return _send_voice_message(account, peer, result, reply)
+    except Exception:
+        _lg("submit validation failed")
+        return False
     finally:
         if not result.get("submitted"):
             _discard_later(result["path"])
@@ -2052,6 +2639,10 @@ class VoiceGramSheet:
         self.initial_selection = (0.0, 1.0)
         self.resume_sec = -1
         self.wave_cancel = [False]
+        self._preview_flag = None
+        self._audio = _StudioAudio()
+        self._decoding = False
+        self._preparing = False
         self.as_reply = bool(plugin.get_setting("default_reply", True)) and (source_msg is not None)
         self.to_saved = False
         self.sample_rate = SAMPLE_RATES[min(2, max(0, _to_int(plugin.get_setting("quality", 2), 2)))]
@@ -2073,6 +2664,7 @@ class VoiceGramSheet:
         self.wf_widget: Optional[WaveformTrimmerView] = None
         self._styles = {}
         self._last_times = None
+        self._last_tick = 0.0
         self._last_choice = None
         self._reveal_pending = False
         self._last_insets = None
@@ -2099,13 +2691,13 @@ class VoiceGramSheet:
     def d(self, ms: int) -> int:
         return int(ms) if self.anim else 1
 
-    def _haptic(self) -> None:
+    def _haptic(self, tick=False) -> None:
         if not self.haptics or self.root is None:
             return
         try:
-            self.root.performHapticFeedback(3)
+            self.root.performHapticFeedback(9 if tick and int(Build.VERSION.SDK_INT) >= 27 else 3)
         except Exception:
-            pass
+            _lg("haptic unavailable")
 
     def show(self):
         try:
@@ -2157,8 +2749,9 @@ class VoiceGramSheet:
         except Exception:
             pass
         panel.setClickable(True)
-        plp = FrameLayout.LayoutParams(-1, -2)
-        plp.gravity = Gravity.BOTTOM
+        width = ctx.getResources().getConfiguration().screenWidthDp
+        plp = FrameLayout.LayoutParams(dp(620) if width > 660 else -1, -2)
+        plp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL
         root.addView(panel, plp)
         self.panel = panel
 
@@ -2332,7 +2925,9 @@ class VoiceGramSheet:
         card.setBackground(m3_bg(p.card, 22, stroke=p.outline_variant if not p.dark else rgb24(p.primary, 45), sw=0.8))
 
         top_row = LinearLayout(ctx)
-        top_row.setOrientation(LinearLayout.HORIZONTAL)
+        config = ctx.getResources().getConfiguration()
+        compact = config.screenWidthDp < 360 or config.fontScale > 1.2
+        top_row.setOrientation(LinearLayout.VERTICAL if compact else LinearLayout.HORIZONTAL)
         top_row.setGravity(Gravity.CENTER_VERTICAL)
 
         self.play_btn = mk_text(ctx, tr("play"), 13, p.on_secondary_container, bold=True)
@@ -2347,9 +2942,12 @@ class VoiceGramSheet:
         self.time_tv = mk_text(ctx, tr("analyzing"), 12.5, p.sub, bold=True)
         self.time_tv.setSingleLine(False)
         self.time_tv.setGravity(Gravity.RIGHT)
-        tlp = LinearLayout.LayoutParams(0, -2)
-        tlp.weight = 1.0
-        tlp.leftMargin = dp(8)
+        tlp = LinearLayout.LayoutParams(-1 if compact else 0, -2)
+        if compact:
+            tlp.topMargin = dp(4)
+        else:
+            tlp.weight = 1.0
+            tlp.leftMargin = dp(8)
         times = LinearLayout(ctx)
         times.setOrientation(LinearLayout.VERTICAL)
         self.result_tv = mk_text(ctx, "", 15, p.primary, bold=True, single=False)
@@ -2360,7 +2958,7 @@ class VoiceGramSheet:
         card.addView(top_row, LinearLayout.LayoutParams(-1, -2))
 
         self.wf_widget = WaveformTrimmerView(ctx, p, self._on_trim_changed, self._on_waveform_seek)
-        wlp = LinearLayout.LayoutParams(-1, dp(76))
+        wlp = LinearLayout.LayoutParams(-1, dp(60 if config.screenHeightDp < 520 else 76))
         wlp.topMargin = dp(10)
         card.addView(self.wf_widget.view, wlp)
 
@@ -2590,6 +3188,7 @@ class VoiceGramSheet:
                     if self.closed or self.closing:
                         return
                     self.duration_sec = dur
+                    self._audio.duration = dur
                     self.initial_selection = selection
                     self.trim_start, self.trim_end = selection
                     self.wf_widget.min_gap = min(0.25 / dur, selection[1] - selection[0])
@@ -2605,13 +3204,39 @@ class VoiceGramSheet:
                 _lg("probe")
                 run_on_ui_thread(lambda: failed(tr("read_error")))
                 return
-            if dur > 45 or self.wave_cancel[0]:
+            if self.wave_cancel[0]:
+                return
+            if dur > 45:
+                # Wait for the user to settle before spending CPU on longer clips.
+                if dur <= 120 and selection == (0.0, 1.0):
+                    time.sleep(0.8)
+                    if (not self.wave_cancel[0] and not self.busy and self._preview_flag is None
+                            and self.trim_start == 0 and self.trim_end == 1 and self.speed_idx == 1
+                            and self.gain_idx == self.initial_gain):
+                        stamp = _file_stamp(self.file_path)
+                        try:
+                            if stamp and shutil.disk_usage(_cache_dir()).free > 96 * 1024 * 1024:
+                                self._prepare_voice(stamp, dur)
+                        except OSError:
+                            _lg("preparation storage unavailable")
                 return
             try:
                 with _audio_job(self.wave_cancel):
-                    samples, rate = _decode_to_pcm_mono(self.file_path, 0, dur, cancel_flag=self.wave_cancel)
+                    stamp = _file_stamp(self.file_path)
+                    self._decoding = True
+                    try:
+                        samples, rate = _decode_to_pcm_mono(
+                            self.file_path, 0, dur, cancel_flag=self.wave_cancel
+                        )
+                        if rate <= 0 or abs(len(samples) / rate - dur) > 0.1:
+                            return
+                        cached = self._audio.remember(stamp, samples, rate, dur)
+                    finally:
+                        self._decoding = False
+                    if self.busy:
+                        return
                     levels = _levels(samples, rate, self.wave_cancel)
-                    if not levels or abs(len(samples)/rate - dur) > 0.1:
+                    if not levels:
                         return
                     del samples
                 bars = _envelope(levels)
@@ -2621,11 +3246,34 @@ class VoiceGramSheet:
                         self.wf_widget.set_bars(bars)
                         self.hint.setText(tr("trim_hint"))
                 run_on_ui_thread(draw)
+                if cached and selection == (0.0, 1.0) and not self.wave_cancel[0]:
+                    self._prepare_voice(stamp, dur)
             except Exception as exc:
                 if not self.wave_cancel[0]:
                     _lg("envelope")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _prepare_voice(self, stamp, duration):
+        # Only prepare the initial edit. Never resolve recipients or queue a send here.
+        gain = GAIN_OPTIONS[self.initial_gain]
+        key = (stamp, 0.0, duration, self.sample_rate, 1.0, gain)
+        try:
+            with _audio_job(self.wave_cancel):
+                if self._preview_flag is not None or _file_stamp(self.file_path) != stamp:
+                    return
+                self._preparing = True
+                result = _convert(self.file_path, 0.0, duration, self.sample_rate,
+                                  gain=gain, cancel_flag=self.wave_cancel, studio=self._audio)
+                if self.wave_cancel[0] or _file_stamp(self.file_path) != stamp:
+                    _discard(result["path"])
+                else:
+                    self._audio.publish(key, result)
+        except Exception as exc:
+            if not self.wave_cancel[0]:
+                _lg("prepare voice " + type(exc).__name__)
+        finally:
+            self._preparing = False
 
     def _forget_undo(self):
         if self._undo is not None:
@@ -2691,21 +3339,27 @@ class VoiceGramSheet:
         threading.Thread(target=worker, daemon=True).start()
 
     def _stop_preview(self) -> None:
+        if self._preview_flag is not None:
+            self._preview_flag[0] = True
+            self._preview_flag = None
         self.is_playing = False
         self.play_ticker_active = False
-        if self.player is not None:
+        player, self.player = self.player, None
+        if player is not None:
             try:
-                if self.player.isPlaying():
-                    self.player.stop()
+                player.setOnPreparedListener(None)
+                player.setOnErrorListener(None)
             except Exception:
-                pass
+                _lg("detach preview listeners")
             try:
-                self.player.release()
+                player.release()
             except Exception:
-                pass
-            self.player = None
+                _lg("release preview")
         if self.wf_widget is not None:
-            self.wf_widget.set_play_pos(-1.0)
+            try:
+                self.wf_widget.set_play_pos(-1.0)
+            except Exception:
+                _lg("reset cursor")
         try:
             self.play_btn.setText(tr("play"))
         except Exception:
@@ -2715,27 +3369,66 @@ class VoiceGramSheet:
         if self.busy or self.closed or self.closing or not self.duration_sec:
             return
         self._haptic()
-        if self.player is not None:
+        if self._preview_flag is not None or self.player is not None:
             if self.is_playing:
                 try:
-                    self.resume_sec = self.player.getCurrentPosition() / 1000.0
+                    self.resume_sec = self._source_position()
                 except Exception:
                     self.resume_sec = -1
             self._stop_preview()
             if self.resume_sec >= 0:
                 self.wf_widget.set_play_pos(self.resume_sec / self.duration_sec)
             return
+        start = self.trim_start * self.duration_sec
+        end = self.trim_end * self.duration_sec
+        speed = SPEED_OPTIONS[self.speed_idx]
+        gain = GAIN_OPTIONS[self.gain_idx]
+        flag = self._preview_flag = [False]
+        self.play_btn.setText("…")
+
+        def active():
+            return self._preview_flag is flag and not (flag[0] or self.closed or self.closing)
+
+        def play(path):
+            if not active():
+                return
+            try:
+                mp = MediaPlayer()
+                self.player = mp
+                mp.setOnPreparedListener(_Prepared(self))
+                mp.setOnErrorListener(_PlaybackError(self))
+                mp.setDataSource(path)
+                mp.prepareAsync()
+            except Exception:
+                self._preview_error()
+
+        def worker():
+            try:
+                with _audio_job(flag):
+                    stamp = _file_stamp(self.file_path)
+                    if not stamp:
+                        raise OSError("missing source")
+                    key = (stamp, start, end, self.sample_rate, speed, gain)
+                    result = _convert(self.file_path, start, end, self.sample_rate, speed,
+                                      gain, cancel_flag=flag, studio=self._audio)
+                    if stamp != _file_stamp(self.file_path):
+                        _discard(result["path"])
+                        raise OSError("source changed")
+                    if not self._audio.publish(key, result):
+                        raise OSError("preview unavailable")
+                    run_on_ui_thread(lambda: play(result["path"]))
+            except Exception:
+                if active():
+                    run_on_ui_thread(lambda: self._preview_error() if active() else None)
+
         try:
-            mp = MediaPlayer()
-            self.player = mp
-            mp.setOnPreparedListener(_Prepared(self))
-            mp.setOnErrorListener(_PlaybackError(self))
-            mp.setDataSource(self.file_path)
-            self.play_btn.setText("…")
-            mp.prepareAsync()
-        except Exception as exc:
-            _lg("preview")
+            threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError:
             self._preview_error()
+
+    def _source_position(self):
+        elapsed = self.player.getCurrentPosition() / 1000.0
+        return self.trim_start * self.duration_sec + elapsed * SPEED_OPTIONS[self.speed_idx]
 
     def _preview_error(self):
         self._stop_preview()
@@ -2749,9 +3442,8 @@ class VoiceGramSheet:
             if start <= self.resume_sec < self.trim_end * self.duration_sec:
                 start = self.resume_sec
             self.resume_sec = -1
-            self._seek(start)
-            if self.speed_idx != 1:
-                self._apply_speed()
+            if start > self.trim_start * self.duration_sec:
+                self._seek(start)
             mp.start()
             self.is_playing = True
             self.play_btn.setText(tr("pause"))
@@ -2760,19 +3452,12 @@ class VoiceGramSheet:
             self._preview_error()
 
     def _seek(self, seconds):
-        ms = int(seconds * 1000)
+        elapsed = max(0.0, seconds - self.trim_start * self.duration_sec)
+        ms = int(elapsed * 1000 / SPEED_OPTIONS[self.speed_idx])
         if int(Build.VERSION.SDK_INT) >= 26:
             self.player.seekTo(jlong(ms), MediaPlayer.SEEK_CLOSEST)
         else:
             self.player.seekTo(ms)
-
-    def _apply_speed(self):
-        if int(Build.VERSION.SDK_INT) >= 23:
-            speed = float(SPEED_OPTIONS[self.speed_idx])
-            params = self.player.getPlaybackParams()
-            params.setSpeed(speed)
-            params.setPitch(speed)
-            self.player.setPlaybackParams(params)
 
     def _start_play_ticker(self) -> None:
         if self.play_ticker_active:
@@ -2790,7 +3475,7 @@ class VoiceGramSheet:
                 if not self.player.isPlaying():
                     self._stop_preview()
                     return
-                pos_s = float(self.player.getCurrentPosition()) / 1000.0
+                pos_s = self._source_position()
                 end_s = self.trim_end * self.duration_sec
                 if pos_s >= end_s - 0.015:
                     self._stop_preview()
@@ -2804,11 +3489,18 @@ class VoiceGramSheet:
         run_on_ui_thread(_tick, 50)
 
     def _on_trim_changed(self, s, e):
-        self._forget_undo()
+        if self._undo is not None:
+            self._forget_undo()
         self.wf_widget.set_play_pos(-1.0)
-        if self.player is not None:
+        if self._preview_flag is not None or self.player is not None:
             self._stop_preview()
         self.resume_sec = -1
+        now = time.monotonic()
+        if now - self._last_tick >= 0.1 and (
+                int(self.trim_start * self.duration_sec) != int(s * self.duration_sec)
+                or int(self.trim_end * self.duration_sec) != int(e * self.duration_sec)):
+            self._last_tick = now
+            self._haptic(tick=True)
         self.trim_start, self.trim_end = s, e
         self._refresh_time()
 
@@ -2828,19 +3520,16 @@ class VoiceGramSheet:
     def _set_speed(self, idx: int) -> None:
         if self.busy or self.speed_idx == idx:
             return
-        self._haptic()
+        self._haptic(tick=True)
+        self._stop_preview()
         self.speed_idx = idx
         self._update_ui_state()
-        if self.is_playing and self.player is not None:
-            try:
-                self._apply_speed()
-            except Exception:
-                self._preview_error()
 
     def _set_gain(self, idx: int) -> None:
         if self.busy or self.gain_idx == idx:
             return
-        self._haptic()
+        self._haptic(tick=True)
+        self._stop_preview()
         self.gain_idx = idx
         self._update_ui_state()
 
@@ -2873,8 +3562,8 @@ class VoiceGramSheet:
         self.wf_widget.set_trim(self.trim_start, self.trim_end)
         self._update_ui_state()
 
-    def _set_busy(self, on: bool) -> None:
-        if on:
+    def _set_busy(self, on: bool, *, keep_preparation=False) -> None:
+        if on and not keep_preparation:
             self.wave_cancel[0] = True
         self.busy = on
         self._enable_actions(not on)
@@ -2895,6 +3584,7 @@ class VoiceGramSheet:
             return
         if self.busy:
             self.cancel_flag[0] = True
+            self.wave_cancel[0] = True
             self._set_busy(False)
             return
         self._run_pipeline(export_only=False)
@@ -2911,10 +3601,15 @@ class VoiceGramSheet:
         self._stop_preview()
         flag = [False]
         self.cancel_flag = flag
-        self._set_busy(True)
+        # The audio lock lets an identical in-flight encode finish before we take it.
+        full_clip = self.trim_start == 0 and self.trim_end == 1
+        original_settings = self.speed_idx == 1 and self.gain_idx == self.initial_gain
+        matches = full_clip and (self._decoding or (self._preparing and original_settings))
+        self._set_busy(True, keep_preparation=matches)
 
         def current():
-            return not (self.closed or self.closing or flag[0]) and self.cancel_flag is flag
+            return (self.plugin._loaded and self.cancel_flag is flag
+                    and not (self.closed or self.closing or flag[0]))
 
         start_s = self.trim_start * self.duration_sec if self.duration_sec > 0 else 0.0
         end_s = self.trim_end * self.duration_sec if self.duration_sec > 0 else 0.0
@@ -2944,6 +3639,8 @@ class VoiceGramSheet:
                     sample_rate=sr,
                     speed=speed,
                     gain=gain,
+                    allow_aac=export_only,
+                    studio=self._audio,
                     progress_cb=_prog,
                     cancel_flag=flag,
                 )
@@ -2989,7 +3686,7 @@ class VoiceGramSheet:
                     raise
             except Exception as exc:
                 if current():
-                    _lg("pipeline")
+                    _lg("pipeline " + type(exc).__name__)
                     msg = _audio_error(exc)
                     def failed():
                         if current():
@@ -2997,14 +3694,18 @@ class VoiceGramSheet:
                             self._toast_in(msg)
                     run_on_ui_thread(failed)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except RuntimeError:
+            self._set_busy(False)
+            self._toast_in(tr("failed"))
 
     def _animate_in(self) -> None:
-        self.panel.setTranslationY(float(self.screen_h))
-        self.panel.animate().translationY(0.0).setDuration(self.d(400)).setInterpolator(DecelerateInterpolator(2.4)).start()
+        self.panel.setTranslationY(float(min(dp(144), self.screen_h)))
+        self.panel.animate().translationY(0.0).setDuration(self.d(290)).setInterpolator(OvershootInterpolator(0.65)).start()
         self.scrim.animate().alpha(1.0).setDuration(self.d(260)).start()
         for i, v in enumerate(self._anim_targets):
-            fade_in(v, 60 + i * 35, 10.0, 300)
+            fade_in(v, 20 + i * 18, 6.0, 190)
         self._apply_blur(14)
 
     def _apply_blur(self, radius: float) -> None:
@@ -3029,6 +3730,8 @@ class VoiceGramSheet:
         if sides == self._last_insets:
             return
         self._last_insets = sides
+        if self.wf_widget is not None:
+            self.wf_widget._request_frame()
         left, top, right, self.nav = sides
         self.root.setPadding(0, top, 0, 0)
         self.content.setPadding(left + dp(16), dp(8), right + dp(16), dp(6))
@@ -3077,7 +3780,10 @@ class VoiceGramSheet:
             if a == 1 and (dy > dp(90) or (dy > dp(22) and self._drag_vy > dp(560))):
                 self.close()
             else:
-                self.panel.animate().translationY(0.0).setDuration(self.d(260)).setInterpolator(OvershootInterpolator(1.1)).start()
+                rebound = min(0.9, 0.4 + abs(self._drag_vy) / max(1, dp(3000)))
+                self.panel.animate().translationY(0.0).setDuration(self.d(245)).setInterpolator(
+                    OvershootInterpolator(rebound)
+                ).start()
                 self.scrim.animate().alpha(1.0).setDuration(self.d(180)).start()
             return True
         return False
@@ -3126,6 +3832,7 @@ class VoiceGramSheet:
             return
         self.closing = True
         self.wave_cancel[0] = True
+        self._audio.close()
         self.cancel_flag[0] = True
         self._stop_preview()
         if self.plugin._active_sheet is self:
@@ -3144,7 +3851,10 @@ class VoiceGramSheet:
                 if self.dialog is not None:
                     self.dialog.dismiss()
             except Exception:
-                pass
+                _lg("dismiss sheet")
+            finally:
+                self._levels_cache = None
+                self.toast_view = None
 
         try:
             self._apply_blur(0)
@@ -3282,6 +3992,7 @@ class VoiceGramPlugin(BasePlugin):
         self._request_id = object()
         self._loaded = True
         self._quick_flag = None
+        self._last_quick = None
         self._active_sheet: Optional[VoiceGramSheet] = None
         self._attach_alert: Any = None
         self._menu_ref = None
@@ -3292,7 +4003,9 @@ class VoiceGramPlugin(BasePlugin):
 
     def on_plugin_unload(self) -> None:
         self._loaded = False
+        _send_factories.cache_clear()
         self._request_id = None
+        self._last_quick = None
         if self._quick_flag is not None:
             self._quick_flag[0] = True
         for hook in reversed(self._vg_hook_handles):
@@ -3313,6 +4026,7 @@ class VoiceGramPlugin(BasePlugin):
         if sheet is not None:
             sheet.cancel_flag[0] = True
             sheet.wave_cancel[0] = True
+            sheet._audio.close()
             sheet.closing = True
 
         def cleanup():
@@ -3329,11 +4043,17 @@ class VoiceGramPlugin(BasePlugin):
             if sheet is not None and not sheet.closed:
                 sheet.closed = True
                 sheet._stop_preview()
-                if sheet.dialog is not None:
-                    sheet.dialog.setOnDismissListener(None)
-                    sheet.dialog.dismiss()
-                if sheet.wf_widget is not None:
-                    sheet.wf_widget.destroy()
+                try:
+                    if sheet.dialog is not None:
+                        sheet.dialog.dismiss()
+                except Exception:
+                    _lg("unload dialog")
+                try:
+                    if sheet.wf_widget is not None:
+                        sheet.wf_widget.destroy()
+                except Exception:
+                    _lg("unload waveform")
+                sheet._levels_cache = None
         run_on_ui_thread(cleanup)
         _DEBUG.clear()
 
@@ -3724,6 +4444,10 @@ class VoiceGramPlugin(BasePlugin):
     ) -> None:
         if self._quick_flag is not None or not self._loaded:
             return
+        request = (account, dialog_id, file_path, start_s, end_s)
+        last = getattr(self, "_last_quick", None)
+        if last and last[0] == request and time.monotonic() - last[1] < 0.75:
+            return
         _toast(tr("analyzing"))
         sr = SAMPLE_RATES[min(2, max(0, _to_int(self.get_setting("quality", 2), 2)))]
         gain = -1.0 if bool(self.get_setting("auto_normalize", True)) else 1.0
@@ -3754,11 +4478,14 @@ class VoiceGramPlugin(BasePlugin):
                 _stage_voice(res, flag)
 
                 def send():
+                    current = self._quick_flag is flag and self._loaded and not flag[0]
                     finish()
-                    if flag[0] or not self._loaded:
+                    if not current:
                         _discard_later(res["path"])
                         return
                     ok = _submit(account, dialog_id, res, reply)
+                    if ok:
+                        self._last_quick = request, time.monotonic()
                     _toast(tr("sent_ok") if ok else tr("send_error"))
 
                 try:
@@ -3775,7 +4502,11 @@ class VoiceGramPlugin(BasePlugin):
                         _toast(msg)
                 run_on_ui_thread(failed)
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError:
+            finish()
+            _toast(tr("failed"))
 
     def _clear_cache(self, *args) -> None:
         threading.Thread(target=self._clean_files, daemon=True).start()
