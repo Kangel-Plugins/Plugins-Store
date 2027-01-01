@@ -1,0 +1,158 @@
+import os
+import shutil
+import plugin_settings
+from android_utils import log, run_on_ui_thread
+from base_plugin import BasePlugin
+from client_utils import run_on_queue
+from com.exteragram.messenger.plugins import Plugin, PluginsController, PythonPluginsEngine
+from com.exteragram.messenger.plugins.pip import PipController
+from elyxcore._plugin import _clear_local_wheels
+from elyxcore._plugin_engine import ElyxEngine
+from java import dynamic_proxy
+from java.lang import String
+from org.telegram.messenger import Utilities
+
+__id__ = "elyx_downgrade_fix"
+__name__ = "Elyx Downgrade Fix"
+__description__ = "Позволяет обновлять elyx-плагины файлами формата .plugin: убирает ошибку «already used as a Python module name», сохраняет настройки и возвращает старую версию, если установка не удалась"
+__author__ = "@akresik"
+__version__ = "1.0.0"
+__icon__ = "VintageCigarSkins/3"
+__min_version__ = "13.4.6"
+__category__ = ["tools"]
+
+ENABLED_KEY = "plugin_enabled_"
+
+def plugins_path():
+    return PluginsController.getInstance().pluginsDir.getAbsolutePath()
+
+def backup_root():
+    return os.path.join(os.path.dirname(plugins_path()), "elyx_downgrade_backup")
+
+def elyx_dir(plugin_id):
+    engine = ElyxEngine.instance
+    if engine is None or not plugin_id or plugin_id == "archives":
+        return None
+    path = engine.plugin_dir(plugin_id)
+    return path if os.path.isdir(path) else None
+
+class InstallCallback(dynamic_proxy(Utilities.Callback)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self, error):
+        self.fn(error)
+
+class ElyxDowngradeFix(BasePlugin):
+    def on_plugin_load(self):
+        try:
+            engine_class = PythonPluginsEngine.getClass()
+            owner_method = engine_class.getDeclaredMethod("findModuleNameOwner", String.getClass())
+            install_method = engine_class.getDeclaredMethod("loadPluginFromFile", String.getClass(), Plugin.getClass(), Utilities.Callback.getClass(), PipController.InstallerDelegate.getClass())
+            self.hook_method(owner_method, after=self.after_find_owner)
+            self.hook_method(install_method, before=self.before_install)
+            run_on_queue(self.recover)
+        except Exception as e:
+            log(f"[EDF] on_plugin_load error: {e}")
+
+    def after_find_owner(self, param):
+        try:
+            owner = param.getResult()
+            plugin_id = str(param.args[0])
+            path = elyx_dir(plugin_id)
+            if owner is None or path is None or os.path.exists(os.path.join(plugins_path(), f"{plugin_id}.py")):
+                return
+            root = os.path.realpath(path)
+            target = os.path.realpath(str(owner))
+            if target == root or target.startswith(root + os.sep):
+                param.setResult(None)
+        except Exception as e:
+            log(f"[EDF] after_find_owner error: {e}")
+
+    def before_install(self, param):
+        try:
+            metadata = param.args[1]
+            plugin_id = metadata.getId() if metadata is not None else param.thisObject.fetchParameterValue(param.args[0], "id")
+            if elyx_dir(plugin_id) is None:
+                return
+            original = param.args[2]
+            state = {}
+            callback = InstallCallback(lambda error: self.on_installed(plugin_id, state, original, error))
+            run_on_queue(lambda: self.migrate(plugin_id, state))
+            param.args[2] = callback
+        except Exception as e:
+            log(f"[EDF] before_install error: {e}")
+
+    def migrate(self, plugin_id, state):
+        try:
+            path = elyx_dir(plugin_id)
+            if path is None:
+                return
+            state["settings"] = plugin_settings.get_all_settings(plugin_id)
+            state["enabled"] = PluginsController.getInstance().preferences.getBoolean(ENABLED_KEY + plugin_id, False)
+            ElyxEngine.instance.unloadPlugin(plugin_id)
+            backup = os.path.join(backup_root(), plugin_id)
+            if os.path.exists(backup):
+                shutil.rmtree(backup)
+            os.makedirs(backup_root(), exist_ok=True)
+            os.rename(path, backup)
+            _clear_local_wheels(plugin_id)
+            PipController.INSTANCE.uninstallDependencies(plugin_id)
+        except Exception as e:
+            log(f"[EDF] migrate error: {e}")
+
+    def on_installed(self, plugin_id, state, original, error):
+        if error is None:
+            self.finish(original, None)
+            run_on_queue(lambda: self.drop_backup(plugin_id))
+            return
+        run_on_queue(lambda: self.rollback(plugin_id, state, original, error))
+
+    def finish(self, original, error):
+        try:
+            if original is not None:
+                original.run(error)
+        except Exception as e:
+            log(f"[EDF] finish error: {e}")
+
+    def drop_backup(self, plugin_id):
+        try:
+            backup = os.path.join(backup_root(), plugin_id)
+            if os.path.exists(backup):
+                shutil.rmtree(backup)
+        except Exception as e:
+            log(f"[EDF] drop_backup error: {e}")
+
+    def rollback(self, plugin_id, state, original, error):
+        try:
+            if state:
+                if state["settings"]:
+                    plugin_settings.set_all_settings(plugin_id, state["settings"])
+                PluginsController.getInstance().preferences.edit().putBoolean(ENABLED_KEY + plugin_id, state["enabled"]).apply()
+                self.restore(plugin_id)
+        except Exception as e:
+            log(f"[EDF] rollback error: {e}")
+        finally:
+            run_on_ui_thread(lambda: self.finish(original, error))
+
+    def restore(self, plugin_id):
+        engine = ElyxEngine.instance
+        backup = os.path.join(backup_root(), plugin_id)
+        path = engine.plugin_dir(plugin_id)
+        if os.path.isdir(backup) and not os.path.exists(path):
+            os.rename(backup, path)
+        engine.loadPlugin(plugin_id, path)
+        engine.notify_plugins_changed()
+
+    def recover(self):
+        try:
+            if ElyxEngine.instance is None or not os.path.isdir(backup_root()):
+                return
+            for plugin_id in os.listdir(backup_root()):
+                if elyx_dir(plugin_id) is None and not os.path.exists(os.path.join(plugins_path(), f"{plugin_id}.py")):
+                    self.restore(plugin_id)
+                else:
+                    self.drop_backup(plugin_id)
+        except Exception as e:
+            log(f"[EDF] recover error: {e}")
